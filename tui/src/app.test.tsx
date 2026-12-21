@@ -3,7 +3,13 @@ import { describe, it } from "node:test";
 import { render } from "ink-testing-library";
 import React from "react";
 import { EventCoalescer } from "./client/coalescer.js";
-import type { HealthResponse, ProxyTrace, ProxyTraceDetail, Session } from "./client/uds-client.js";
+import type {
+  ApprovalRequest,
+  HealthResponse,
+  ProxyTrace,
+  ProxyTraceDetail,
+  Session,
+} from "./client/uds-client.js";
 import { App } from "./views/App.js";
 
 const sampleHealth: HealthResponse = {
@@ -139,6 +145,71 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       await new Promise((r) => setTimeout(r, 20));
       const frame3 = inst.lastFrame() ?? "";
       assert.match(frame3, /Eval & Cassette Runner/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("toggles collapsible thinking, handles HITL approval modal actions, and isolates composer typing", async () => {
+    const submitted: string[] = [];
+    const decisions: Array<[string, string]> = [];
+    const approval: ApprovalRequest = {
+      approval_id: "apr_42",
+      session_id: "ses_abc123",
+      tool_name: "fs_edit",
+      capability_tier: "workspace_write",
+      args_summary: '{"path":"main.go"}',
+      diff_preview: "--- a/main.go\n+++ b/main.go\n- old\n+ new",
+      sandbox_profile: "bwrap:strict:no-net",
+      status: "pending",
+      created_at_ns: 1000,
+    };
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        activeThinking: "checking imports first",
+        activeText: "Ready to edit.",
+        activeStatus: "waiting_approval",
+        pendingApproval: approval,
+        socketPath: sampleHealth.control_socket,
+        onSubmitPrompt: (p) => submitted.push(p),
+        onDecideApproval: (id, d) => decisions.push([id, d]),
+      }),
+    );
+    try {
+      const f0 = inst.lastFrame() ?? "";
+      assert.match(f0, /\[>\] Thinking/);
+      assert.doesNotMatch(f0, /checking imports first/);
+      assert.match(f0, /APPROVAL REQUIRED \[workspace_write\] \(bwrap:strict:no-net\)/);
+      assert.match(f0, /Tool: fs_edit/);
+      assert.match(f0, /\+ new/);
+
+      inst.stdin.write("t");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /checking imports first/);
+
+      inst.stdin.write("a");
+      inst.stdin.write("s");
+      inst.stdin.write("d");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(decisions, [
+        ["apr_42", "approve_once"],
+        ["apr_42", "approve_session"],
+        ["apr_42", "deny"],
+      ]);
+
+      // Enter composer typing mode and type characters matching global tab/quit shortcuts ("2", "q").
+      inst.stdin.write("p");
+      await new Promise((r) => setTimeout(r, 20));
+      inst.stdin.write("hello 2q");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /prompt> hello 2q_/);
+      inst.stdin.write("\r");
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(submitted, ["hello 2q"]);
+      assert.match(inst.lastFrame() ?? "", /Agent Workspace/);
     } finally {
       inst.unmount();
     }

@@ -22,11 +22,49 @@ type SessionRecord struct {
 }
 
 type CreateSessionParams struct {
+	SessionID     string
 	ParentID      *string
 	Title         string
 	AgentName     string
 	WorkspaceRoot string
 	PolicyProfile string
+	StateJSON     string
+}
+
+type ADKEventRecord struct {
+	EventID      int64
+	SessionID    string
+	InvocationID string
+	Author       string
+	Kind         string
+	PayloadJSON  string
+	TokenCount   int64
+	IsCheckpoint bool
+	CreatedAtNS  int64
+}
+
+type ArtifactRecord struct {
+	ArtifactID  string
+	SessionID   string
+	SHA256      string
+	MimeType    string
+	ByteSize    int64
+	StoragePath string
+	SummaryText string
+	CreatedAtNS int64
+}
+
+type ApprovalAuditRecord struct {
+	ApprovalID     string
+	SessionID      string
+	ToolName       string
+	CapabilityTier string
+	ArgsSummary    string
+	Decision       string
+	DecidedBy      string
+	Reason         string
+	CreatedAtNS    int64
+	DecidedAtNS    int64
 }
 
 type ProxyTraceRecord struct {
@@ -68,6 +106,17 @@ type Store interface {
 	SchemaVersion(ctx context.Context) (int64, error)
 	ListSessions(ctx context.Context) ([]SessionRecord, error)
 	CreateSession(ctx context.Context, params CreateSessionParams) (SessionRecord, error)
+	GetSession(ctx context.Context, sessionID string) (SessionRecord, error)
+	UpdateSessionState(ctx context.Context, sessionID, stateJSON string) error
+	DeleteSession(ctx context.Context, sessionID string) error
+	AppendADKEvent(ctx context.Context, rec ADKEventRecord) (int64, error)
+	ListADKEvents(ctx context.Context, sessionID string) ([]ADKEventRecord, error)
+	RecordArtifact(ctx context.Context, rec ArtifactRecord) error
+	ListArtifacts(ctx context.Context, sessionID string) ([]ArtifactRecord, error)
+	GetArtifact(ctx context.Context, artifactID string) (ArtifactRecord, error)
+	InsertApprovalAudit(ctx context.Context, rec ApprovalAuditRecord) error
+	UpdateApprovalAudit(ctx context.Context, approvalID, decision, decidedBy, reason string, decidedAtNS int64) error
+	ListApprovalsAudit(ctx context.Context, sessionID string) ([]ApprovalAuditRecord, error)
 	RecordProxyTrace(ctx context.Context, rec ProxyTraceRecord) error
 	ListProxyTraces(ctx context.Context, filter TraceFilter) ([]ProxyTraceRecord, error)
 	GetProxyTrace(ctx context.Context, traceID string) (ProxyTraceRecord, error)

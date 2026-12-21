@@ -6,6 +6,8 @@ load("@npm//:defs.bzl", "npm_link_all_packages")
 # gazelle:exclude contracts
 # gazelle:exclude node_modules
 # gazelle:exclude tui
+# gazelle:exclude .bazelbsp
+# gazelle:exclude .bsp
 
 exports_files([
     "package.json",

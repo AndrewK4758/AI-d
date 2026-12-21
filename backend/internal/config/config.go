@@ -13,9 +13,37 @@ import (
 type Config struct {
 	Server     ServerConfig          `yaml:"server"`
 	Guardrails GuardrailsConfig      `yaml:"guardrails"`
+	Sandbox    SandboxConfig         `yaml:"sandbox"`
+	Policy     PolicyConfig          `yaml:"policy"`
+	MCPServers []MCPServerConfig     `yaml:"mcp_servers"`
 	Lanes      map[string]LaneConfig `yaml:"lanes"`
 	Routes     []RouteConfig         `yaml:"routes"`
 	Budgets    BudgetsConfig         `yaml:"budgets"`
+}
+
+type SandboxConfig struct {
+	Mode         string `yaml:"mode"` // strict | policy-only
+	BwrapPath    string `yaml:"bwrap_path"`
+	AllowNetwork bool   `yaml:"allow_network"`
+}
+
+type PolicyRuleConfig struct {
+	ToolPattern string `yaml:"tool_pattern"`
+	Tier        string `yaml:"tier"`   // read_only | workspace_write | exec_shell | network | destructive | unknown
+	Action      string `yaml:"action"` // allow | ask_user | deny
+}
+
+type PolicyConfig struct {
+	Rules []PolicyRuleConfig `yaml:"rules"`
+}
+
+type MCPServerConfig struct {
+	Name         string            `yaml:"name"`
+	Command      string            `yaml:"command,omitempty"`
+	Args         []string          `yaml:"args,omitempty"`
+	Env          map[string]string `yaml:"env,omitempty"`
+	URL          string            `yaml:"url,omitempty"`
+	TierDefaults map[string]string `yaml:"tier_defaults,omitempty"`
 }
 
 type ServerConfig struct {
@@ -119,6 +147,10 @@ func DefaultConfig() Config {
 			TagLookaheadBytes:    32,
 			RetryOnMalformedTool: true,
 		},
+		Sandbox: SandboxConfig{
+			Mode:      "strict",
+			BwrapPath: "/usr/bin/bwrap",
+		},
 		Lanes: map[string]LaneConfig{
 			"local-gpu": {
 				Driver:            "llamacpp",
@@ -183,6 +215,12 @@ func applyDefaults(cfg *Config) {
 	if cfg.Guardrails.TagLookaheadBytes == 0 {
 		cfg.Guardrails.TagLookaheadBytes = 32
 	}
+	if cfg.Sandbox.Mode == "" {
+		cfg.Sandbox.Mode = "strict"
+	}
+	if cfg.Sandbox.BwrapPath == "" {
+		cfg.Sandbox.BwrapPath = "/usr/bin/bwrap"
+	}
 	for name, lane := range cfg.Lanes {
 		if lane.MaxConcurrent == 0 {
 			lane.MaxConcurrent = 1
@@ -215,6 +253,33 @@ func applyDefaults(cfg *Config) {
 func Validate(cfg Config) error {
 	if !validSecretModes[cfg.Guardrails.SecretMode] {
 		return fmt.Errorf("invalid guardrails.secret_mode %q (expected redact, block, or warn)", cfg.Guardrails.SecretMode)
+	}
+	if cfg.Sandbox.Mode != "strict" && cfg.Sandbox.Mode != "policy-only" {
+		return fmt.Errorf("invalid sandbox.mode %q (expected strict or policy-only)", cfg.Sandbox.Mode)
+	}
+	validActions := map[string]bool{"allow": true, "ask_user": true, "deny": true}
+	validTiers := map[string]bool{
+		"read_only": true, "workspace_write": true, "exec_shell": true,
+		"network": true, "destructive": true, "unknown": true,
+	}
+	for _, rule := range cfg.Policy.Rules {
+		if strings.TrimSpace(rule.ToolPattern) == "" {
+			return errors.New("policy rule tool_pattern cannot be empty")
+		}
+		if rule.Tier != "" && !validTiers[rule.Tier] {
+			return fmt.Errorf("policy rule %q: invalid tier %q", rule.ToolPattern, rule.Tier)
+		}
+		if !validActions[rule.Action] {
+			return fmt.Errorf("policy rule %q: invalid action %q", rule.ToolPattern, rule.Action)
+		}
+	}
+	for _, srv := range cfg.MCPServers {
+		if strings.TrimSpace(srv.Name) == "" {
+			return errors.New("mcp_servers name cannot be empty")
+		}
+		if strings.TrimSpace(srv.Command) == "" && strings.TrimSpace(srv.URL) == "" {
+			return fmt.Errorf("mcp_servers %q: requires command or url", srv.Name)
+		}
 	}
 	if cfg.Guardrails.MaxRepairBufferBytes < 0 {
 		return errors.New("guardrails.max_repair_buffer_bytes must be >= 0")

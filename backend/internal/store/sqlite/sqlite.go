@@ -209,9 +209,17 @@ func (s *DB) CreateSession(ctx context.Context, params store.CreateSessionParams
 	}
 
 	now := time.Now().UnixNano()
-	id, err := newID("ses")
-	if err != nil {
-		return store.SessionRecord{}, err
+	id := strings.TrimSpace(params.SessionID)
+	if id == "" {
+		var err error
+		id, err = newID("ses")
+		if err != nil {
+			return store.SessionRecord{}, err
+		}
+	}
+	stateJSON := strings.TrimSpace(params.StateJSON)
+	if stateJSON == "" {
+		stateJSON = "{}"
 	}
 
 	var parentVal any
@@ -229,7 +237,7 @@ func (s *DB) CreateSession(ctx context.Context, params store.CreateSessionParams
 		AgentName:     agentName,
 		WorkspaceRoot: workspaceRoot,
 		PolicyProfile: policyProfile,
-		StateJSON:     "{}",
+		StateJSON:     stateJSON,
 		CreatedAtNS:   now,
 		UpdatedAtNS:   now,
 	}
@@ -242,6 +250,226 @@ func (s *DB) CreateSession(ctx context.Context, params store.CreateSessionParams
 		return store.SessionRecord{}, fmt.Errorf("insert session: %w", err)
 	}
 	return rec, nil
+}
+
+func (s *DB) GetSession(ctx context.Context, sessionID string) (store.SessionRecord, error) {
+	var rec store.SessionRecord
+	var parent sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+		SELECT session_id, parent_id, title, agent_name, workspace_root, policy_profile, state_json, created_at_ns, updated_at_ns
+		FROM sessions WHERE session_id = ?`, sessionID).Scan(
+		&rec.SessionID, &parent, &rec.Title, &rec.AgentName, &rec.WorkspaceRoot, &rec.PolicyProfile, &rec.StateJSON, &rec.CreatedAtNS, &rec.UpdatedAtNS,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.SessionRecord{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.SessionRecord{}, fmt.Errorf("get session: %w", err)
+	}
+	if parent.Valid {
+		p := parent.String
+		rec.ParentID = &p
+	}
+	return rec, nil
+}
+
+func (s *DB) UpdateSessionState(ctx context.Context, sessionID, stateJSON string) error {
+	if strings.TrimSpace(stateJSON) == "" {
+		stateJSON = "{}"
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET state_json = ?, updated_at_ns = ? WHERE session_id = ?`,
+		stateJSON, time.Now().UnixNano(), sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("update session state: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (s *DB) DeleteSession(ctx context.Context, sessionID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete session tx: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM approvals_audit WHERE session_id = ?`, sessionID); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("delete session approvals_audit: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE session_id = ?`, sessionID); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("delete session: %w", err)
+	}
+	return tx.Commit()
+}
+
+func (s *DB) AppendADKEvent(ctx context.Context, rec store.ADKEventRecord) (int64, error) {
+	if rec.CreatedAtNS == 0 {
+		rec.CreatedAtNS = time.Now().UnixNano()
+	}
+	isCP := 0
+	if rec.IsCheckpoint {
+		isCP = 1
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO adk_events (session_id, invocation_id, author, kind, payload_json, token_count, is_checkpoint, created_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.SessionID, rec.InvocationID, rec.Author, rec.Kind, rec.PayloadJSON, rec.TokenCount, isCP, rec.CreatedAtNS,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("insert adk_event: %w", err)
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET updated_at_ns = ? WHERE session_id = ?`, rec.CreatedAtNS, rec.SessionID)
+	return res.LastInsertId()
+}
+
+func (s *DB) ListADKEvents(ctx context.Context, sessionID string) ([]store.ADKEventRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT event_id, session_id, invocation_id, author, kind, payload_json, token_count, is_checkpoint, created_at_ns
+		FROM adk_events
+		WHERE session_id = ?
+		ORDER BY event_id ASC`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("list adk_events: %w", err)
+	}
+	defer rows.Close()
+	out := make([]store.ADKEventRecord, 0)
+	for rows.Next() {
+		var rec store.ADKEventRecord
+		var isCP int
+		if err := rows.Scan(&rec.EventID, &rec.SessionID, &rec.InvocationID, &rec.Author, &rec.Kind, &rec.PayloadJSON, &rec.TokenCount, &isCP, &rec.CreatedAtNS); err != nil {
+			return nil, fmt.Errorf("scan adk_event: %w", err)
+		}
+		rec.IsCheckpoint = isCP != 0
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *DB) RecordArtifact(ctx context.Context, rec store.ArtifactRecord) error {
+	if rec.CreatedAtNS == 0 {
+		rec.CreatedAtNS = time.Now().UnixNano()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO artifacts (artifact_id, session_id, sha256, mime_type, byte_size, storage_path, summary_text, created_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ArtifactID, rec.SessionID, rec.SHA256, rec.MimeType, rec.ByteSize, rec.StoragePath, rec.SummaryText, rec.CreatedAtNS,
+	)
+	if err != nil {
+		return fmt.Errorf("insert artifact: %w", err)
+	}
+	return nil
+}
+
+func (s *DB) ListArtifacts(ctx context.Context, sessionID string) ([]store.ArtifactRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT artifact_id, session_id, sha256, mime_type, byte_size, storage_path, summary_text, created_at_ns
+		FROM artifacts
+		WHERE session_id = ?
+		ORDER BY created_at_ns ASC, artifact_id ASC`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("list artifacts: %w", err)
+	}
+	defer rows.Close()
+	out := make([]store.ArtifactRecord, 0)
+	for rows.Next() {
+		var rec store.ArtifactRecord
+		if err := rows.Scan(&rec.ArtifactID, &rec.SessionID, &rec.SHA256, &rec.MimeType, &rec.ByteSize, &rec.StoragePath, &rec.SummaryText, &rec.CreatedAtNS); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *DB) GetArtifact(ctx context.Context, artifactID string) (store.ArtifactRecord, error) {
+	var rec store.ArtifactRecord
+	err := s.db.QueryRowContext(ctx, `
+		SELECT artifact_id, session_id, sha256, mime_type, byte_size, storage_path, summary_text, created_at_ns
+		FROM artifacts WHERE artifact_id = ?`, artifactID).Scan(
+		&rec.ArtifactID, &rec.SessionID, &rec.SHA256, &rec.MimeType, &rec.ByteSize, &rec.StoragePath, &rec.SummaryText, &rec.CreatedAtNS,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ArtifactRecord{}, store.ErrNotFound
+	}
+	return rec, err
+}
+
+func (s *DB) InsertApprovalAudit(ctx context.Context, rec store.ApprovalAuditRecord) error {
+	if rec.CreatedAtNS == 0 {
+		rec.CreatedAtNS = time.Now().UnixNano()
+	}
+	var decidedAt any
+	if rec.DecidedAtNS != 0 {
+		decidedAt = rec.DecidedAtNS
+	}
+	var reason any
+	if rec.Reason != "" {
+		reason = rec.Reason
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO approvals_audit (approval_id, session_id, tool_name, capability_tier, args_summary, decision, decided_by, reason, created_at_ns, decided_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ApprovalID, rec.SessionID, rec.ToolName, rec.CapabilityTier, rec.ArgsSummary, rec.Decision, rec.DecidedBy, reason, rec.CreatedAtNS, decidedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert approval audit: %w", err)
+	}
+	return nil
+}
+
+func (s *DB) UpdateApprovalAudit(ctx context.Context, approvalID, decision, decidedBy, reason string, decidedAtNS int64) error {
+	if decidedAtNS == 0 {
+		decidedAtNS = time.Now().UnixNano()
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE approvals_audit SET decision = ?, decided_by = ?, reason = ?, decided_at_ns = ? WHERE approval_id = ?`,
+		decision, decidedBy, reason, decidedAtNS, approvalID,
+	)
+	if err != nil {
+		return fmt.Errorf("update approval audit: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (s *DB) ListApprovalsAudit(ctx context.Context, sessionID string) ([]store.ApprovalAuditRecord, error) {
+	query := `
+		SELECT approval_id, session_id, tool_name, capability_tier, args_summary, decision, decided_by, COALESCE(reason, ''), created_at_ns, COALESCE(decided_at_ns, 0)
+		FROM approvals_audit`
+	var args []any
+	if sessionID != "" {
+		query += " WHERE session_id = ?"
+		args = append(args, sessionID)
+	}
+	query += " ORDER BY created_at_ns DESC"
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list approvals_audit: %w", err)
+	}
+	defer rows.Close()
+	out := make([]store.ApprovalAuditRecord, 0)
+	for rows.Next() {
+		var rec store.ApprovalAuditRecord
+		if err := rows.Scan(&rec.ApprovalID, &rec.SessionID, &rec.ToolName, &rec.CapabilityTier, &rec.ArgsSummary, &rec.Decision, &rec.DecidedBy, &rec.Reason, &rec.CreatedAtNS, &rec.DecidedAtNS); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
 }
 
 func (s *DB) RecordProxyTrace(ctx context.Context, rec store.ProxyTraceRecord) error {

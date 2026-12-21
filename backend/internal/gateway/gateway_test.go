@@ -15,6 +15,7 @@ import (
 
 	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/gateway"
+	"github.com/ak/aid/backend/internal/gateway/ir"
 	"github.com/ak/aid/backend/internal/store"
 	"github.com/ak/aid/backend/internal/store/sqlite"
 )
@@ -197,5 +198,65 @@ func TestFailoverAcrossLanesAndModelsProxy(t *testing.T) {
 	_ = mResp.Body.Close()
 	if !json.Valid(mb) {
 		t.Fatalf("invalid models json: %s", string(mb))
+	}
+}
+
+func TestExecuteIRWithRepairAndTracePersistence(t *testing.T) {
+	ctx := context.Background()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<think>Plan</think>\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>{'name':'fs.read','arguments':{'path':'a.go',}}</tool_call>\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	db, _ := sqlite.Open(ctx, filepath.Join(t.TempDir(), "ir.db"))
+	defer db.Close()
+	cfg := config.DefaultConfig()
+	cfg.Lanes = map[string]config.LaneConfig{
+		"local-gpu": {
+			Driver: "llamacpp", BaseURL: upstream.URL, MaxConcurrent: 1, QueueTimeout: 2 * time.Second,
+			CachePrompt: true, SlotAffinity: true, SlotCount: 4,
+			CircuitBreaker: config.CircuitBreakerConfig{FailureThreshold: 3, OpenDuration: time.Second, HalfOpenMaxProbes: 1},
+			Retries:        config.RetryConfig{MaxAttempts: 1},
+		},
+	}
+	pub := &spyPublisher{}
+	gw, err := gateway.New(gateway.Options{Config: cfg, Store: db, Publisher: pub, CassettesDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+
+	req := &ir.Request{
+		SessionID: "ses_ir",
+		Model:     "local-gpu/qwen3",
+		Stream:    true,
+		Tools:     []ir.ToolDef{{Name: "fs.read", SchemaJSON: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`)}},
+		Messages:  []ir.Message{{Role: "user", Content: []ir.ContentBlock{{Type: "text", Text: "read a.go"}}}},
+	}
+	var thinking strings.Builder
+	var calls []*ir.ToolCall
+	for ev, err := range gw.ExecuteIR(ctx, req) {
+		if err != nil {
+			t.Fatalf("ExecuteIR error: %v", err)
+		}
+		if ev.Type == ir.EventThinkingDelta {
+			thinking.WriteString(ev.Text)
+		}
+		if ev.Type == ir.EventToolCall {
+			calls = append(calls, ev.ToolCall)
+		}
+	}
+	if thinking.String() != "Plan" {
+		t.Fatalf("thinking = %q, want Plan", thinking.String())
+	}
+	if len(calls) != 1 || calls[0].Name != "fs.read" || string(calls[0].Arguments) != `{"path":"a.go"}` {
+		t.Fatalf("calls = %+v", calls)
+	}
+	traces, err := db.ListProxyTraces(ctx, store.TraceFilter{})
+	if err != nil || len(traces) != 1 || traces[0].CallerTag != "adk-internal" || traces[0].IngressDialect != "ir" {
+		t.Fatalf("traces = %+v err=%v", traces, err)
 	}
 }

@@ -238,6 +238,60 @@ func (e ReplayResultMode) Valid() bool {
 	}
 }
 
+// Defines values for RunDetailStatus.
+const (
+	RunDetailStatusCancelled       RunDetailStatus = "cancelled"
+	RunDetailStatusCompleted       RunDetailStatus = "completed"
+	RunDetailStatusFailed          RunDetailStatus = "failed"
+	RunDetailStatusRunning         RunDetailStatus = "running"
+	RunDetailStatusWaitingApproval RunDetailStatus = "waiting_approval"
+)
+
+// Valid indicates whether the value is a known member of the RunDetailStatus enum.
+func (e RunDetailStatus) Valid() bool {
+	switch e {
+	case RunDetailStatusCancelled:
+		return true
+	case RunDetailStatusCompleted:
+		return true
+	case RunDetailStatusFailed:
+		return true
+	case RunDetailStatusRunning:
+		return true
+	case RunDetailStatusWaitingApproval:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RunSummaryStatus.
+const (
+	RunSummaryStatusCancelled       RunSummaryStatus = "cancelled"
+	RunSummaryStatusCompleted       RunSummaryStatus = "completed"
+	RunSummaryStatusFailed          RunSummaryStatus = "failed"
+	RunSummaryStatusRunning         RunSummaryStatus = "running"
+	RunSummaryStatusWaitingApproval RunSummaryStatus = "waiting_approval"
+)
+
+// Valid indicates whether the value is a known member of the RunSummaryStatus enum.
+func (e RunSummaryStatus) Valid() bool {
+	switch e {
+	case RunSummaryStatusCancelled:
+		return true
+	case RunSummaryStatusCompleted:
+		return true
+	case RunSummaryStatusFailed:
+		return true
+	case RunSummaryStatusRunning:
+		return true
+	case RunSummaryStatusWaitingApproval:
+		return true
+	default:
+		return false
+	}
+}
+
 // ApprovalDecisionRequest defines model for ApprovalDecisionRequest.
 type ApprovalDecisionRequest struct {
 	Decision ApprovalDecisionRequestDecision `json:"decision"`
@@ -430,6 +484,36 @@ type ReplayResult struct {
 // ReplayResultMode defines model for ReplayResult.Mode.
 type ReplayResultMode string
 
+// RunDetail defines model for RunDetail.
+type RunDetail struct {
+	CreatedAtNs  int64           `json:"created_at_ns"`
+	Error        *string         `json:"error,omitempty"`
+	FinishedAtNs *int64          `json:"finished_at_ns,omitempty"`
+	Model        string          `json:"model"`
+	Prompt       string          `json:"prompt"`
+	ResponseText string          `json:"response_text"`
+	RunId        string          `json:"run_id"`
+	SessionId    string          `json:"session_id"`
+	Status       RunDetailStatus `json:"status"`
+	ThinkingText string          `json:"thinking_text"`
+}
+
+// RunDetailStatus defines model for RunDetail.Status.
+type RunDetailStatus string
+
+// RunSummary defines model for RunSummary.
+type RunSummary struct {
+	CreatedAtNs  int64            `json:"created_at_ns"`
+	FinishedAtNs *int64           `json:"finished_at_ns,omitempty"`
+	Model        string           `json:"model"`
+	RunId        string           `json:"run_id"`
+	SessionId    string           `json:"session_id"`
+	Status       RunSummaryStatus `json:"status"`
+}
+
+// RunSummaryStatus defines model for RunSummary.Status.
+type RunSummaryStatus string
+
 // SaveCassetteRequest defines model for SaveCassetteRequest.
 type SaveCassetteRequest struct {
 	TraceId string `json:"trace_id"`
@@ -453,6 +537,16 @@ type SessionListResponse struct {
 	Sessions []Session `json:"sessions"`
 }
 
+// StartRunRequest defines model for StartRunRequest.
+type StartRunRequest struct {
+	AgentName     *string `json:"agent_name,omitempty"`
+	Model         *string `json:"model,omitempty"`
+	PolicyProfile *string `json:"policy_profile,omitempty"`
+	Prompt        string  `json:"prompt"`
+	SessionId     *string `json:"session_id,omitempty"`
+	WorkspaceRoot *string `json:"workspace_root,omitempty"`
+}
+
 // ListTracesParams defines parameters for ListTraces.
 type ListTracesParams struct {
 	Limit        *int64  `form:"limit,omitempty" json:"limit,omitempty"`
@@ -469,6 +563,9 @@ type SaveCassetteJSONRequestBody = SaveCassetteRequest
 
 // ReplayCassetteJSONRequestBody defines body for ReplayCassette for application/json ContentType.
 type ReplayCassetteJSONRequestBody = ReplayCassetteRequest
+
+// StartRunJSONRequestBody defines body for StartRun for application/json ContentType.
+type StartRunJSONRequestBody = StartRunRequest
 
 // CreateSessionJSONRequestBody defines body for CreateSession for application/json ContentType.
 type CreateSessionJSONRequestBody = CreateSessionRequest
@@ -496,6 +593,15 @@ type ServerInterface interface {
 	// ListLanes List configured inference lanes and live health
 	// (GET /v1/lanes)
 	ListLanes(w http.ResponseWriter, r *http.Request)
+	// StartRun Start a managed Plane 2 ADK v2 agent run
+	// (POST /v1/runs)
+	StartRun(w http.ResponseWriter, r *http.Request)
+	// GetRun Get current state and accumulated output for a managed run
+	// (GET /v1/runs/{run_id})
+	GetRun(w http.ResponseWriter, r *http.Request, runId string)
+	// CancelRun Cancel an active managed run
+	// (POST /v1/runs/{run_id}/cancel)
+	CancelRun(w http.ResponseWriter, r *http.Request, runId string)
 	// ListSessions List sessions ordered by most recently updated
 	// (GET /v1/sessions)
 	ListSessions(w http.ResponseWriter, r *http.Request)
@@ -632,6 +738,72 @@ func (siw *ServerInterfaceWrapper) ListLanes(w http.ResponseWriter, r *http.Requ
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ListLanes(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// StartRun operation middleware
+func (siw *ServerInterfaceWrapper) StartRun(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.StartRun(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetRun operation middleware
+func (siw *ServerInterfaceWrapper) GetRun(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "run_id" -------------
+	var runId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "run_id", r.PathValue("run_id"), &runId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "run_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetRun(w, r, runId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CancelRun operation middleware
+func (siw *ServerInterfaceWrapper) CancelRun(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "run_id" -------------
+	var runId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "run_id", r.PathValue("run_id"), &runId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "run_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CancelRun(w, r, runId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -898,6 +1070,9 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/cassettes", wrapper.ListCassettes)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/cassettes", wrapper.SaveCassette)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/cassettes/{cassette_sha256}/replay", wrapper.ReplayCassette)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs", wrapper.StartRun)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/runs/{run_id}", wrapper.GetRun)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/cancel", wrapper.CancelRun)
 
 	return m
 }

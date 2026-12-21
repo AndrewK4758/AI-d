@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "gateway",
-    srcs = ["gateway.go"],
+    srcs = [
+        "execute_ir.go",
+        "gateway.go",
+    ],
     importpath = "github.com/ak/aid/backend/internal/gateway",
     visibility = ["//backend:__subpackages__"],
     deps = [
@@ -23,6 +26,7 @@ go_test(
     deps = [
         ":gateway",
         "//backend/internal/config",
+        "//backend/internal/gateway/ir",
         "//backend/internal/store",
         "//backend/internal/store/sqlite",
     ],
