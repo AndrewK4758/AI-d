@@ -5,8 +5,10 @@ import "encoding/json"
 type Dialect string
 
 const (
-	DialectOpenAIChat  Dialect = "openai_chat"
-	DialectAnthropic   Dialect = "anthropic_messages"
+	DialectOpenAIChat      Dialect = "openai_chat"
+	DialectOpenAIResponses Dialect = "openai_responses"
+	DialectAnthropic       Dialect = "anthropic_messages"
+	DialectGemini          Dialect = "gemini_generate"
 )
 
 type ToolCall struct {

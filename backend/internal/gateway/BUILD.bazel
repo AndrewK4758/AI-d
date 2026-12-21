@@ -3,8 +3,11 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "gateway",
     srcs = [
+        "budget.go",
+        "embeddings.go",
         "execute_ir.go",
         "gateway.go",
+        "props.go",
     ],
     importpath = "github.com/ak/aid/backend/internal/gateway",
     visibility = ["//backend:__subpackages__"],

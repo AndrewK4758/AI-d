@@ -1,11 +1,12 @@
 import { render } from "ink";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { EventCoalescer } from "./client/coalescer.js";
 import {
   decideApproval,
   defaultDBPath,
   defaultSocketPath,
   ensureDaemon,
+  getBudgets,
   getTrace,
   listApprovals,
   listSessions,
@@ -16,6 +17,7 @@ import {
   startRun,
   subscribeEvents,
   type ApprovalRequest,
+  type BudgetSummary,
   type EventEnvelope,
   type HealthResponse,
   type ProxyTrace,
@@ -36,6 +38,9 @@ const SUBSCRIBED_TOPICS = [
   "run.approval.resolved",
   "run.completed",
   "run.failed",
+  "run.compacted",
+  "budget.warning",
+  "budget.exceeded",
 ];
 
 function initialTabFromArgs(args: string[]): ViewTab {
@@ -103,6 +108,13 @@ function LiveShell({
     initialApprovals[0] ?? null,
   );
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
+  const activeSessionRef = useRef<string | undefined>(undefined);
+  activeSessionRef.current = activeSessionId;
+  const [compactedCount, setCompactedCount] = useState(0);
+  const [budgetSummary, setBudgetSummary] = useState("");
+
+  const formatBudget = (b: BudgetSummary): string =>
+    `cost: $${b.session_usd.toFixed(2)} (day $${b.daily_usd.toFixed(2)})${b.exceeded ? " [CAP]" : ""}`;
 
   useEffect(() => {
     const coalescer = new EventCoalescer<EventEnvelope>({
@@ -111,6 +123,8 @@ function LiveShell({
         let refreshTraces = false;
         let refreshSessions = false;
         let refreshApprovals = false;
+        let refreshBudgets = false;
+        let compactInc = 0;
         const newTurns: TurnItem[] = [];
         let thinkDelta = "";
         let textDelta = "";
@@ -179,7 +193,23 @@ function LiveShell({
               nextStatus = "failed";
               nextMsg = `Run failed: ${String(ev.payload.error ?? "unknown")}`;
               break;
+            case "run.compacted":
+              compactInc += 1;
+              nextMsg = `Context compacted (${String(ev.payload.events_summarized ?? "?")} events -> ${String(ev.payload.summary_chars ?? "?")} chars)`;
+              break;
+            case "budget.warning":
+              refreshBudgets = true;
+              nextMsg = `Budget warning: ${String(ev.payload.reason ?? "")}`;
+              break;
+            case "budget.exceeded":
+              refreshBudgets = true;
+              nextMsg = `Budget exceeded: ${String(ev.payload.reason ?? "")}`;
+              break;
           }
+        }
+
+        if (compactInc > 0) {
+          setCompactedCount((prev) => prev + compactInc);
         }
 
         if (newTurns.length > 0) {
@@ -201,6 +231,7 @@ function LiveShell({
 
         if (refreshTraces) {
           listTraces(socketPath).then(setTraces).catch(() => {});
+          refreshBudgets = true;
         }
         if (refreshSessions) {
           listSessions(socketPath).then(setSessions).catch(() => {});
@@ -208,6 +239,11 @@ function LiveShell({
         if (refreshApprovals) {
           listApprovals(socketPath)
             .then((list) => setPendingApproval(list[0] ?? null))
+            .catch(() => {});
+        }
+        if (refreshBudgets) {
+          getBudgets(socketPath, activeSessionRef.current)
+            .then((b) => setBudgetSummary(formatBudget(b)))
             .catch(() => {});
         }
       },
@@ -307,6 +343,8 @@ function LiveShell({
       activeText={activeText}
       activeStatus={activeStatus}
       pendingApproval={pendingApproval}
+      budgetSummary={budgetSummary}
+      compactedCount={compactedCount}
       traces={traces}
       selectedTraceDetail={detail}
       statusMessage={statusMessage}

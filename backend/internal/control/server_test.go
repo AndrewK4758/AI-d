@@ -223,4 +223,33 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if runResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("GET /v1/runs/missing status = %d, want 503", runResp.StatusCode)
 	}
+
+	// 7. POST /v1/sessions/{id}/fork creates a child session linked to parent
+	forkResp, err := client.Post("http://unix/v1/sessions/"+created.SessionId+"/fork", "application/json", strings.NewReader(`{"title":"Forked M3"}`))
+	if err != nil {
+		t.Fatalf("POST fork: %v", err)
+	}
+	defer forkResp.Body.Close()
+	if forkResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST fork status = %d, want 201", forkResp.StatusCode)
+	}
+	var forked controlapi.Session
+	if err := json.NewDecoder(forkResp.Body).Decode(&forked); err != nil {
+		t.Fatalf("decode fork: %v", err)
+	}
+	if forked.ParentId == nil || *forked.ParentId != created.SessionId || forked.Title != "Forked M3" {
+		t.Fatalf("unexpected forked session: %+v", forked)
+	}
+
+	// 8. GET /v1/budgets and GET /v1/approvals/audit return 200
+	budResp, err := client.Get("http://unix/v1/budgets")
+	if err != nil || budResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/budgets: resp=%v err=%v", budResp, err)
+	}
+	_ = budResp.Body.Close()
+	audResp, err := client.Get("http://unix/v1/approvals/audit")
+	if err != nil || audResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/approvals/audit: resp=%v err=%v", audResp, err)
+	}
+	_ = audResp.Body.Close()
 }

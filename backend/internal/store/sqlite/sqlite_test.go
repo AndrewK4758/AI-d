@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ak/aid/backend/internal/store"
 	"github.com/ak/aid/backend/internal/store/sqlite"
@@ -309,5 +310,113 @@ func TestADKEventsArtifactsAndApprovalsAudit(t *testing.T) {
 	}
 	if _, err := db.GetSession(ctx, ses.SessionID); err != store.ErrNotFound {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}
+
+func TestForkMemoryAndBudgetLedger(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "m3.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer db.Close()
+
+	parent, err := db.CreateSession(ctx, store.CreateSessionParams{
+		SessionID:     "ses_parent",
+		Title:         "Root Task",
+		AgentName:     "aid",
+		WorkspaceRoot: "/tmp/ws",
+		StateJSON:     `{"goal":"parity"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := db.AppendADKEvent(ctx, store.ADKEventRecord{
+		SessionID:    parent.SessionID,
+		InvocationID: "inv_1",
+		Author:       "user",
+		Kind:         "user",
+		PayloadJSON:  `{"id":"e1"}`,
+	}); err != nil {
+		t.Fatalf("AppendADKEvent: %v", err)
+	}
+
+	forked, err := db.ForkSession(ctx, parent.SessionID, "")
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+	if forked.ParentID == nil || *forked.ParentID != parent.SessionID {
+		t.Fatalf("expected parent_id=%q, got %v", parent.SessionID, forked.ParentID)
+	}
+	if forked.StateJSON != `{"goal":"parity"}` {
+		t.Fatalf("unexpected forked state: %s", forked.StateJSON)
+	}
+	forkEvs, err := db.ListADKEvents(ctx, forked.SessionID)
+	if err != nil || len(forkEvs) != 1 || forkEvs[0].PayloadJSON != `{"id":"e1"}` {
+		t.Fatalf("forked events mismatch: %+v err=%v", forkEvs, err)
+	}
+	if _, err := db.ForkSession(ctx, "missing_ses", "x"); err != store.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for missing parent, got %v", err)
+	}
+
+	if err := db.PutMemory(ctx, store.MemoryEntryRecord{
+		SessionID:      parent.SessionID,
+		Scope:          "aid:local",
+		Content:        "Deploy region locked to us-east-4 for llama-swap.",
+		Embedding:      []float32{0.5, 0.25, -0.75},
+		EmbeddingModel: "embed-test",
+	}); err != nil {
+		t.Fatalf("PutMemory: %v", err)
+	}
+	// Punctuation-heavy FTS query must not throw SQLite FTS5 syntax error.
+	ftsHits, err := db.SearchMemoryFTS(ctx, "aid:local", "us-east-4: (llama-swap)?", 5)
+	if err != nil || len(ftsHits) != 1 {
+		t.Fatalf("SearchMemoryFTS: hits=%+v err=%v", ftsHits, err)
+	}
+	vecRows, err := db.ListMemoryWithEmbeddings(ctx, "aid:local", 10)
+	if err != nil || len(vecRows) != 1 || len(vecRows[0].Embedding) != 3 || vecRows[0].Embedding[2] != -0.75 {
+		t.Fatalf("ListMemoryWithEmbeddings: rows=%+v err=%v", vecRows, err)
+	}
+
+	if err := db.RecordProxyTrace(ctx, store.ProxyTraceRecord{
+		TraceID:        "tr_budget",
+		CallerTag:      "adk-internal",
+		Mode:           "proxy",
+		IngressDialect: "ir",
+		EgressDialect:  "openai_chat",
+		Lane:           "cloud-fast",
+		ModelRequested: "gemini-flash",
+		ModelServed:    "gemini-flash",
+		PrefixHash:     "pf",
+		KVPrefixStatus: "hit",
+		StatusCode:     200,
+	}); err != nil {
+		t.Fatalf("RecordProxyTrace: %v", err)
+	}
+	now := time.Now().UnixNano()
+	if err := db.RecordBudgetLedger(ctx, store.BudgetEntryRecord{
+		Scope:       "session:" + parent.SessionID,
+		TraceID:     "tr_budget",
+		TokensTotal: 1200,
+		CostUSD:     0.25,
+		CreatedAtNS: now,
+	}); err != nil {
+		t.Fatalf("RecordBudgetLedger session: %v", err)
+	}
+	if err := db.RecordBudgetLedger(ctx, store.BudgetEntryRecord{
+		Scope:       "global",
+		TraceID:     "tr_budget",
+		TokensTotal: 1200,
+		CostUSD:     0.25,
+		CreatedAtNS: now,
+	}); err != nil {
+		t.Fatalf("RecordBudgetLedger global: %v", err)
+	}
+	usage, err := db.QueryBudgetUsage(ctx, parent.SessionID, now-1000, now-1000)
+	if err != nil {
+		t.Fatalf("QueryBudgetUsage: %v", err)
+	}
+	if usage.SessionUSD != 0.25 || usage.SessionTokens != 1200 || usage.DailyUSD != 0.25 || usage.MonthlyUSD != 0.25 {
+		t.Fatalf("unexpected budget usage: %+v", usage)
 	}
 }

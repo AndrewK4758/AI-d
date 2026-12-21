@@ -4,10 +4,16 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/ak/aid/backend/internal/gateway/guard"
+	"github.com/ak/aid/backend/internal/runtime/adkstore"
 	"github.com/ak/aid/backend/internal/runtime/tools"
+	"github.com/ak/aid/backend/internal/store/sqlite"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/mcptoolset"
 )
 
@@ -63,5 +69,40 @@ func TestInMemoryMCPToolsetDiscovery(t *testing.T) {
 	}
 	if ts.Name() == "" {
 		t.Fatalf("expected non-empty toolset name")
+	}
+}
+
+func TestOffloadIfOversizedAndSecretScrubbing(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "offload.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+	sc, _ := guard.NewScanner(guard.ModeRedact, nil)
+	sesSvc := adkstore.NewSessionService(db, sc)
+	if _, err := sesSvc.Create(ctx, &session.CreateRequest{AppName: "aid", UserID: "local", SessionID: "ses_off"}); err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+	artSvc := adkstore.NewArtifactService(t.TempDir(), db)
+
+	canary := "sk-proj-OFFLOADSECRET0123456789ABCD"
+	big := "HEAD_MARKER\n" + strings.Repeat("line payload\n", 900) + "secret=" + canary + "\nTAIL_MARKER\n"
+	preview, fileName, offloaded, err := tools.OffloadIfOversized(ctx, artSvc, sc, "aid", "local", "ses_off", "shell_exec", big)
+	if err != nil || !offloaded || fileName == "" {
+		t.Fatalf("OffloadIfOversized: offloaded=%v file=%q err=%v", offloaded, fileName, err)
+	}
+	if !strings.Contains(preview, "HEAD_MARKER") || !strings.Contains(preview, "TAIL_MARKER") || !strings.Contains(preview, fileName) {
+		t.Fatalf("unexpected offload preview: %s", preview)
+	}
+	if strings.Contains(preview, canary) {
+		t.Fatalf("secret leaked in offload preview")
+	}
+	loaded, err := artSvc.Load(ctx, &artifact.LoadRequest{AppName: "aid", UserID: "local", SessionID: "ses_off", FileName: fileName})
+	if err != nil {
+		t.Fatalf("Load offloaded artifact: %v", err)
+	}
+	if strings.Contains(loaded.Part.Text, canary) {
+		t.Fatalf("secret leaked in stored artifact")
 	}
 }

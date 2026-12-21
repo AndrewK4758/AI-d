@@ -65,13 +65,15 @@ type RunRecord struct {
 }
 
 type ManagerOptions struct {
-	Config        config.Config
-	Store         store.Store
-	Gateway       *gateway.Service
-	Publisher     policy.EventPublisher
-	ArtifactsDir  string
-	ExtraToolsets []tool.Toolset
-	ModelFactory  func(alias, sessionID string) model.LLM
+	Config                 config.Config
+	Store                  store.Store
+	Gateway                *gateway.Service
+	Publisher              policy.EventPublisher
+	ArtifactsDir           string
+	ExtraToolsets          []tool.Toolset
+	ModelFactory           func(alias, sessionID string) model.LLM
+	Embedder               adkstore.Embedder
+	CompactionNCtxOverride int
 }
 
 type runEntry struct {
@@ -81,18 +83,20 @@ type runEntry struct {
 }
 
 type Manager struct {
-	cfg           config.Config
-	store         store.Store
-	gw            *gateway.Service
-	scanner       *guard.Scanner
-	pub           policy.EventPublisher
-	sessions      *adkstore.SessionService
-	artifacts     *adkstore.ArtifactService
-	sandbox       sandbox.Driver
-	policyEngine  *policy.Engine
-	broker        *policy.ApprovalBroker
-	extraToolsets []tool.Toolset
-	modelFactory  func(alias, sessionID string) model.LLM
+	cfg                    config.Config
+	store                  store.Store
+	gw                     *gateway.Service
+	scanner                *guard.Scanner
+	pub                    policy.EventPublisher
+	sessions               *adkstore.SessionService
+	artifacts              *adkstore.ArtifactService
+	memory                 *adkstore.MemoryService
+	sandbox                sandbox.Driver
+	policyEngine           *policy.Engine
+	broker                 *policy.ApprovalBroker
+	extraToolsets          []tool.Toolset
+	modelFactory           func(alias, sessionID string) model.LLM
+	compactionNCtxOverride int
 
 	mu   sync.RWMutex
 	runs map[string]*runEntry
@@ -138,25 +142,40 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		}
 	}
 
+	emb := opts.Embedder
+	if emb == nil && opts.Gateway != nil {
+		emb = gwEmbedAdapter{gw: opts.Gateway}
+	}
+
 	return &Manager{
-		cfg:           opts.Config,
-		store:         opts.Store,
-		gw:            opts.Gateway,
-		scanner:       sc,
-		pub:           opts.Publisher,
-		sessions:      adkstore.NewSessionService(opts.Store, sc),
-		artifacts:     adkstore.NewArtifactService(artDir, opts.Store),
-		sandbox:       drv,
-		policyEngine:  policy.NewEngine(opts.Config.Policy.Rules),
-		broker:        policy.NewApprovalBroker(opts.Store, sc, opts.Publisher, drv.Profile(), 5*time.Minute),
-		extraToolsets: opts.ExtraToolsets,
-		modelFactory:  mf,
-		runs:          make(map[string]*runEntry),
+		cfg:                    opts.Config,
+		store:                  opts.Store,
+		gw:                     opts.Gateway,
+		scanner:                sc,
+		pub:                    opts.Publisher,
+		sessions:               adkstore.NewSessionService(opts.Store, sc),
+		artifacts:              adkstore.NewArtifactService(artDir, opts.Store),
+		memory:                 adkstore.NewMemoryService(opts.Store, sc, emb),
+		sandbox:                drv,
+		policyEngine:           policy.NewEngine(opts.Config.Policy.Rules),
+		broker:                 policy.NewApprovalBroker(opts.Store, sc, opts.Publisher, drv.Profile(), 5*time.Minute),
+		extraToolsets:          opts.ExtraToolsets,
+		modelFactory:           mf,
+		compactionNCtxOverride: opts.CompactionNCtxOverride,
+		runs:                   make(map[string]*runEntry),
 	}, nil
 }
 
 func (m *Manager) SandboxProfile() string {
 	return m.sandbox.Profile()
+}
+
+func (m *Manager) MemoryService() *adkstore.MemoryService {
+	return m.memory
+}
+
+func (m *Manager) ArtifactService() *adkstore.ArtifactService {
+	return m.artifacts
 }
 
 func (m *Manager) ListPendingApprovals() []policy.PendingApproval {
@@ -309,6 +328,8 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 		WorkspaceRoot:   workspace,
 		Sandbox:         m.sandbox,
 		ArtifactService: m.artifacts,
+		MemoryService:   m.memory,
+		Scanner:         m.scanner,
 		AppName:         agentName,
 		UserID:          defaultUserID,
 		SessionID:       entry.rec.SessionID,
@@ -327,20 +348,30 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 	}
 	allToolsets := append(mcpSets, m.extraToolsets...)
 
-	polPlugin, err := policy.NewPlugin(m.policyEngine, m.broker, entry.rec.SessionID, entry.rec.RunID, func(st string) {
-		setStatus(RunStatus(st), "")
-	})
+	polPlugin, err := policy.NewPlugin(
+		m.policyEngine,
+		m.broker,
+		entry.rec.SessionID,
+		entry.rec.RunID,
+		func(st string) { setStatus(RunStatus(st), "") },
+		policy.PluginOffloadConfig{
+			Artifacts: m.artifacts,
+			AppName:   agentName,
+			UserID:    defaultUserID,
+		},
+	)
 	if err != nil {
 		setStatus(RunStatusFailed, err.Error())
 		m.emitFailure(entry.rec.SessionID, entry.rec.RunID, err.Error())
 		return
 	}
 
+	modelLLM := m.modelFactory(modelAlias, entry.rec.SessionID)
 	ag, err := llmagent.New(llmagent.Config{
 		Name:        agentName,
 		Description: "aid workspace engineering agent",
 		Instruction: "You are aid, a concise engineering assistant working strictly inside the configured workspace.",
-		Model:       m.modelFactory(modelAlias, entry.rec.SessionID),
+		Model:       modelLLM,
 		Tools:       builtInTools,
 		Toolsets:    allToolsets,
 	})
@@ -350,11 +381,14 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 		return
 	}
 
+	compCfg := buildWatermarkedCompaction(ctx, m.gw, m.scanner, m.pub, modelLLM, modelAlias, entry.rec.SessionID, entry.rec.RunID, m.compactionNCtxOverride)
 	r, err := runner.New(runner.Config{
 		AppName:           agentName,
 		Agent:             ag,
 		SessionService:    m.sessions,
 		ArtifactService:   m.artifacts,
+		MemoryService:     m.memory,
+		Compaction:        compCfg,
 		AutoCreateSession: true,
 		PluginConfig: runner.PluginConfig{
 			Plugins: []*plugin.Plugin{polPlugin},
@@ -416,6 +450,15 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 	}
 
 	setStatus(RunStatusCompleted, "")
+	if m.memory != nil {
+		if got, gerr := m.sessions.Get(context.Background(), &session.GetRequest{
+			AppName:   agentName,
+			UserID:    defaultUserID,
+			SessionID: entry.rec.SessionID,
+		}); gerr == nil {
+			_ = m.memory.AddSessionToMemory(context.Background(), got.Session)
+		}
+	}
 	if m.pub != nil {
 		m.pub.PublishEvent("run.completed", "", entry.rec.SessionID, entry.rec.RunID, map[string]any{
 			"run_id":        entry.rec.RunID,

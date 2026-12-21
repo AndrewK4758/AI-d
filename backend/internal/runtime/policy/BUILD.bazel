@@ -11,8 +11,10 @@ go_library(
     deps = [
         "//backend/internal/config",
         "//backend/internal/gateway/guard",
+        "//backend/internal/runtime/tools",
         "//backend/internal/store",
         "@org_golang_google_adk_v2//agent",
+        "@org_golang_google_adk_v2//artifact",
         "@org_golang_google_adk_v2//plugin",
         "@org_golang_google_adk_v2//tool",
     ],

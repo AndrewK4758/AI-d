@@ -13,9 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ak/aid/backend/internal/gateway/guard"
 	"github.com/ak/aid/backend/internal/runtime/sandbox"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 )
@@ -60,10 +62,12 @@ type ReadArgs struct {
 }
 
 type ReadResult struct {
-	Path    string `json:"path"`
-	Content string `json:"content"`
-	SHA256  string `json:"sha256"`
-	Lines   int    `json:"lines"`
+	Path       string `json:"path"`
+	Content    string `json:"content"`
+	SHA256     string `json:"sha256"`
+	Lines      int    `json:"lines"`
+	ArtifactID string `json:"artifact_id,omitempty"`
+	Offloaded  bool   `json:"offloaded,omitempty"`
 }
 
 type GlobArgs struct {
@@ -101,26 +105,42 @@ type ShellArgs struct {
 }
 
 type ShellResult struct {
-	Stdout    string `json:"stdout"`
-	Stderr    string `json:"stderr"`
-	ExitCode  int    `json:"exit_code"`
-	Truncated bool   `json:"truncated"`
-	Profile   string `json:"profile"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	ExitCode   int    `json:"exit_code"`
+	Truncated  bool   `json:"truncated"`
+	Profile    string `json:"profile"`
+	ArtifactID string `json:"artifact_id,omitempty"`
+	Offloaded  bool   `json:"offloaded,omitempty"`
 }
 
 type ArtifactReadArgs struct {
-	FileName string `json:"file_name"`
+	FileName  string `json:"file_name"`
+	StartLine int    `json:"start_line,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
+	Grep      string `json:"grep,omitempty"`
 }
 
 type ArtifactReadResult struct {
 	FileName string `json:"file_name"`
 	Content  string `json:"content"`
+	Lines    int    `json:"lines"`
+}
+
+type MemorySearchArgs struct {
+	Query string `json:"query"`
+}
+
+type MemorySearchResult struct {
+	Matches []string `json:"matches"`
 }
 
 type PackOptions struct {
 	WorkspaceRoot   string
 	Sandbox         sandbox.Driver
 	ArtifactService artifact.Service
+	MemoryService   memory.Service
+	Scanner         *guard.Scanner
 	AppName         string
 	UserID          string
 	SessionID       string
@@ -131,7 +151,7 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 	readTool, err := functiontool.New(functiontool.Config{
 		Name:        "fs_read",
 		Description: "Read a workspace-confined file with optional line range and SHA-256 digest.",
-	}, func(_ agent.Context, args ReadArgs) (ReadResult, error) {
+	}, func(ctx agent.Context, args ReadArgs) (ReadResult, error) {
 		full, err := ResolveWorkspacePath(opts.WorkspaceRoot, args.Path)
 		if err != nil {
 			return ReadResult{}, err
@@ -153,11 +173,18 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 		if start > len(lines) {
 			return ReadResult{Path: args.Path, SHA256: hex.EncodeToString(sum[:]), Lines: len(lines)}, nil
 		}
+		content := strings.Join(lines[start-1:end], "\n")
+		preview, artFile, offloaded, oerr := OffloadIfOversized(ctx, opts.ArtifactService, opts.Scanner, opts.AppName, opts.UserID, opts.SessionID, "fs_read", content)
+		if oerr != nil {
+			return ReadResult{}, oerr
+		}
 		return ReadResult{
-			Path:    args.Path,
-			Content: strings.Join(lines[start-1:end], "\n"),
-			SHA256:  hex.EncodeToString(sum[:]),
-			Lines:   len(lines),
+			Path:       args.Path,
+			Content:    preview,
+			SHA256:     hex.EncodeToString(sum[:]),
+			Lines:      len(lines),
+			ArtifactID: artFile,
+			Offloaded:  offloaded,
 		}, nil
 	})
 	if err != nil {
@@ -284,12 +311,18 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 		if err != nil {
 			return ShellResult{Stdout: res.Stdout, Stderr: res.Stderr, ExitCode: res.ExitCode, Profile: opts.Sandbox.Profile()}, err
 		}
+		stdout, artFile, offloaded, oerr := OffloadIfOversized(ctx, opts.ArtifactService, opts.Scanner, opts.AppName, opts.UserID, opts.SessionID, "shell_exec", res.Stdout)
+		if oerr != nil {
+			return ShellResult{}, oerr
+		}
 		return ShellResult{
-			Stdout:    res.Stdout,
-			Stderr:    res.Stderr,
-			ExitCode:  res.ExitCode,
-			Truncated: res.Truncated,
-			Profile:   opts.Sandbox.Profile(),
+			Stdout:     stdout,
+			Stderr:     res.Stderr,
+			ExitCode:   res.ExitCode,
+			Truncated:  res.Truncated,
+			Profile:    opts.Sandbox.Profile(),
+			ArtifactID: artFile,
+			Offloaded:  offloaded,
 		}, nil
 	})
 	if err != nil {
@@ -298,7 +331,7 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 
 	artTool, err := functiontool.New(functiontool.Config{
 		Name:        "artifact_read",
-		Description: "Read a stored session artifact by filename.",
+		Description: "Read a stored session artifact by filename with optional line range or case-insensitive grep.",
 	}, func(ctx agent.Context, args ArtifactReadArgs) (ArtifactReadResult, error) {
 		if opts.ArtifactService == nil {
 			return ArtifactReadResult{}, errors.New("artifact service not configured")
@@ -312,11 +345,71 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 		if err != nil {
 			return ArtifactReadResult{}, err
 		}
-		return ArtifactReadResult{FileName: args.FileName, Content: resp.Part.Text}, nil
+		lines := strings.Split(resp.Part.Text, "\n")
+		if strings.TrimSpace(args.Grep) != "" {
+			needle := strings.ToLower(args.Grep)
+			var hits []string
+			for i, ln := range lines {
+				if strings.Contains(strings.ToLower(ln), needle) {
+					hits = append(hits, fmt.Sprintf("%d: %s", i+1, ln))
+					if len(hits) >= 200 {
+						break
+					}
+				}
+			}
+			return ArtifactReadResult{FileName: args.FileName, Content: strings.Join(hits, "\n"), Lines: len(lines)}, nil
+		}
+		start := args.StartLine
+		if start <= 0 {
+			start = 1
+		}
+		end := args.EndLine
+		if end <= 0 || end > len(lines) {
+			end = len(lines)
+		}
+		if start > len(lines) {
+			return ArtifactReadResult{FileName: args.FileName, Lines: len(lines)}, nil
+		}
+		return ArtifactReadResult{
+			FileName: args.FileName,
+			Content:  strings.Join(lines[start-1:end], "\n"),
+			Lines:    len(lines),
+		}, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return []tool.Tool{readTool, globTool, searchTool, editTool, shellTool, artTool}, nil
+	out := []tool.Tool{readTool, globTool, searchTool, editTool, shellTool, artTool}
+	if opts.MemoryService != nil {
+		memTool, err := functiontool.New(functiontool.Config{
+			Name:        "memory_search",
+			Description: "Search long-term session memory using hybrid FTS5 keyword and embedding similarity.",
+		}, func(ctx agent.Context, args MemorySearchArgs) (MemorySearchResult, error) {
+			res, err := opts.MemoryService.SearchMemory(ctx, &memory.SearchRequest{
+				AppName: opts.AppName,
+				UserID:  opts.UserID,
+				Query:   args.Query,
+			})
+			if err != nil {
+				return MemorySearchResult{}, err
+			}
+			matches := make([]string, 0, len(res.Memories))
+			for _, m := range res.Memories {
+				if m.Content != nil {
+					for _, p := range m.Content.Parts {
+						if p != nil && p.Text != "" {
+							matches = append(matches, p.Text)
+						}
+					}
+				}
+			}
+			return MemorySearchResult{Matches: matches}, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, memTool)
+	}
+	return out, nil
 }

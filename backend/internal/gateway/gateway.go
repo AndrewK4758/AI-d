@@ -71,10 +71,11 @@ type Service struct {
 	cassettes  *cassette.Store
 	httpClient *http.Client
 
-	mu       sync.RWMutex
-	details  map[string]*TraceDetail
-	order    []string
-	maxRing  int
+	mu         sync.RWMutex
+	details    map[string]*TraceDetail
+	order      []string
+	maxRing    int
+	propsCache map[string]cachedProps
 }
 
 func New(opts Options) (*Service, error) {
@@ -123,10 +124,26 @@ func (s *Service) ProxyHandler() http.Handler {
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		s.handleInference(w, r, ir.DialectOpenAIChat)
 	})
+	mux.HandleFunc("POST /v1/responses", func(w http.ResponseWriter, r *http.Request) {
+		s.handleInference(w, r, ir.DialectOpenAIResponses)
+	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		s.handleInference(w, r, ir.DialectAnthropic)
 	})
+	mux.HandleFunc("POST /v1/messages/count_tokens", s.handleCountTokens)
+	mux.HandleFunc("POST /v1/embeddings", s.handleEmbeddings)
+	mux.HandleFunc("POST /v1beta/models/{spec}", s.handleGemini)
 	return mux
+}
+
+func (s *Service) handleGemini(w http.ResponseWriter, r *http.Request) {
+	spec := r.PathValue("spec")
+	model, method, ok := strings.Cut(spec, ":")
+	if !ok || model == "" || (method != "generateContent" && method != "streamGenerateContent") {
+		writeProxyError(w, http.StatusNotFound, "invalid_gemini_path", "expected /v1beta/models/{model}:generateContent or :streamGenerateContent")
+		return
+	}
+	s.handleInferenceWithOverride(w, r, ir.DialectGemini, model, method == "streamGenerateContent")
 }
 
 func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -249,11 +266,20 @@ func (s *Service) resolveCandidates(requestedModel string) []routeCandidate {
 	return nil
 }
 
-func driverDialect(driver string) ir.Dialect {
-	if driver == "anthropic" {
+func driverDialect(driver string, ingress ir.Dialect) ir.Dialect {
+	switch strings.ToLower(driver) {
+	case "anthropic":
 		return ir.DialectAnthropic
+	case "gemini":
+		return ir.DialectGemini
+	case "openai":
+		if ingress == ir.DialectOpenAIResponses {
+			return ir.DialectOpenAIResponses
+		}
+		return ir.DialectOpenAIChat
+	default:
+		return ir.DialectOpenAIChat
 	}
-	return ir.DialectOpenAIChat
 }
 
 func detectCallerTag(r *http.Request) string {
@@ -285,6 +311,10 @@ func detectMode(r *http.Request) string {
 }
 
 func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingress ir.Dialect) {
+	s.handleInferenceWithOverride(w, r, ingress, "", false)
+}
+
+func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Request, ingress ir.Dialect, modelOverride string, forceStream bool) {
 	started := time.Now()
 	traceID := newTraceID()
 	// Stage 1: Attribution
@@ -320,14 +350,28 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 
 	// Stage 3: Parse metadata / prefix hash / KV status
 	var parsedReq *ir.Request
-	if ingress == ir.DialectAnthropic {
+	switch ingress {
+	case ir.DialectAnthropic:
 		parsedReq, err = dialect.ParseAnthropicRequest(safeReqBody)
-	} else {
+	case ir.DialectOpenAIResponses:
+		parsedReq, err = dialect.ParseOpenAIResponsesRequest(safeReqBody)
+	case ir.DialectGemini:
+		parsedReq, err = dialect.ParseGeminiRequest(modelOverride, safeReqBody)
+		if forceStream {
+			parsedReq.Stream = true
+		}
+	default:
 		parsedReq, err = dialect.ParseOpenAIChatRequest(safeReqBody)
 	}
 	if err != nil {
 		writeProxyError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+	if modelOverride != "" && parsedReq.Model == "" {
+		parsedReq.Model = modelOverride
+	}
+	if forceStream {
+		parsedReq.Stream = true
 	}
 	kvStatus := s.prefixes.Classify(sessionID, parsedReq.PrefixHash, parsedReq.SystemToolsHash)
 
@@ -356,6 +400,12 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 		writeProxyError(w, http.StatusBadGateway, "no_route", fmt.Sprintf("no route or lane for model %q", parsedReq.Model))
 		return
 	}
+	allCandidates := candidates
+	candidates, err = s.enforceBudget(r.Context(), sessionID, candidates)
+	if err != nil {
+		writeProxyError(w, http.StatusPaymentRequired, "budget_exceeded", err.Error())
+		return
+	}
 
 	s.publish("proxy.trace.started", traceID, sessionID, "", map[string]any{
 		"trace_id":         traceID,
@@ -374,7 +424,7 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 	var activeLease *scheduler.Lease
 
 	for idx, cand := range candidates {
-		egress = driverDialect(cand.laneCfg.Driver)
+		egress = driverDialect(cand.laneCfg.Driver, ingress)
 		upstreamBody, err := s.buildUpstreamBody(safeReqBody, parsedReq, ingress, egress, cand)
 		if err != nil {
 			lastErr = err
@@ -391,7 +441,7 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 				lastErr = acqErr
 				break
 			}
-			endpoint := strings.TrimRight(cand.laneCfg.BaseURL, "/") + egressPath(egress)
+			endpoint := strings.TrimRight(cand.laneCfg.BaseURL, "/") + egressPath(egress, cand.model, parsedReq.Stream)
 			upReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(upstreamBody))
 			if reqErr != nil {
 				lease.Release(false)
@@ -522,6 +572,7 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 		flusher, _ := w.(http.Flusher)
 
 		anthEnc := dialect.NewAnthropicStreamEncoder("msg_"+traceID, chosen.model)
+		respEnc := dialect.NewOpenAIResponsesStreamEncoder("resp_"+traceID, chosen.model)
 		toolIdx := 0
 
 		emitNormalized := func(ev ir.StreamEvent) {
@@ -548,9 +599,14 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 			}
 
 			var outStr string
-			if ingress == ir.DialectAnthropic {
+			switch ingress {
+			case ir.DialectAnthropic:
 				outStr = anthEnc.Encode(ev)
-			} else {
+			case ir.DialectOpenAIResponses:
+				outStr = respEnc.Encode(ev)
+			case ir.DialectGemini:
+				outStr = dialect.EncodeGeminiSSEChunk(chosen.model, ev)
+			default:
 				outStr = dialect.EncodeOpenAISSEChunk("chatcmpl-"+traceID, chosen.model, ev, toolIdx)
 				if ev.Type == ir.EventToolCall {
 					toolIdx++
@@ -591,9 +647,14 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 			lastChunkAt = now
 
 			var rawEvents []ir.StreamEvent
-			if egress == ir.DialectAnthropic {
+			switch egress {
+			case ir.DialectAnthropic:
 				rawEvents, _ = dialect.ParseAnthropicSSEEvent(eventName, data)
-			} else {
+			case ir.DialectOpenAIResponses:
+				rawEvents, _ = dialect.ParseOpenAIResponsesSSEEvent(eventName, data)
+			case ir.DialectGemini:
+				rawEvents, _ = dialect.ParseGeminiSSEData(data)
+			default:
 				rawEvents, _ = dialect.ParseOpenAISSEData(data)
 			}
 			for _, re := range rawEvents {
@@ -657,9 +718,14 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 			restoredText := revMap.Restore(textBuf.String())
 			restoredThinking := revMap.Restore(thinkingBuf.String())
 			var encoded []byte
-			if ingress == ir.DialectAnthropic {
+			switch ingress {
+			case ir.DialectAnthropic:
 				encoded = dialect.EncodeAnthropicJSON("msg_"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
-			} else {
+			case ir.DialectOpenAIResponses:
+				encoded = dialect.EncodeOpenAIResponsesJSON("resp_"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
+			case ir.DialectGemini:
+				encoded = dialect.EncodeGeminiJSON(chosen.model, restoredThinking, restoredText, toolCalls, usage)
+			default:
 				encoded = dialect.EncodeOpenAICompletionJSON("chatcmpl-"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -705,6 +771,8 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 	if usage.OutputTokens > 0 && elapsedSec > 0 {
 		tokPerSec = float64(usage.OutputTokens) / elapsedSec
 	}
+	usage.EstimatedCostUSD = EstimateCostUSD(chosen.laneCfg.Driver, chosen.model, usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens)
+	s.recordBudget(context.Background(), traceID, sessionID, usage.InputTokens+usage.OutputTokens, usage.EstimatedCostUSD)
 
 	var cassetteSHA string
 	if mode == "record" {
@@ -739,6 +807,110 @@ func (s *Service) handleInference(w http.ResponseWriter, r *http.Request, ingres
 		CreatedAtNS:    started.UnixNano(),
 	}
 	s.persistTrace(rec, repairs, rawPrev, repPrev, string(scrubReqPreview), textBuf.String(), cass)
+
+	if mode == "shadow" {
+		shadowTarget := strings.TrimSpace(r.Header.Get("X-Aid-Shadow-Model"))
+		var shadowCand *routeCandidate
+		if shadowTarget != "" {
+			if sc := s.resolveCandidates(shadowTarget); len(sc) > 0 {
+				shadowCand = &sc[0]
+			}
+		} else if len(allCandidates) > 1 {
+			shadowCand = &allCandidates[1]
+		}
+		if shadowCand != nil {
+			scCopy := *shadowCand
+			reqCopy := *parsedReq
+			reqCopy.Stream = false
+			go s.runShadow(traceID, sessionID, callerTag, ingress, &reqCopy, safeReqBody, scrubReqPreview, scCopy, textBuf.Len(), len(toolCalls), time.Since(started).Milliseconds())
+		}
+	}
+}
+
+func (s *Service) runShadow(
+	primaryTraceID, sessionID, callerTag string,
+	ingress ir.Dialect,
+	req *ir.Request,
+	safeReqBody, scrubReqPreview []byte,
+	cand routeCandidate,
+	primaryTextLen, primaryToolCalls int,
+	primaryDurMS int64,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	started := time.Now()
+	egress := driverDialect(cand.laneCfg.Driver, ingress)
+	body, err := s.buildUpstreamBody(safeReqBody, req, ingress, egress, cand)
+	if err != nil {
+		return
+	}
+	url := strings.TrimRight(cand.laneCfg.BaseURL, "/") + egressPath(egress, cand.model, false)
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	applyAuthHeader(upReq, cand.laneCfg)
+	resp, err := s.httpClient.Do(upReq)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	extracted, usage := extractNonStreamText(rawResp, egress)
+	fsm := repair.NewFSM(repair.Options{
+		MaxRepairBufferBytes: s.cfg.Guardrails.MaxRepairBufferBytes,
+		TagLookaheadBytes:    s.cfg.Guardrails.TagLookaheadBytes,
+		DeclaredTools:        req.Tools,
+	})
+	var textBuf strings.Builder
+	var calls []ir.ToolCall
+	for _, ev := range append(fsm.Feed(extracted), fsm.Flush()...) {
+		if ev.Type == ir.EventTextDelta {
+			textBuf.WriteString(ev.Text)
+		} else if ev.Type == ir.EventToolCall && ev.ToolCall != nil {
+			calls = append(calls, *ev.ToolCall)
+		}
+	}
+	cost := EstimateCostUSD(cand.laneCfg.Driver, cand.model, usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens)
+	shadowID := newTraceID()
+	repairs := fsm.Repairs()
+	repJSON, _ := json.Marshal(repairs)
+	if len(repairs) == 0 {
+		repJSON = []byte("[]")
+	}
+	s.persistTrace(store.ProxyTraceRecord{
+		TraceID:        shadowID,
+		SessionID:      sessionID,
+		CallerTag:      callerTag,
+		Mode:           "shadow",
+		IngressDialect: string(ingress),
+		EgressDialect:  string(egress),
+		Lane:           cand.laneName,
+		ModelRequested: req.Model,
+		ModelServed:    cand.model,
+		PrefixHash:     req.PrefixHash,
+		KVPrefixStatus: "unknown",
+		StatusCode:     int64(resp.StatusCode),
+		InputTokens:    usage.InputTokens,
+		OutputTokens:   usage.OutputTokens,
+		TTFTMS:         float64(time.Since(started).Microseconds()) / 1000.0,
+		CostUSD:        cost,
+		RepairsJSON:    string(repJSON),
+		CreatedAtNS:    started.UnixNano(),
+	}, repairs, "", "", string(scrubReqPreview), textBuf.String(), nil)
+	s.publish("proxy.shadow.done", shadowID, sessionID, "", map[string]any{
+		"primary_trace_id":   primaryTraceID,
+		"shadow_trace_id":    shadowID,
+		"shadow_model":       cand.model,
+		"primary_text_len":   primaryTextLen,
+		"shadow_text_len":    textBuf.Len(),
+		"primary_tool_calls": primaryToolCalls,
+		"shadow_tool_calls":  len(calls),
+		"tool_count_match":   primaryToolCalls == len(calls),
+		"primary_ms":         primaryDurMS,
+		"shadow_ms":          time.Since(started).Milliseconds(),
+	})
 }
 
 func (s *Service) buildUpstreamBody(safeReq []byte, parsed *ir.Request, ingress, egress ir.Dialect, cand routeCandidate) ([]byte, error) {
@@ -758,10 +930,16 @@ func (s *Service) buildUpstreamBody(safeReq []byte, parsed *ir.Request, ingress,
 	}
 	clone := *parsed
 	clone.Model = cand.model
-	if egress == ir.DialectAnthropic {
+	switch egress {
+	case ir.DialectAnthropic:
 		return dialect.EncodeAnthropicRequest(&clone)
+	case ir.DialectOpenAIResponses:
+		return dialect.EncodeOpenAIResponsesRequest(&clone)
+	case ir.DialectGemini:
+		return dialect.EncodeGeminiRequest(&clone)
+	default:
+		return dialect.EncodeOpenAIChatRequest(&clone, cachePrompt, slotID)
 	}
-	return dialect.EncodeOpenAIChatRequest(&clone, cachePrompt, slotID)
 }
 
 func (s *Service) serveCassetteReplay(
@@ -1077,11 +1255,20 @@ func (s *Service) publish(topic, traceID, sessionID, runID string, payload map[s
 	}
 }
 
-func egressPath(d ir.Dialect) string {
-	if d == ir.DialectAnthropic {
+func egressPath(d ir.Dialect, model string, stream bool) string {
+	switch d {
+	case ir.DialectAnthropic:
 		return "/v1/messages"
+	case ir.DialectOpenAIResponses:
+		return "/v1/responses"
+	case ir.DialectGemini:
+		if stream {
+			return "/v1beta/models/" + model + ":streamGenerateContent?alt=sse"
+		}
+		return "/v1beta/models/" + model + ":generateContent"
+	default:
+		return "/v1/chat/completions"
 	}
-	return "/v1/chat/completions"
 }
 
 func applyAuthHeader(req *http.Request, lane config.LaneConfig) {

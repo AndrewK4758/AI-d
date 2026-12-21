@@ -140,6 +140,14 @@ func (g *GatewayLLM) GenerateContent(
 			}
 		}
 
+		if usage == nil {
+			est := estimateIRTokens(irReq)
+			usage = &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount: int32(est),
+				TotalTokenCount:  int32(est),
+			}
+		}
+
 		yield(&model.LLMResponse{
 			Content: &genai.Content{
 				Role:  genai.RoleModel,
@@ -150,6 +158,21 @@ func (g *GatewayLLM) GenerateContent(
 			TurnComplete:  true,
 		}, nil)
 	}
+}
+
+func estimateIRTokens(req *ir.Request) int {
+	if req == nil {
+		return 1
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return 1
+	}
+	est := len(raw) / 4
+	if est < 1 {
+		est = 1
+	}
+	return est
 }
 
 func appendMergedTextPart(parts []*genai.Part, text string, thought bool) []*genai.Part {

@@ -292,6 +292,25 @@ func (e RunSummaryStatus) Valid() bool {
 	}
 }
 
+// ApprovalAuditEntry defines model for ApprovalAuditEntry.
+type ApprovalAuditEntry struct {
+	ApprovalId     string  `json:"approval_id"`
+	ArgsSummary    string  `json:"args_summary"`
+	CapabilityTier string  `json:"capability_tier"`
+	CreatedAtNs    int64   `json:"created_at_ns"`
+	DecidedAtNs    *int64  `json:"decided_at_ns,omitempty"`
+	DecidedBy      string  `json:"decided_by"`
+	Decision       string  `json:"decision"`
+	Reason         *string `json:"reason,omitempty"`
+	SessionId      string  `json:"session_id"`
+	ToolName       string  `json:"tool_name"`
+}
+
+// ApprovalAuditListResponse defines model for ApprovalAuditListResponse.
+type ApprovalAuditListResponse struct {
+	Entries []ApprovalAuditEntry `json:"entries"`
+}
+
 // ApprovalDecisionRequest defines model for ApprovalDecisionRequest.
 type ApprovalDecisionRequest struct {
 	Decision ApprovalDecisionRequestDecision `json:"decision"`
@@ -336,6 +355,21 @@ type ApprovalRequestCapabilityTier string
 // ApprovalRequestStatus defines model for ApprovalRequest.Status.
 type ApprovalRequestStatus string
 
+// BudgetSummary defines model for BudgetSummary.
+type BudgetSummary struct {
+	DailyUsd               float64 `json:"daily_usd"`
+	DailyUsdCap            float64 `json:"daily_usd_cap"`
+	Exceeded               bool    `json:"exceeded"`
+	MonthlyUsd             float64 `json:"monthly_usd"`
+	MonthlyUsdCap          float64 `json:"monthly_usd_cap"`
+	OnExceed               string  `json:"on_exceed"`
+	PerSessionMaxTokensCap int64   `json:"per_session_max_tokens_cap"`
+	PerSessionUsdCap       float64 `json:"per_session_usd_cap"`
+	Reason                 *string `json:"reason,omitempty"`
+	SessionTokens          int64   `json:"session_tokens"`
+	SessionUsd             float64 `json:"session_usd"`
+}
+
 // CassetteListResponse defines model for CassetteListResponse.
 type CassetteListResponse struct {
 	Cassettes []CassetteSummary `json:"cassettes"`
@@ -378,6 +412,11 @@ type EventEnvelope struct {
 	Topic     string         `json:"topic"`
 	TraceId   *string        `json:"trace_id,omitempty"`
 	TsNs      int64          `json:"ts_ns"`
+}
+
+// ForkSessionRequest defines model for ForkSessionRequest.
+type ForkSessionRequest struct {
+	Title *string `json:"title,omitempty"`
 }
 
 // HealthResponse defines model for HealthResponse.
@@ -547,6 +586,16 @@ type StartRunRequest struct {
 	WorkspaceRoot *string `json:"workspace_root,omitempty"`
 }
 
+// ListApprovalAuditParams defines parameters for ListApprovalAudit.
+type ListApprovalAuditParams struct {
+	SessionId *string `form:"session_id,omitempty" json:"session_id,omitempty"`
+}
+
+// GetBudgetsParams defines parameters for GetBudgets.
+type GetBudgetsParams struct {
+	SessionId *string `form:"session_id,omitempty" json:"session_id,omitempty"`
+}
+
 // ListTracesParams defines parameters for ListTraces.
 type ListTracesParams struct {
 	Limit        *int64  `form:"limit,omitempty" json:"limit,omitempty"`
@@ -570,6 +619,9 @@ type StartRunJSONRequestBody = StartRunRequest
 // CreateSessionJSONRequestBody defines body for CreateSession for application/json ContentType.
 type CreateSessionJSONRequestBody = CreateSessionRequest
 
+// ForkSessionJSONRequestBody defines body for ForkSession for application/json ContentType.
+type ForkSessionJSONRequestBody = ForkSessionRequest
+
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
 	// GetHealthz Daemon readiness, metadata, and schema status
@@ -578,9 +630,15 @@ type ServerInterface interface {
 	// ListApprovals List pending human-in-the-loop tool approvals
 	// (GET /v1/approvals)
 	ListApprovals(w http.ResponseWriter, r *http.Request)
+	// ListApprovalAudit List persisted tool approval audit entries
+	// (GET /v1/approvals/audit)
+	ListApprovalAudit(w http.ResponseWriter, r *http.Request, params ListApprovalAuditParams)
 	// DecideApproval Submit an operator decision for a pending HITL approval
 	// (POST /v1/approvals/{approval_id})
 	DecideApproval(w http.ResponseWriter, r *http.Request, approvalId string)
+	// GetBudgets Query live budget ledger spend and configured caps
+	// (GET /v1/budgets)
+	GetBudgets(w http.ResponseWriter, r *http.Request, params GetBudgetsParams)
 	// ListCassettes List recorded JSONL cassettes on disk
 	// (GET /v1/cassettes)
 	ListCassettes(w http.ResponseWriter, r *http.Request)
@@ -608,6 +666,9 @@ type ServerInterface interface {
 	// CreateSession Create a new session
 	// (POST /v1/sessions)
 	CreateSession(w http.ResponseWriter, r *http.Request)
+	// ForkSession Fork a session copying its state and event history without duplicating artifacts
+	// (POST /v1/sessions/{session_id}/fork)
+	ForkSession(w http.ResponseWriter, r *http.Request, sessionId string)
 	// ListTraces List Plane 1 proxy traces ordered newest-first
 	// (GET /v1/traces)
 	ListTraces(w http.ResponseWriter, r *http.Request, params ListTracesParams)
@@ -653,6 +714,39 @@ func (siw *ServerInterfaceWrapper) ListApprovals(w http.ResponseWriter, r *http.
 	handler.ServeHTTP(w, r)
 }
 
+// ListApprovalAudit operation middleware
+func (siw *ServerInterfaceWrapper) ListApprovalAudit(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListApprovalAuditParams
+
+	// ------------- Optional query parameter "session_id" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "session_id", r.URL.Query(), &params.SessionId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "session_id"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListApprovalAudit(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // DecideApproval operation middleware
 func (siw *ServerInterfaceWrapper) DecideApproval(w http.ResponseWriter, r *http.Request) {
 
@@ -670,6 +764,39 @@ func (siw *ServerInterfaceWrapper) DecideApproval(w http.ResponseWriter, r *http
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.DecideApproval(w, r, approvalId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetBudgets operation middleware
+func (siw *ServerInterfaceWrapper) GetBudgets(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetBudgetsParams
+
+	// ------------- Optional query parameter "session_id" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "session_id", r.URL.Query(), &params.SessionId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "session_id"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetBudgets(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -832,6 +959,32 @@ func (siw *ServerInterfaceWrapper) CreateSession(w http.ResponseWriter, r *http.
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.CreateSession(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ForkSession operation middleware
+func (siw *ServerInterfaceWrapper) ForkSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ForkSession(w, r, sessionId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1073,6 +1226,9 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs", wrapper.StartRun)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/runs/{run_id}", wrapper.GetRun)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/cancel", wrapper.CancelRun)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/sessions/{session_id}/fork", wrapper.ForkSession)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/budgets", wrapper.GetBudgets)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/approvals/audit", wrapper.ListApprovalAudit)
 
 	return m
 }

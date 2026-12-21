@@ -333,6 +333,69 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /v1/sessions/{session_id}/fork:
+    post:
+      operationId: forkSession
+      summary: Fork a session copying its state and event history without duplicating artifacts
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForkSessionRequest"
+      responses:
+        "201":
+          description: Forked session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "404":
+          description: Parent session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/budgets:
+    get:
+      operationId: getBudgets
+      summary: Query live budget ledger spend and configured caps
+      parameters:
+        - name: session_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Budget usage summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BudgetSummary"
+  /v1/approvals/audit:
+    get:
+      operationId: listApprovalAudit
+      summary: List persisted tool approval audit entries
+      parameters:
+        - name: session_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Approval audit entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalAuditListResponse"
 
 components:
   schemas:
@@ -896,3 +959,103 @@ components:
         finished_at_ns:
           type: integer
           format: int64
+
+    ForkSessionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+
+    BudgetSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - session_usd
+        - session_tokens
+        - daily_usd
+        - monthly_usd
+        - per_session_usd_cap
+        - daily_usd_cap
+        - monthly_usd_cap
+        - per_session_max_tokens_cap
+        - on_exceed
+        - exceeded
+      properties:
+        session_usd:
+          type: number
+          format: double
+        session_tokens:
+          type: integer
+          format: int64
+        daily_usd:
+          type: number
+          format: double
+        monthly_usd:
+          type: number
+          format: double
+        per_session_usd_cap:
+          type: number
+          format: double
+        daily_usd_cap:
+          type: number
+          format: double
+        monthly_usd_cap:
+          type: number
+          format: double
+        per_session_max_tokens_cap:
+          type: integer
+          format: int64
+        on_exceed:
+          type: string
+        exceeded:
+          type: boolean
+        reason:
+          type: string
+
+    ApprovalAuditEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - approval_id
+        - session_id
+        - tool_name
+        - capability_tier
+        - args_summary
+        - decision
+        - decided_by
+        - created_at_ns
+      properties:
+        approval_id:
+          type: string
+        session_id:
+          type: string
+        tool_name:
+          type: string
+        capability_tier:
+          type: string
+        args_summary:
+          type: string
+        decision:
+          type: string
+        decided_by:
+          type: string
+        reason:
+          type: string
+        created_at_ns:
+          type: integer
+          format: int64
+        decided_at_ns:
+          type: integer
+          format: int64
+
+    ApprovalAuditListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - entries
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalAuditEntry"

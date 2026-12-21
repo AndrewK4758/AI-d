@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "runtime",
     srcs = [
+        "compaction.go",
         "gateway_llm.go",
         "manager.go",
     ],
@@ -24,6 +25,7 @@ go_library(
         "@org_golang_google_adk_v2//plugin",
         "@org_golang_google_adk_v2//runner",
         "@org_golang_google_adk_v2//session",
+        "@org_golang_google_adk_v2//session/compaction",
         "@org_golang_google_adk_v2//tool",
         "@org_golang_google_genai//:genai",
     ],
@@ -31,7 +33,10 @@ go_library(
 
 go_test(
     name = "runtime_test",
-    srcs = ["manager_test.go"],
+    srcs = [
+        "m3_acceptance_test.go",
+        "manager_test.go",
+    ],
     deps = [
         ":runtime",
         "//backend/internal/config",
@@ -40,6 +45,8 @@ go_test(
         "//backend/internal/store",
         "//backend/internal/store/sqlite",
         "@com_github_modelcontextprotocol_go_sdk//mcp",
+        "@org_golang_google_adk_v2//artifact",
+        "@org_golang_google_adk_v2//memory",
         "@org_golang_google_adk_v2//model",
         "@org_golang_google_adk_v2//tool",
         "@org_golang_google_adk_v2//tool/mcptoolset",

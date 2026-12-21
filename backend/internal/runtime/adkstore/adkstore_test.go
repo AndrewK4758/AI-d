@@ -10,6 +10,7 @@ import (
 	"github.com/ak/aid/backend/internal/runtime/adkstore"
 	"github.com/ak/aid/backend/internal/store/sqlite"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
@@ -110,5 +111,72 @@ func TestArtifactServiceVersioning(t *testing.T) {
 	first, err := artSvc.Load(ctx, &artifact.LoadRequest{AppName: "aid", UserID: "local", SessionID: "ses_art", FileName: "out.txt", Version: &v0})
 	if err != nil || first.Part.Text != "version zero" {
 		t.Fatalf("Load v0: %+v err=%v", first, err)
+	}
+}
+
+type fakeEmbedder struct{}
+
+func (fakeEmbedder) Embed(_ context.Context, inputs []string) ([][]float32, string, error) {
+	vecs := make([][]float32, len(inputs))
+	for i, s := range inputs {
+		ls := strings.ToLower(s)
+		switch {
+		case strings.Contains(ls, "region") || strings.Contains(ls, "us-east-4") || strings.Contains(ls, "deploy"):
+			vecs[i] = []float32{1, 0, 0}
+		case strings.Contains(ls, "sqlite") || strings.Contains(ls, "wal"):
+			vecs[i] = []float32{0, 1, 0}
+		default:
+			vecs[i] = []float32{0, 0, 1}
+		}
+	}
+	return vecs, "fake-embed", nil
+}
+
+func TestMemoryServiceHybridSearchAndSecretScrubbing(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "mem.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	sc, _ := guard.NewScanner(guard.ModeRedact, nil)
+	memSvc := adkstore.NewMemoryService(db, sc, fakeEmbedder{})
+	sesSvc := adkstore.NewSessionService(db, sc)
+	sesResp, err := sesSvc.Create(ctx, &session.CreateRequest{AppName: "aid", UserID: "local", SessionID: "ses_m"})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+
+	canary := "sk-proj-MEMSECRET0123456789ABCDEF"
+	ev1 := &session.Event{InvocationID: "i1", Author: "user"}
+	ev1.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "We locked us-east-4 for prod with token " + canary}}}
+	ev2 := &session.Event{InvocationID: "i2", Author: "user"}
+	ev2.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "Database uses SQLite WAL pragmas."}}}
+
+	if err := memSvc.AddEventsToMemory(ctx, &memory.AddEventsRequest{
+		AppName: "aid", UserID: "local", SessionID: sesResp.Session.ID(), Events: []*session.Event{ev1, ev2},
+	}); err != nil {
+		t.Fatalf("AddEventsToMemory: %v", err)
+	}
+
+	// Query matching semantically via embedding ("deploy region") even without exact keyword "us-east-4".
+	res, err := memSvc.SearchMemory(ctx, &memory.SearchRequest{AppName: "aid", UserID: "local", Query: "deploy region"})
+	if err != nil || len(res.Memories) == 0 {
+		t.Fatalf("SearchMemory semantic: res=%+v err=%v", res, err)
+	}
+	topText := res.Memories[0].Content.Parts[0].Text
+	if !strings.Contains(topText, "us-east-4") {
+		t.Fatalf("expected us-east-4 memory at top, got %q", topText)
+	}
+	if strings.Contains(topText, canary) {
+		t.Fatalf("secret leaked into memory store: %s", topText)
+	}
+
+	// Pure FTS5 query (no embedder) still works.
+	ftsOnly := adkstore.NewMemoryService(db, sc, nil)
+	res2, err := ftsOnly.SearchMemory(ctx, &memory.SearchRequest{AppName: "aid", UserID: "local", Query: "WAL pragmas"})
+	if err != nil || len(res2.Memories) != 1 || !strings.Contains(res2.Memories[0].Content.Parts[0].Text, "SQLite") {
+		t.Fatalf("SearchMemory FTS-only: res=%+v err=%v", res2, err)
 	}
 }

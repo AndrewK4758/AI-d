@@ -20,6 +20,8 @@ export interface AppProps {
   activeText?: string;
   activeStatus?: string;
   pendingApproval?: ApprovalRequest | null;
+  budgetSummary?: string;
+  compactedCount?: number;
   traces?: ProxyTrace[];
   selectedTraceDetail?: ProxyTraceDetail | null;
   statusMessage?: string;
@@ -40,6 +42,8 @@ export function App({
   activeText = "",
   activeStatus = "idle",
   pendingApproval = null,
+  budgetSummary = "",
+  compactedCount = 0,
   traces = [],
   selectedTraceDetail = null,
   statusMessage = "",
@@ -101,6 +105,8 @@ export function App({
             activeStatus={activeStatus}
             pendingApproval={pendingApproval}
             statusMessage={statusMessage}
+            budgetSummary={budgetSummary}
+            compactedCount={compactedCount}
             isActive={tab === "agent"}
             onComposerModeChange={setIsTyping}
             onSubmitPrompt={onSubmitPrompt}

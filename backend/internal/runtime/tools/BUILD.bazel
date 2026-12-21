@@ -4,19 +4,23 @@ go_library(
     name = "tools",
     srcs = [
         "mcp.go",
+        "offload.go",
         "tools.go",
     ],
     importpath = "github.com/ak/aid/backend/internal/runtime/tools",
     visibility = ["//backend:__subpackages__"],
     deps = [
         "//backend/internal/config",
+        "//backend/internal/gateway/guard",
         "//backend/internal/runtime/sandbox",
         "@com_github_modelcontextprotocol_go_sdk//mcp",
         "@org_golang_google_adk_v2//agent",
         "@org_golang_google_adk_v2//artifact",
+        "@org_golang_google_adk_v2//memory",
         "@org_golang_google_adk_v2//tool",
         "@org_golang_google_adk_v2//tool/functiontool",
         "@org_golang_google_adk_v2//tool/mcptoolset",
+        "@org_golang_google_genai//:genai",
     ],
 )
 
@@ -25,7 +29,12 @@ go_test(
     srcs = ["tools_test.go"],
     deps = [
         ":tools",
+        "//backend/internal/gateway/guard",
+        "//backend/internal/runtime/adkstore",
+        "//backend/internal/store/sqlite",
         "@com_github_modelcontextprotocol_go_sdk//mcp",
+        "@org_golang_google_adk_v2//artifact",
+        "@org_golang_google_adk_v2//session",
         "@org_golang_google_adk_v2//tool/mcptoolset",
     ],
 )
