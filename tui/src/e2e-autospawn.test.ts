@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import {
@@ -7,6 +8,7 @@ import {
   ensureDaemon,
   listApprovals,
   listCassettes,
+  listEvals,
   listSessions,
   listTraces,
   resolveDaemonBin,
@@ -76,6 +78,8 @@ describe("aidd auto-spawn end-to-end over UDS", () => {
     assert.deepEqual(cassettes, []);
     const approvals = await listApprovals(socketPath);
     assert.deepEqual(approvals, []);
+    const evals = await listEvals(socketPath);
+    assert.deepEqual(evals, []);
 
     process.kill(daemonPid, "SIGTERM");
     const deadline = Date.now() + 5000;
@@ -92,5 +96,22 @@ describe("aidd auto-spawn end-to-end over UDS", () => {
     assert.equal(exited, true, `aidd PID ${daemonPid} did not exit after SIGTERM`);
     daemonPid = null;
     assert.equal(fs.existsSync(socketPath), false, "daemon.sock should be removed on graceful shutdown");
+  });
+
+  it("formats non-JSON HTTP error responses cleanly without SyntaxError", async () => {
+    const mockSock = path.join(tmpDir, "mock-404.sock");
+    const server = http.createServer((_req, res) => {
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end("404 page not found\n");
+    });
+    await new Promise<void>((resolve) => server.listen(mockSock, resolve));
+    try {
+      await assert.rejects(
+        () => listEvals(mockSock),
+        /HTTP 404 from GET \/v1\/evals: 404 page not found/,
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

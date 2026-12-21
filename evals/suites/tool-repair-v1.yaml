@@ -6,6 +6,7 @@ cassettes:
   - "evals/cassettes/fenced-json-trailing-comma.jsonl"
   - "evals/cassettes/anthropic-passthrough.jsonl"
   - "evals/cassettes/secret-redaction-boundary.jsonl"
+  - "evals/cassettes/gemma4-dsl-tool-repair.jsonl"
 
 graders:
   - type: "json_schema"

@@ -1539,6 +1539,18 @@ budgets:
                     <td>Closed only if JSON validates tool schema and required keys</td>
                     <td>Rejected if required fields are missing (prevents bogus calls).</td>
                   </tr>
+                  <tr>
+                    <td><code>gemma4_channel_thought</code></td>
+                    <td><code>&lt;|channel&gt;thought\ncheck file\n&lt;channel|&gt;Done.</code></td>
+                    <td>Thinking block: <code>"check file\n"</code>; Text delta: <code>"Done."</code></td>
+                    <td>Matches <code>&lt;|channel&gt;thought\n</code> and <code>\r\n</code>; emits both <code>reasoning_tag_split</code> and <code>gemma4_channel_thought</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><code>gemma4_tool_call</code></td>
+                    <td><code>&lt;|tool_call&gt;call:fs.edit{path:&lt;|"|&gt;a.go&lt;|"|&gt;}&lt;tool_call|&gt;</code></td>
+                    <td>Native <code>tool_use</code> / <code>tool_calls</code> event with canonical JSON arguments.</td>
+                    <td>Raw <code>&lt;|"|&gt;</code> strings plus mixed JSON and double-brace (<code>gemma4_double_brace</code>) recovery; validated against declared tools and required keys.</td>
+                  </tr>
                 </tbody>
               </table>
             </div>
@@ -2421,6 +2433,7 @@ write_source_files(
             <button type="button" class="tab-btn" data-tab="ms-m2">M2 ADK Runtime</button>
             <button type="button" class="tab-btn" data-tab="ms-m3">M3 Parity</button>
             <button type="button" class="tab-btn" data-tab="ms-m4">M4 Evals &amp; A2A</button>
+            <button type="button" class="tab-btn" data-tab="ms-m5">M5 Gemma 4 DSL</button>
           </div>
 
           <div class="tab-panel active" data-tab="ms-matrix">
@@ -2452,6 +2465,11 @@ write_source_files(
                     <td><strong>M4: Evals, A2A &amp; Distribution</strong></td>
                     <td>Hermetic + live matrix eval runner, TUI Eval view, ADK <code>adka2a/v2</code> Agent Card + JSON-RPC/SSE, <code>/v1/runs</code> API + lightweight Go/TS clients, <code>//dist:package</code> + <code>systemd --user</code> unit.</td>
                     <td>Run multi-model eval matrix over recorded cassettes; invoke agent externally via <code>/v1/runs</code> and A2A; install cleanly from <code>//dist:package</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>M5: Gemma 4 DSL Repair &amp; Local-Model Template Resilience</strong></td>
+                    <td>Plane 1 Repair FSM support for Gemma 4 <code>&lt;|channel&gt;thought</code> blocks and <code>&lt;|tool_call&gt;call:name{k:&lt;|"|&gt;raw&lt;|"|&gt;}&lt;tool_call|&gt;</code> DSL (including mixed JSON and <code>call:name{{...}}</code> double-brace recovery) with zero Jinja engine in <code>aidd</code>.</td>
+                    <td>Chunk-invariant unit tests and checked-in Gemma 4 DSL regression cassette pass <code>bazel test //...</code> offline with INV-1 and static zero-CGO preserved.</td>
                   </tr>
                 </tbody>
               </table>
@@ -2499,6 +2517,14 @@ write_source_files(
               <li>Implement hermetic replay + live matrix eval engine with all 6 graders and TUI Eval &amp; Cassette Runner view.</li>
               <li>Expose <code>google.golang.org/adk/server/adka2a/v2</code> Agent Card and JSON-RPC/SSE streaming alongside <code>/v1/runs</code> client packages.</li>
               <li>Build <code>//dist:package</code> release tarball including static <code>aidd</code>, bundled TUI, <code>aid</code> launcher, sample config, and <code>aid.service</code>.</li>
+            </ul>
+          </div>
+
+          <div class="tab-panel" data-tab="ms-m5">
+            <ul>
+              <li>Extend Plane 1's streaming Repair FSM to parse Gemma 4 <code>&lt;|channel&gt;thought\n...&lt;channel|&gt;</code> blocks and <code>&lt;|tool_call&gt;call:name{k:&lt;|"|&gt;raw&lt;|"|&gt;}&lt;tool_call|&gt;</code> tool calls into standard OpenAI/Anthropic events (with mixed JSON-quoted and double-brace <code>call:name{{...}}</code> fallback).</li>
+              <li>Keep zero Jinja rendering inside <code>aidd</code> so <code>llama-server</code>'s native <code>minja</code> engine continues owning GGUF token alignment and KV-cache prefix stability while <code>aidd</code> stays zero-CGO static.</li>
+              <li>Add checked-in Gemma 4 DSL regression cassette to <code>evals/suites/tool-repair-v1.yaml</code> and verify chunk-invariant recovery inside offline <code>bazel test //...</code>.</li>
             </ul>
           </div>
         </div>
