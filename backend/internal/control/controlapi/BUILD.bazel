@@ -1,0 +1,19 @@
+load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "controlapi",
+    srcs = ["api.gen.go"],
+    importpath = "github.com/ak/aid/backend/internal/control/controlapi",
+    visibility = ["//backend:__subpackages__"],
+    deps = ["@com_github_oapi_codegen_runtime//:runtime"],
+)
+
+write_source_files(
+    name = "update_api",
+    diff_test = True,
+    files = {
+        "api.gen.go": "//contracts:gen_go_api",
+    },
+    visibility = ["//visibility:public"],
+)

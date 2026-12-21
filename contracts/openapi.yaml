@@ -1,0 +1,387 @@
+openapi: 3.1.0
+info:
+  title: aid Control Plane API
+  version: 0.1.0
+  description: >
+    Control-plane REST API for the aid (AI Daemon) backend served over the local
+    Unix Domain Socket ($XDG_RUNTIME_DIR/aid/daemon.sock) and optional authenticated TCP.
+servers:
+  - url: http://localhost
+    description: Local UDS control plane
+paths:
+  /healthz:
+    get:
+      operationId: getHealthz
+      summary: Daemon readiness, metadata, and schema status
+      responses:
+        "200":
+          description: Daemon is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /v1/sessions:
+    get:
+      operationId: listSessions
+      summary: List sessions ordered by most recently updated
+      responses:
+        "200":
+          description: List of sessions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionListResponse"
+        "500":
+          description: Internal storage error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      operationId: createSession
+      summary: Create a new session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSessionRequest"
+      responses:
+        "201":
+          description: Session created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal storage error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/lanes:
+    get:
+      operationId: listLanes
+      summary: List configured inference lanes and live health
+      responses:
+        "200":
+          description: Lane summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LaneListResponse"
+  /v1/approvals:
+    get:
+      operationId: listApprovals
+      summary: List pending human-in-the-loop tool approvals
+      responses:
+        "200":
+          description: Pending approval requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalListResponse"
+  /v1/approvals/{approval_id}:
+    post:
+      operationId: decideApproval
+      summary: Submit an operator decision for a pending HITL approval
+      parameters:
+        - name: approval_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApprovalDecisionRequest"
+      responses:
+        "200":
+          description: Decision recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalDecisionResponse"
+        "404":
+          description: Approval not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "400":
+          description: Invalid decision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - version
+        - pid
+        - uptime_ms
+        - db_schema_version
+        - proxy_listen
+        - control_socket
+        - lanes
+      properties:
+        status:
+          type: string
+          enum: ["ok", "degraded"]
+        version:
+          type: string
+        pid:
+          type: integer
+          format: int64
+        uptime_ms:
+          type: integer
+          format: int64
+        db_schema_version:
+          type: integer
+          format: int64
+        proxy_listen:
+          type: string
+        control_socket:
+          type: string
+        lanes:
+          type: array
+          items:
+            $ref: "#/components/schemas/LaneSummary"
+
+    LaneSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - driver
+        - state
+        - active_requests
+        - queued_requests
+      properties:
+        name:
+          type: string
+        driver:
+          type: string
+        state:
+          type: string
+          enum: ["closed", "open", "half_open", "unconfigured"]
+        active_model:
+          type: string
+        active_requests:
+          type: integer
+          format: int64
+        queued_requests:
+          type: integer
+          format: int64
+
+    LaneListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - lanes
+      properties:
+        lanes:
+          type: array
+          items:
+            $ref: "#/components/schemas/LaneSummary"
+
+    Session:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - title
+        - agent_name
+        - workspace_root
+        - policy_profile
+        - state_json
+        - created_at_ns
+        - updated_at_ns
+      properties:
+        session_id:
+          type: string
+        parent_id:
+          type:
+            - string
+            - "null"
+        title:
+          type: string
+        agent_name:
+          type: string
+        workspace_root:
+          type: string
+        policy_profile:
+          type: string
+        state_json:
+          type: string
+        created_at_ns:
+          type: integer
+          format: int64
+        updated_at_ns:
+          type: integer
+          format: int64
+
+    CreateSessionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - agent_name
+        - workspace_root
+      properties:
+        parent_id:
+          type: string
+        title:
+          type: string
+        agent_name:
+          type: string
+        workspace_root:
+          type: string
+        policy_profile:
+          type: string
+
+    SessionListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - sessions
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Session"
+
+    ApprovalRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - approval_id
+        - session_id
+        - tool_name
+        - capability_tier
+        - args_summary
+        - sandbox_profile
+        - status
+        - created_at_ns
+      properties:
+        approval_id:
+          type: string
+        session_id:
+          type: string
+        tool_name:
+          type: string
+        capability_tier:
+          type: string
+          enum:
+            - read_only
+            - workspace_write
+            - exec_shell
+            - network
+            - destructive
+            - unknown
+        args_summary:
+          type: string
+        diff_preview:
+          type: string
+        sandbox_profile:
+          type: string
+        status:
+          type: string
+          enum: ["pending", "approve_once", "approve_session", "deny", "timeout"]
+        created_at_ns:
+          type: integer
+          format: int64
+        expires_at_ns:
+          type: integer
+          format: int64
+
+    ApprovalListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - approvals
+      properties:
+        approvals:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalRequest"
+
+    ApprovalDecisionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - decision
+      properties:
+        decision:
+          type: string
+          enum: ["approve_once", "approve_session", "deny"]
+        reason:
+          type: string
+
+    ApprovalDecisionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - approval_id
+        - status
+        - decided_at_ns
+      properties:
+        approval_id:
+          type: string
+        status:
+          type: string
+          enum: ["approve_once", "approve_session", "deny"]
+        decided_at_ns:
+          type: integer
+          format: int64
+
+    EventEnvelope:
+      type: object
+      additionalProperties: false
+      required:
+        - seq
+        - ts_ns
+        - topic
+        - payload
+      properties:
+        seq:
+          type: integer
+          format: int64
+        ts_ns:
+          type: integer
+          format: int64
+        topic:
+          type: string
+        trace_id:
+          type: string
+        session_id:
+          type: string
+        run_id:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+        - message
+      properties:
+        error:
+          type: string
+        message:
+          type: string

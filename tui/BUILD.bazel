@@ -1,0 +1,83 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_test")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
+load("@npm//:defs.bzl", "npm_link_all_packages")
+
+npm_link_all_packages(name = "node_modules")
+
+js_library(
+    name = "pkg_json",
+    srcs = ["package.json"],
+)
+
+write_source_files(
+    name = "update_api",
+    diff_test = True,
+    files = {
+        "src/client/api.gen.d.ts": "//contracts:gen_ts_api",
+    },
+    visibility = ["//visibility:public"],
+)
+
+ts_project(
+    name = "tui_lib",
+    srcs = glob([
+        "src/**/*.d.ts",
+        "src/**/*.ts",
+        "src/**/*.tsx",
+    ]),
+    declaration = True,
+    extends = "//:tsconfig_base",
+    out_dir = "dist",
+    root_dir = "src",
+    source_map = True,
+    transpiler = "tsc",
+    tsconfig = ":tsconfig.json",
+    deps = [
+        ":node_modules/@types/node",
+        ":node_modules/@types/react",
+        ":node_modules/ink",
+        ":node_modules/ink-testing-library",
+        ":node_modules/react",
+        ":pkg_json",
+    ],
+)
+
+js_binary(
+    name = "aid_tui",
+    data = [
+        ":node_modules",
+        ":pkg_json",
+        ":tui_lib",
+        "//backend/cmd/aidd",
+    ],
+    entry_point = "dist/index.js",
+    env = {
+        "AID_DAEMON_BIN": "$(rootpath //backend/cmd/aidd)",
+    },
+    visibility = ["//visibility:public"],
+)
+
+js_test(
+    name = "tui_test",
+    data = [
+        ":node_modules",
+        ":pkg_json",
+        ":tui_lib",
+    ],
+    entry_point = "dist/app.test.js",
+)
+
+js_test(
+    name = "e2e_autospawn_test",
+    data = [
+        ":node_modules",
+        ":pkg_json",
+        ":tui_lib",
+        "//backend/cmd/aidd",
+    ],
+    entry_point = "dist/e2e-autospawn.test.js",
+    env = {
+        "AID_DAEMON_BIN": "$(rootpath //backend/cmd/aidd)",
+    },
+)

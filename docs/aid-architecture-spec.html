@@ -1,0 +1,2676 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>aid (AI Daemon) — Architecture &amp; Engineering Specification v1.0</title>
+  <style>
+    :root {
+      --bg: #0c1016;
+      --bg-elevated: #121822;
+      --bg-card: #151c28;
+      --bg-code: #0a0e14;
+      --border: #253042;
+      --border-strong: #34445e;
+      --text: #e6ecf5;
+      --text-muted: #98a6bd;
+      --text-dim: #6f7e96;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.14);
+      --green: #3fb950;
+      --green-soft: rgba(63, 185, 80, 0.14);
+      --amber: #d29922;
+      --amber-soft: rgba(210, 153, 34, 0.14);
+      --red: #f85149;
+      --red-soft: rgba(248, 81, 73, 0.14);
+      --purple: #a371f7;
+      --purple-soft: rgba(163, 113, 247, 0.14);
+      --cyan: #39c5cf;
+      --cyan-soft: rgba(57, 197, 207, 0.14);
+      --shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+      --radius: 10px;
+      --radius-sm: 6px;
+      --sidebar-w: 290px;
+      --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    html[data-theme="light"] {
+      --bg: #f6f8fb;
+      --bg-elevated: #ffffff;
+      --bg-card: #ffffff;
+      --bg-code: #f0f3f8;
+      --border: #d5dde8;
+      --border-strong: #b4c1d4;
+      --text: #141b26;
+      --text-muted: #4a5970;
+      --text-dim: #69788f;
+      --accent: #0969da;
+      --accent-soft: rgba(9, 105, 218, 0.1);
+      --green: #1a7f37;
+      --green-soft: rgba(26, 127, 55, 0.1);
+      --amber: #9a6700;
+      --amber-soft: rgba(154, 103, 0, 0.1);
+      --red: #cf222e;
+      --red-soft: rgba(207, 34, 46, 0.1);
+      --purple: #6639ba;
+      --purple-soft: rgba(102, 57, 186, 0.1);
+      --cyan: #0b7a85;
+      --cyan-soft: rgba(11, 122, 133, 0.1);
+      --shadow: 0 6px 20px rgba(20, 27, 38, 0.08);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      font-size: 15px;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    code, pre, kbd {
+      font-family: var(--mono);
+    }
+
+    p code, li code, td code, th code, summary code {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.1em 0.38em;
+      font-size: 0.87em;
+      color: var(--cyan);
+    }
+
+    kbd {
+      display: inline-block;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      border-bottom-width: 2px;
+      border-radius: 4px;
+      padding: 0.08em 0.42em;
+      font-size: 0.8em;
+      color: var(--text);
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    /* Sidebar */
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      background: var(--bg-elevated);
+      border-right: 1px solid var(--border);
+      padding: 20px 16px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-badge {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, var(--accent), var(--purple));
+      color: #fff;
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 0.92rem;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .brand-title h1 {
+      margin: 0;
+      font-size: 1.02rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-title span {
+      display: block;
+      font-size: 0.74rem;
+      color: var(--text-muted);
+      font-family: var(--mono);
+    }
+
+    .icon-btn {
+      background: var(--bg-card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      font-size: 0.78rem;
+      cursor: pointer;
+      font-family: var(--sans);
+      white-space: nowrap;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .icon-btn:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .search-wrap {
+      position: relative;
+    }
+
+    .search-input {
+      width: 100%;
+      background: var(--bg-code);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      font-size: 0.84rem;
+      font-family: var(--sans);
+      outline: none;
+    }
+
+    .search-input:focus {
+      border-color: var(--accent);
+    }
+
+    .search-meta {
+      margin-top: 5px;
+      font-size: 0.72rem;
+      color: var(--text-dim);
+      font-family: var(--mono);
+      min-height: 1.1em;
+    }
+
+    .toc {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .toc-group-label {
+      margin: 10px 6px 4px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-dim);
+    }
+
+    .toc a {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      border-left: 2px solid transparent;
+      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .toc a .num {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--text-dim);
+      min-width: 1.5em;
+    }
+
+    .toc a:hover {
+      background: var(--accent-soft);
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .toc a.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-left-color: var(--accent);
+      font-weight: 600;
+    }
+
+    .toc a.filtered-out {
+      display: none;
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 0.74rem;
+      color: var(--text-dim);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .sidebar-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    /* Main Content */
+    .main {
+      padding: 36px 46px 96px;
+      max-width: 1140px;
+      width: 100%;
+    }
+
+    .doc-header {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px 30px;
+      box-shadow: var(--shadow);
+      margin-bottom: 30px;
+    }
+
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 0.74rem;
+      font-family: var(--mono);
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-muted);
+    }
+
+    .pill.accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(88, 166, 255, 0.35); }
+    .pill.green { background: var(--green-soft); color: var(--green); border-color: rgba(63, 185, 80, 0.35); }
+    .pill.amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(210, 153, 34, 0.35); }
+    .pill.red { background: var(--red-soft); color: var(--red); border-color: rgba(248, 81, 73, 0.35); }
+    .pill.purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(163, 113, 247, 0.35); }
+    .pill.cyan { background: var(--cyan-soft); color: var(--cyan); border-color: rgba(57, 197, 207, 0.35); }
+
+    .doc-header h1 {
+      margin: 0 0 8px;
+      font-size: 2rem;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+
+    .doc-header .subtitle {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 1rem;
+      max-width: 78ch;
+    }
+
+    .meta-grid {
+      margin-top: 20px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+      border-top: 1px solid var(--border);
+      padding-top: 16px;
+    }
+
+    .meta-cell {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 12px;
+    }
+
+    .meta-cell .label {
+      font-size: 0.69rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      font-weight: 700;
+    }
+
+    .meta-cell .value {
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      margin-top: 2px;
+      color: var(--text);
+    }
+
+    section.spec-section {
+      margin-bottom: 42px;
+      scroll-margin-top: 24px;
+    }
+
+    section.spec-section.search-hidden {
+      display: none;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+      margin-bottom: 16px;
+    }
+
+    .section-num {
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid rgba(88, 166, 255, 0.3);
+      padding: 2px 8px;
+      border-radius: 5px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 1.42rem;
+      letter-spacing: -0.015em;
+    }
+
+    h3 {
+      margin: 22px 0 10px;
+      font-size: 1.08rem;
+      color: var(--text);
+      scroll-margin-top: 24px;
+    }
+
+    h4 {
+      margin: 16px 0 8px;
+      font-size: 0.94rem;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    p {
+      margin: 0 0 12px;
+    }
+
+    ul, ol {
+      margin: 0 0 14px;
+      padding-left: 22px;
+    }
+
+    li {
+      margin-bottom: 5px;
+    }
+
+    /* Cards & Grids */
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+      margin: 14px 0 18px;
+    }
+
+    .card-grid.three {
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+    }
+
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 0.95rem;
+      margin-bottom: 8px;
+    }
+
+    .card p:last-child, .card ul:last-child {
+      margin-bottom: 0;
+    }
+
+    .inv-card {
+      border-top: 3px solid var(--accent);
+    }
+
+    .inv-card.green { border-top-color: var(--green); }
+    .inv-card.amber { border-top-color: var(--amber); }
+    .inv-card.red { border-top-color: var(--red); }
+    .inv-card.purple { border-top-color: var(--purple); }
+    .inv-card.cyan { border-top-color: var(--cyan); }
+
+    /* Callouts */
+    .callout {
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      background: var(--bg-card);
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+      padding: 12px 16px;
+      margin: 14px 0 18px;
+      font-size: 0.92rem;
+    }
+
+    .callout.warn { border-left-color: var(--amber); background: var(--amber-soft); }
+    .callout.danger { border-left-color: var(--red); background: var(--red-soft); }
+    .callout.good { border-left-color: var(--green); background: var(--green-soft); }
+
+    .callout strong {
+      display: block;
+      margin-bottom: 3px;
+      font-size: 0.88rem;
+      letter-spacing: 0.01em;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin: 14px 0 18px;
+      background: var(--bg-card);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+
+    thead {
+      background: var(--bg-elevated);
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover {
+      background: var(--accent-soft);
+    }
+
+    /* Code blocks */
+    .code-wrap {
+      position: relative;
+      margin: 12px 0 18px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-code);
+      overflow: hidden;
+    }
+
+    .code-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+
+    .copy-btn {
+      background: transparent;
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 8px;
+      font-size: 0.72rem;
+      font-family: var(--mono);
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .copy-btn:hover {
+      color: var(--text);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .copy-btn.copied {
+      color: var(--green);
+      border-color: var(--green);
+      background: var(--green-soft);
+    }
+
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-size: 0.82rem;
+      line-height: 1.54;
+      color: var(--text);
+    }
+
+    /* Diagrams */
+    .diagram-box {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin: 16px 0 20px;
+      overflow-x: auto;
+    }
+
+    .diagram-box svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 720px;
+    }
+
+    .diagram-caption {
+      margin-top: 10px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      text-align: center;
+      font-family: var(--mono);
+    }
+
+    /* Tabs */
+    .tabs {
+      margin: 14px 0 20px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-card);
+      overflow: hidden;
+    }
+
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px;
+      padding: 8px 8px 0;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .tab-btn {
+      background: transparent;
+      color: var(--text-muted);
+      border: 1px solid transparent;
+      border-bottom: none;
+      border-radius: 6px 6px 0 0;
+      padding: 7px 14px;
+      font-size: 0.83rem;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: var(--sans);
+      margin-bottom: -1px;
+    }
+
+    .tab-btn:hover {
+      color: var(--text);
+      background: var(--accent-soft);
+    }
+
+    .tab-btn.active {
+      background: var(--bg-card);
+      color: var(--accent);
+      border-color: var(--border);
+      border-bottom: 1px solid var(--bg-card);
+    }
+
+    .tab-panel {
+      display: none;
+      padding: 16px 18px;
+    }
+
+    .tab-panel.active {
+      display: block;
+    }
+
+    .tab-panel > .code-wrap:last-child,
+    .tab-panel > .table-wrap:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Details */
+    details {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      margin: 12px 0;
+      overflow: hidden;
+    }
+
+    summary {
+      padding: 10px 14px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.9rem;
+      background: var(--bg-elevated);
+      user-select: none;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    summary::-webkit-details-marker {
+      display: none;
+    }
+
+    summary::after {
+      content: "+";
+      font-family: var(--mono);
+      font-size: 1rem;
+      color: var(--accent);
+    }
+
+    details[open] summary::after {
+      content: "-";
+    }
+
+    details[open] summary {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .details-body {
+      padding: 14px 16px;
+    }
+
+    .details-body > *:last-child {
+      margin-bottom: 0;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 14px;
+    }
+
+    /* TUI Wireframe */
+    .tui-frame {
+      background: #070a0f;
+      color: #d6e1f0;
+      border: 1px solid #30415a;
+      border-radius: var(--radius);
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      line-height: 1.45;
+      overflow-x: auto;
+      padding: 12px 14px;
+      margin: 12px 0;
+      white-space: pre;
+    }
+
+    .sev-crit { color: var(--red); font-weight: 700; }
+    .sev-high { color: var(--amber); font-weight: 700; }
+    .sev-med { color: var(--cyan); font-weight: 700; }
+
+    /* Responsive */
+    .mobile-bar {
+      display: none;
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    @media (max-width: 980px) {
+      .layout {
+        grid-template-columns: 1fr;
+      }
+      .mobile-bar {
+        display: flex;
+      }
+      .sidebar {
+        display: none;
+        position: fixed;
+        inset: 48px 0 0 0;
+        height: calc(100vh - 48px);
+        z-index: 40;
+      }
+      .sidebar.open {
+        display: flex;
+      }
+      .main {
+        padding: 20px 18px 64px;
+      }
+      .doc-header {
+        padding: 20px;
+      }
+      .doc-header h1 {
+        font-size: 1.55rem;
+      }
+    }
+
+    /* Print */
+    @media print {
+      :root {
+        --bg: #ffffff;
+        --bg-elevated: #f6f8fa;
+        --bg-card: #ffffff;
+        --bg-code: #f6f8fa;
+        --border: #d0d7de;
+        --border-strong: #afb8c1;
+        --text: #111827;
+        --text-muted: #374151;
+        --text-dim: #6b7280;
+        --accent: #0969da;
+        --cyan: #0b7a85;
+      }
+      .layout { grid-template-columns: 1fr; }
+      .sidebar, .mobile-bar, .copy-btn, .icon-btn { display: none !important; }
+      .main { max-width: none; padding: 0; }
+      .doc-header, .card, .diagram-box, .code-wrap, .table-wrap, details {
+        box-shadow: none !important;
+        break-inside: avoid;
+      }
+      .tab-panel { display: block !important; border-top: 1px solid var(--border); }
+      .tab-bar { display: none !important; }
+      details .details-body { display: block !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="mobile-bar">
+    <strong>aid — Architecture Spec v1.0</strong>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="icon-btn" id="mobileThemeBtn">Theme</button>
+      <button type="button" class="icon-btn" id="mobileMenuBtn">Menu</button>
+    </div>
+  </div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Specification navigation">
+      <div class="brand">
+        <div class="brand-title">
+          <div class="brand-badge">aid</div>
+          <div>
+            <h1>aid (AI Daemon)</h1>
+            <span>ARCH SPEC v1.0</span>
+          </div>
+        </div>
+        <button type="button" class="icon-btn" id="themeToggle" title="Toggle dark/light theme">Light</button>
+      </div>
+
+      <div class="search-wrap">
+        <input type="search" id="specSearch" class="search-input" placeholder="Filter sections &amp; terms..." aria-label="Filter specification sections">
+        <div class="search-meta" id="searchMeta">11 sections indexed</div>
+      </div>
+
+      <nav class="toc" id="tocNav">
+        <div class="toc-group-label">Overview</div>
+        <a href="#overview" class="active"><span class="num">00</span>Executive Overview</a>
+        <div class="toc-group-label">Architecture</div>
+        <a href="#invariants"><span class="num">01</span>Architectural Invariants</a>
+        <a href="#topology"><span class="num">02</span>Three-Layer Topology</a>
+        <div class="toc-group-label">Core Planes</div>
+        <a href="#plane1"><span class="num">03</span>Plane 1: Inference Gateway</a>
+        <a href="#plane2"><span class="num">04</span>Plane 2: ADK v2 Runtime</a>
+        <a href="#control-tui"><span class="num">05</span>Control Plane &amp; Ink TUI</a>
+        <div class="toc-group-label">Data &amp; Quality</div>
+        <a href="#storage"><span class="num">06</span>SQLite &amp; Cassette Schemas</a>
+        <a href="#evals"><span class="num">07</span>Evaluation &amp; Benchmarks</a>
+        <div class="toc-group-label">Build &amp; Delivery</div>
+        <a href="#bazel"><span class="num">08</span>Bazel 9 Build Graph</a>
+        <a href="#fmea"><span class="num">09</span>Threat Model &amp; FMEA</a>
+        <a href="#roadmap"><span class="num">10</span>Roadmap &amp; Extensions</a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-actions">
+          <button type="button" class="icon-btn" id="expandAllBtn">Expand all</button>
+          <button type="button" class="icon-btn" id="collapseAllBtn">Collapse all</button>
+          <button type="button" class="icon-btn" onclick="window.print()">Print</button>
+        </div>
+        <div>Status: Draft v1.0 &middot; Option A (Spec Only)</div>
+        <div>Target: <code>~/projects/aid</code></div>
+      </div>
+    </aside>
+
+    <main class="main" id="mainContent">
+      <header class="doc-header">
+        <div class="status-strip">
+          <span class="pill accent">SPEC v1.0 &middot; DRAFT</span>
+          <span class="pill green">GO + ADK v2</span>
+          <span class="pill purple">TS / NODE + INK TUI</span>
+          <span class="pill cyan">BAZEL 9 BZLMOD</span>
+          <span class="pill amber">OPTION A: SPEC ONLY</span>
+        </div>
+        <h1><code>aid</code> (AI Daemon) — Architecture &amp; Engineering Specification</h1>
+        <p class="subtitle">
+          A dual-mode AI harness combining a wire-faithful, low-TTFT inference gateway (Plane 1) with an in-process Google ADK v2 agentic runtime, <code>bwrap</code>-sandboxed tool engine, and HITL policy system (Plane 2), fronted by a detachable TypeScript/Node.js Ink TUI (Plane 3) and controlled end-to-end by Bazel 9 Bzlmod.
+        </p>
+
+        <div class="meta-grid">
+          <div class="meta-cell">
+            <div class="label">Project / Repo</div>
+            <div class="value">aid &middot; ~/projects/aid</div>
+          </div>
+          <div class="meta-cell">
+            <div class="label">Backend Binary</div>
+            <div class="value">aidd (static Go, zero CGO)</div>
+          </div>
+          <div class="meta-cell">
+            <div class="label">Agent Framework</div>
+            <div class="value">google.golang.org/adk/v2</div>
+          </div>
+          <div class="meta-cell">
+            <div class="label">Control Plane</div>
+            <div class="value">OpenAPI 3.1 + REST/SSE/WS</div>
+          </div>
+          <div class="meta-cell">
+            <div class="label">Persistence</div>
+            <div class="value">SQLite (WAL) + JSONL</div>
+          </div>
+          <div class="meta-cell">
+            <div class="label">Default Sandbox</div>
+            <div class="value">Linux bwrap (strict)</div>
+          </div>
+          <div class="meta-cell">
+            <div class="label">Proxy Port</div>
+            <div class="value">127.0.0.1:4000 (HTTP+SSE)</div>
+          </div>
+          <div class="meta-cell">
+            <div class="label">Spec Date</div>
+            <div class="value">2026-12-21</div>
+          </div>
+        </div>
+      </header>
+
+      <!-- SECTION 00 -->
+      <section class="spec-section" id="overview" data-title="Executive Overview and Verified Environment Baseline">
+        <div class="section-head">
+          <span class="section-num">00</span>
+          <h2>Executive Overview &amp; Verified Environment Baseline</h2>
+        </div>
+
+        <p>
+          <code>aid</code> is designed for two jobs that usually force teams to maintain two incompatible codebases: sitting transparently <em>between</em> existing AI applications (Claude Code, Codex, Aider, OpenCode, custom services) and inference servers (local <code>llama-swap</code>/<code>llama.cpp</code>, vLLM, Ollama, and cloud OpenAI/Anthropic/Gemini APIs), and running a full standalone agentic CLI/daemon runtime with sandboxing, MCP toolsets, approvals, compaction, memory, and evals.
+        </p>
+
+        <div class="card-grid">
+          <div class="card">
+            <div class="card-title">Binary &amp; CLI Dispatch Split <span class="pill accent">UX</span></div>
+            <ul>
+              <li><strong><code>aidd</code> (Go static binary):</strong> Single-process daemon hosting Plane 1 (inference gateway), Plane 2 (ADK v2 agent runtime), SQLite/cassette store, A2A server, and control-plane endpoints. Also runnable directly for headless subcommands.</li>
+              <li><strong><code>aid</code> (User CLI launcher):</strong> Routes <em>interactive</em> commands (<code>aid</code>, <code>aid chat</code>, <code>aid inspect</code>, <code>aid eval --ui</code>) to the Node/Ink TUI after ensuring <code>aidd</code> is running on <code>daemon.sock</code> (auto-spawn &lt;100ms). Routes <em>headless</em> commands (<code>aid serve</code>, <code>aid run --json</code>, <code>aid eval run</code>, <code>aid proxy</code>, <code>aid daemon status|stop</code>, <code>aid doctor</code>) directly to <code>aidd</code> (~5ms startup, zero Node launch overhead).</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Why Ink Over OpenTUI <span class="pill purple">TUI LOCK</span></div>
+            <p>
+              For Node.js <code>v26.15.1</code> built hermetically under Bazel 9 <code>rules_js</code>, <strong>Ink (<code>ink</code> + <code>react</code> + <code>ink-testing-library</code>)</strong> is locked for v1:
+            </p>
+            <ul>
+              <li>Pure JS/TS + WASM Yoga layout compiles cleanly via <code>aspect_rules_ts</code> with zero native FFI/shared-library packaging friction (OpenTUI targets Bun <code>bun:ffi</code>; Node FFI is experimental).</li>
+              <li>Tests run hermetically inside <code>bazel test //tui/...</code> without needing a real PTY.</li>
+              <li>A <strong>30Hz (33ms) event coalescing store + <code>&lt;Static&gt;</code> committed history + virtualized viewports</strong> eliminates streaming flicker and GC stalls at 150+ tok/s.</li>
+              <li>Because <code>aidd</code> owns 100% of state behind the UDS/WS contract, an OpenTUI or web client can be added later without touching Go.</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>Verified Local Host Baseline (2026-12-21)</h3>
+        <p>Every toolchain dependency pinned by this specification was verified empirically on the target Linux host before locking the design:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tool / Capability</th>
+                <th>Verified Path / Version</th>
+                <th>Role in <code>aid</code></th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Bazel</td>
+                <td><code>bazel 9.3.1</code> (<code>/home/ak/.asdf/shims/bazel</code>)</td>
+                <td>Single hermetic build, codegen, test &amp; packaging graph</td>
+                <td>Bzlmod-only (<code>MODULE.bazel</code>, no legacy <code>WORKSPACE</code>). Optional future: <code>bazelisk</code>, <code>ibazel</code>, <code>buildifier</code>.</td>
+              </tr>
+              <tr>
+                <td>Go Toolchain</td>
+                <td><code>go1.27.5 linux/amd64</code></td>
+                <td>Backend daemon <code>aidd</code> (Plane 1 + Plane 2)</td>
+                <td>First-party official <code>google.golang.org/adk/v2</code> support.</td>
+              </tr>
+              <tr>
+                <td>Google ADK v2</td>
+                <td><code>google.golang.org/adk/v2</code></td>
+                <td>Plane 2 agent runtime, graph engine, plugins, MCP, A2A</td>
+                <td><code>model.LLM</code> interface uses Go <code>iter.Seq2</code> streaming iterator; Rust ADK is community-only.</td>
+              </tr>
+              <tr>
+                <td>Node.js / npm</td>
+                <td><code>v26.15.1</code> / <code>npm 11.21.3</code></td>
+                <td>Plane 3 Ink TUI runtime &amp; TS contract codegen</td>
+                <td>Pinned hermetically via <code>rules_js</code> Node toolchain extension.</td>
+              </tr>
+              <tr>
+                <td>pnpm</td>
+                <td><code>12.23.0</code> (<code>/home/ak/.local/share/pnpm/bin/pnpm</code>)</td>
+                <td>Lockfile source for <code>npm.npm_translate_lock</code></td>
+                <td>Required by Bazel <code>rules_js</code> sandboxed <code>node_modules</code> linking.</td>
+              </tr>
+              <tr>
+                <td>Bubblewrap</td>
+                <td><code>/usr/bin/bwrap</code></td>
+                <td>Default OS namespace sandbox for Plane 2 tools</td>
+                <td>Available locally; <code>strict</code> mode fails closed if removed.</td>
+              </tr>
+              <tr>
+                <td>Docker</td>
+                <td><code>Docker 29.10.2</code> (<code>/usr/bin/docker</code>)</td>
+                <td>Optional per-session container sandbox driver</td>
+                <td>Opt-in alternative to <code>bwrap</code> via <code>sandbox.driver = docker</code>.</td>
+              </tr>
+              <tr>
+                <td>SQLite CLI</td>
+                <td><code>/usr/bin/sqlite3</code></td>
+                <td>Local inspection &amp; diagnostics</td>
+                <td>Daemon embeds pure-Go <code>modernc.org/sqlite</code> (zero CGO, WAL + FTS5).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 01 -->
+      <section class="spec-section" id="invariants" data-title="Six Non-Negotiable Architectural Invariants">
+        <div class="section-head">
+          <span class="section-num">01</span>
+          <h2>Six Non-Negotiable Architectural Invariants</h2>
+        </div>
+
+        <p>Every subsystem, code review, and Bazel test gate MUST preserve these six invariants. Violations are treated as architectural defects, not style preferences.</p>
+
+        <div class="card-grid">
+          <div class="card inv-card">
+            <div class="card-title">INV-1: Zero-ADK Pass-Through Hot Path <span class="pill accent">WIRE</span></div>
+            <p>When Plane 1 proxies traffic whose ingress dialect equals its egress dialect (e.g., Anthropic &rarr; Anthropic, OpenAI &rarr; OpenAI), request and response payloads <strong>never</strong> round-trip through ADK's <code>genai.Content</code>. Vendor-native fields (<code>cache_control</code> breakpoints, thinking-block signatures, <code>reasoning_effort</code>, <code>llama.cpp</code> <code>cache_prompt</code> / <code>slot_id</code> / <code>grammar</code>) survive losslessly.</p>
+          </div>
+
+          <div class="card inv-card cyan">
+            <div class="card-title">INV-2: Byte-Stable Prompt Prefix <span class="pill cyan">KV-CACHE</span></div>
+            <p>Neither Plane 1 canonicalization nor Plane 2 context assembly may mutate or reorder <code>[system_prompt, canonical_tools, historical_turns[0..N-1]]</code> between turns. Tool schemas are sorted deterministically by name with canonical JSON keys; dynamic context (timestamps, git hints, budget warnings) is appended strictly at the <strong>tail</strong> (latest turn). Every request computes SHA-256 <code>prefix_hash</code> and records <code>kv_prefix_status: hit | miss | partial</code>.</p>
+          </div>
+
+          <div class="card inv-card green">
+            <div class="card-title">INV-3: Bounded Streaming Latency <span class="pill green">TTFT</span></div>
+            <p>The Plane 1 streaming parser is a finite state machine with a fixed tag lookahead window (<strong>32 bytes</strong> default). Normal prose flushes immediately to the caller without full-response buffering. Buffering activates <em>only</em> inside detected reasoning blocks or candidate tool-call syntax and is hard-capped at <code>max_repair_buffer_bytes</code> (<strong>256 KiB</strong> default). On cap overflow, the parser fails over to safe raw emission and flags <code>repair_overflow</code>.</p>
+          </div>
+
+          <div class="card inv-card red">
+            <div class="card-title">INV-4: Fail-Closed Security &amp; Sandbox <span class="pill red">SEC</span></div>
+            <p>Unknown tool capabilities, policy evaluation errors, secret-scrubber failures, or a missing <code>/usr/bin/bwrap</code> binary under <code>sandbox.mode: strict</code> MUST <strong>fail closed</strong>. The daemon never silently downgrades to unsandboxed execution, never passes host API keys into child tool environments, and never writes unscrubbed secrets into SQLite, logs, OTel spans, or JSONL cassettes.</p>
+          </div>
+
+          <div class="card inv-card purple">
+            <div class="card-title">INV-5: Single Machine-Readable Contract <span class="pill purple">ABI</span></div>
+            <p><code>contracts/openapi.yaml</code> and <code>contracts/events.schema.json</code> are the sole source of truth for control-plane types shared between Go (<code>oapi-codegen</code>) and TypeScript (<code>openapi-typescript</code>). Hand-duplicated DTO structs are prohibited; <code>bazel test //contracts:drift_test</code> fails CI/builds on any ungenerated mismatch.</p>
+          </div>
+
+          <div class="card inv-card amber">
+            <div class="card-title">INV-6: Hermetic Offline Determinism <span class="pill amber">TEST</span></div>
+            <p>Every Plane 1 exchange and optional Plane 2 tool invocation can be captured as a scrubbed JSONL cassette. Default <code>bazel test //...</code> executes 100% offline inside Bazel's network-isolated sandbox against cassettes—testing dialect translation, repair FSM edge cases, ADK workflows, policy gates, compaction, and Ink TUI state with zero live LLM flakiness.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 02 -->
+      <section class="spec-section" id="topology" data-title="Three-Layer System Topology and Plane Boundary Matrix">
+        <div class="section-head">
+          <span class="section-num">02</span>
+          <h2>Three-Layer System Topology &amp; Plane Boundary Matrix</h2>
+        </div>
+
+        <p><code>aid</code> separates traffic into three cleanly scoped layers inside a single monorepo. Plane 1 has <strong>zero import dependency</strong> on <code>google.golang.org/adk/v2</code>; Plane 2 calls Plane 1 via an in-process Go adapter (<code>GatewayLLM</code>) with no loopback HTTP hop; Plane 3 (Ink TUI) is a thin detachable view layer over the UDS/WS control plane.</p>
+
+        <div class="diagram-box">
+          <svg viewBox="0 0 980 510" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="aid Three-Layer System Topology">
+            <defs>
+              <marker id="arrBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+              </marker>
+              <marker id="arrPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#a371f7"/>
+              </marker>
+              <marker id="arrGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+              </marker>
+              <marker id="arrCyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#39c5cf"/>
+              </marker>
+            </defs>
+
+            <!-- Top Callers Row -->
+            <rect x="24" y="16" width="286" height="68" rx="9" fill="#151c28" stroke="#58a6ff" stroke-width="1.5"/>
+            <text x="167" y="40" text-anchor="middle" fill="#e6ecf5" font-size="13" font-weight="700" font-family="ui-sans-serif, sans-serif">Third-Party CLI / IDE Agents</text>
+            <text x="167" y="59" text-anchor="middle" fill="#98a6bd" font-size="11" font-family="ui-monospace, monospace">Claude Code · Codex · Aider · OpenCode</text>
+            <text x="167" y="74" text-anchor="middle" fill="#58a6ff" font-size="10" font-family="ui-monospace, monospace">OPENAI / ANTHROPIC / GEMINI HTTP+SSE</text>
+
+            <rect x="347" y="16" width="286" height="68" rx="9" fill="#151c28" stroke="#39c5cf" stroke-width="1.5"/>
+            <text x="490" y="40" text-anchor="middle" fill="#e6ecf5" font-size="13" font-weight="700" font-family="ui-sans-serif, sans-serif">Custom Apps, Scripts &amp; Peer Agents</text>
+            <text x="490" y="59" text-anchor="middle" fill="#98a6bd" font-size="11" font-family="ui-monospace, monospace">HTTP SDK · aid run --json · A2A</text>
+            <text x="490" y="74" text-anchor="middle" fill="#39c5cf" font-size="10" font-family="ui-monospace, monospace">/v1/runs · /v1/sessions · agent-card.json</text>
+
+            <rect x="670" y="16" width="286" height="68" rx="9" fill="#151c28" stroke="#a371f7" stroke-width="1.5"/>
+            <text x="813" y="40" text-anchor="middle" fill="#e6ecf5" font-size="13" font-weight="700" font-family="ui-sans-serif, sans-serif">Plane 3: Node.js + Ink TUI</text>
+            <text x="813" y="59" text-anchor="middle" fill="#98a6bd" font-size="11" font-family="ui-monospace, monospace">Workspace · Proxy Inspector · Eval UI</text>
+            <text x="813" y="74" text-anchor="middle" fill="#a371f7" font-size="10" font-family="ui-monospace, monospace">30Hz Coalesced Store · &lt;Static&gt; Views</text>
+
+            <!-- Connectors into Daemon -->
+            <!-- Pass-through direct line around Plane 2 into Plane 1 -->
+            <path d="M 105 84 L 105 280" stroke="#58a6ff" stroke-width="2" fill="none" marker-end="url(#arrBlue)"/>
+            <rect x="34" y="106" width="136" height="22" rx="4" fill="#0c1016" stroke="#58a6ff" stroke-width="1"/>
+            <text x="102" y="121" text-anchor="middle" fill="#58a6ff" font-size="10" font-family="ui-monospace, monospace">:4000 (Zero-ADK path)</text>
+
+            <!-- Apps to Plane 2 -->
+            <path d="M 490 84 L 490 148" stroke="#39c5cf" stroke-width="2" fill="none" marker-end="url(#arrCyan)"/>
+            <text x="500" y="118" fill="#39c5cf" font-size="10" font-family="ui-monospace, monospace">REST/SSE + A2A</text>
+
+            <!-- TUI to Control Plane -->
+            <path d="M 813 84 L 813 148" stroke="#a371f7" stroke-width="2" fill="none" marker-end="url(#arrPurple)" marker-start="url(#arrPurple)"/>
+            <text x="822" y="118" fill="#a371f7" font-size="10" font-family="ui-monospace, monospace">UDS daemon.sock (0600)</text>
+
+            <!-- Daemon Outer Container -->
+            <rect x="190" y="130" width="766" height="284" rx="12" fill="#101620" stroke="#34445e" stroke-width="2"/>
+            <text x="208" y="150" fill="#e6ecf5" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">GO DAEMON  aidd  (single static binary · zero CGO)</text>
+            <text x="938" y="150" text-anchor="end" fill="#6f7e96" font-size="10" font-family="ui-monospace, monospace">contracts/openapi.yaml + events.schema.json</text>
+
+            <!-- Plane 2 Box -->
+            <rect x="210" y="160" width="528" height="96" rx="8" fill="#171f2e" stroke="#39c5cf" stroke-width="1.4"/>
+            <text x="226" y="179" fill="#39c5cf" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">PLANE 2: Agentic Runtime  (google.golang.org/adk/v2)</text>
+            <rect x="224" y="189" width="120" height="54" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="284" y="209" text-anchor="middle" fill="#e6ecf5" font-size="10.5" font-weight="600">llmagent + Graphs</text>
+            <text x="284" y="224" text-anchor="middle" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">Seq/Par/Loop</text>
+            <text x="284" y="236" text-anchor="middle" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">adka2a/v2</text>
+
+            <rect x="354" y="189" width="120" height="54" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="414" y="209" text-anchor="middle" fill="#e6ecf5" font-size="10.5" font-weight="600">Policy &amp; HITL</text>
+            <text x="414" y="224" text-anchor="middle" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">ADK plugin hooks</text>
+            <text x="414" y="236" text-anchor="middle" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">allow/ask/deny</text>
+
+            <rect x="484" y="189" width="118" height="54" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="543" y="209" text-anchor="middle" fill="#e6ecf5" font-size="10.5" font-weight="600">Context / Memory</text>
+            <text x="543" y="224" text-anchor="middle" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">75%->35% compact</text>
+            <text x="543" y="236" text-anchor="middle" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">Artifacts + FTS5</text>
+
+            <rect x="612" y="189" width="114" height="54" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="669" y="209" text-anchor="middle" fill="#e6ecf5" font-size="10.5" font-weight="600">Tools + MCP</text>
+            <text x="669" y="224" text-anchor="middle" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">bwrap sandbox</text>
+            <text x="669" y="236" text-anchor="middle" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">(Docker optional)</text>
+
+            <!-- Control Plane / Store Right Column -->
+            <rect x="752" y="160" width="186" height="96" rx="8" fill="#171f2e" stroke="#a371f7" stroke-width="1.4"/>
+            <text x="766" y="179" fill="#a371f7" font-size="11" font-weight="700" font-family="ui-monospace, monospace">CONTROL PLANE</text>
+            <text x="766" y="198" fill="#e6ecf5" font-size="10" font-family="ui-monospace, monospace">REST + WS /v1/events</text>
+            <text x="766" y="214" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">after_seq resumability</text>
+            <text x="766" y="230" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">HITL approval broker</text>
+            <text x="766" y="246" fill="#98a6bd" font-size="9.5" font-family="ui-monospace, monospace">TCP :4001 opt bearer</text>
+
+            <!-- GatewayLLM in-process bridge -->
+            <path d="M 474 256 L 474 282" stroke="#3fb950" stroke-width="2" fill="none" marker-end="url(#arrGreen)"/>
+            <rect x="330" y="259" width="288" height="19" rx="4" fill="#0c1016" stroke="#3fb950" stroke-width="1"/>
+            <text x="474" y="272" text-anchor="middle" fill="#3fb950" font-size="9.8" font-family="ui-monospace, monospace">In-process GatewayLLM (implements model.LLM)</text>
+
+            <!-- Plane 1 Box (extends slightly left to receive pass-through) -->
+            <rect x="30" y="282" width="708" height="114" rx="8" fill="#161f2c" stroke="#58a6ff" stroke-width="1.6"/>
+            <text x="46" y="302" fill="#58a6ff" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">PLANE 1: Wire-Faithful Inference Gateway  (pure Go · zero ADK import)</text>
+
+            <rect x="46" y="314" width="122" height="66" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="107" y="334" text-anchor="middle" fill="#e6ecf5" font-size="10.2" font-weight="600">Ingress &amp; Auth</text>
+            <text x="107" y="350" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">OAI Chat/Resp</text>
+            <text x="107" y="362" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">Anthropic / Gem</text>
+            <text x="107" y="374" text-anchor="middle" fill="#58a6ff" font-size="9" font-family="ui-monospace, monospace">X-Aid-Mode</text>
+
+            <rect x="179" y="314" width="124" height="66" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="241" y="334" text-anchor="middle" fill="#e6ecf5" font-size="10.2" font-weight="600">Secret Guard</text>
+            <text x="241" y="350" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">Regex + Entropy</text>
+            <text x="241" y="362" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">block|redact|warn</text>
+            <text x="241" y="374" text-anchor="middle" fill="#f85149" font-size="9" font-family="ui-monospace, monospace">Fail-closed</text>
+
+            <rect x="314" y="314" width="132" height="66" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="380" y="334" text-anchor="middle" fill="#e6ecf5" font-size="10.2" font-weight="600">Dialect &amp; Prefix</text>
+            <text x="380" y="350" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">Lossless if eq</text>
+            <text x="380" y="362" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">SHA-256 prefix</text>
+            <text x="380" y="374" text-anchor="middle" fill="#39c5cf" font-size="9" font-family="ui-monospace, monospace">slot_id affinity</text>
+
+            <rect x="457" y="314" width="132" height="66" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="523" y="334" text-anchor="middle" fill="#e6ecf5" font-size="10.2" font-weight="600">Lane Scheduler</text>
+            <text x="523" y="350" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">Sticky VRAM q</text>
+            <text x="523" y="362" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">Circuit breaker</text>
+            <text x="523" y="374" text-anchor="middle" fill="#d29922" font-size="9" font-family="ui-monospace, monospace">Budgets/Failover</text>
+
+            <rect x="600" y="314" width="124" height="66" rx="5" fill="#101620" stroke="#253042"/>
+            <text x="662" y="334" text-anchor="middle" fill="#e6ecf5" font-size="10.2" font-weight="600">Stream FSM</text>
+            <text x="662" y="350" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">32B lookahead</text>
+            <text x="662" y="362" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">&lt;think&gt; + tools</text>
+            <text x="662" y="374" text-anchor="middle" fill="#3fb950" font-size="9" font-family="ui-monospace, monospace">256 KiB cap</text>
+
+            <!-- Persistence Box -->
+            <rect x="752" y="282" width="186" height="114" rx="8" fill="#171f2e" stroke="#d29922" stroke-width="1.4"/>
+            <text x="766" y="302" fill="#d29922" font-size="11" font-weight="700" font-family="ui-monospace, monospace">PERSISTENCE</text>
+            <text x="766" y="322" fill="#e6ecf5" font-size="10" font-family="ui-monospace, monospace">modernc.org/sqlite</text>
+            <text x="766" y="337" fill="#98a6bd" font-size="9.4" font-family="ui-monospace, monospace">WAL · FTS5 · state.db</text>
+            <text x="766" y="356" fill="#e6ecf5" font-size="10" font-family="ui-monospace, monospace">JSONL Cassettes</text>
+            <text x="766" y="371" fill="#98a6bd" font-size="9.4" font-family="ui-monospace, monospace">SHA-256 · pre-scrubbed</text>
+            <text x="766" y="386" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">OTel spans + metrics</text>
+
+            <!-- Flow links inside daemon to Persistence & Control -->
+            <path d="M 738 338 L 752 338" stroke="#d29922" stroke-width="1.5" marker-end="url(#arrBlue)"/>
+            <path d="M 738 208 L 752 208" stroke="#a371f7" stroke-width="1.5" marker-end="url(#arrPurple)"/>
+            <path d="M 845 256 L 845 282" stroke="#d29922" stroke-width="1.5"/>
+
+            <!-- Bottom Downstream Providers -->
+            <path d="M 225 396 L 225 434" stroke="#3fb950" stroke-width="2" marker-end="url(#arrGreen)"/>
+            <path d="M 555 396 L 555 434" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrBlue)"/>
+
+            <rect x="30" y="436" width="390" height="58" rx="9" fill="#151c28" stroke="#3fb950" stroke-width="1.5"/>
+            <text x="225" y="459" text-anchor="middle" fill="#e6ecf5" font-size="12.5" font-weight="700">Local Inference Backends</text>
+            <text x="225" y="478" text-anchor="middle" fill="#3fb950" font-size="10.5" font-family="ui-monospace, monospace">llama-swap / llama.cpp · vLLM · Ollama (LAN &amp; local)</text>
+
+            <rect x="444" y="436" width="494" height="58" rx="9" fill="#151c28" stroke="#58a6ff" stroke-width="1.5"/>
+            <text x="691" y="459" text-anchor="middle" fill="#e6ecf5" font-size="12.5" font-weight="700">Cloud Inference APIs</text>
+            <text x="691" y="478" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-family="ui-monospace, monospace">OpenAI (Chat/Responses) · Anthropic Messages · Google Gemini</text>
+          </svg>
+          <div class="diagram-caption">Figure 1 — Three-layer topology of aid. Third-party CLI traffic enters Plane 1 directly (zero ADK translation); Plane 2 calls Plane 1 in-process via GatewayLLM.</div>
+        </div>
+
+        <h3>Caller-to-Plane Boundary Matrix</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Caller Class</th>
+                <th>Endpoint / Transport</th>
+                <th>Enters Plane</th>
+                <th>Owns Tool Loop &amp; Compaction?</th>
+                <th>Forbidden Cross-Plane Leaks</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Third-party agents (<code>Claude Code</code>, <code>Codex</code>, <code>Aider</code>, <code>OpenCode</code>)</td>
+                <td><code>http://127.0.0.1:4000</code> (OpenAI/Anthropic/Gemini HTTP+SSE)</td>
+                <td><strong>Plane 1 only</strong></td>
+                <td>Caller owns loop &amp; compaction</td>
+                <td>MUST NOT enter ADK, MUST NOT trigger Plane 2 compaction, MUST NOT run local tools or rewrite historical turns.</td>
+              </tr>
+              <tr>
+                <td>Custom apps using raw inference APIs</td>
+                <td><code>http://127.0.0.1:4000</code> + optional <code>X-Aid-Mode</code></td>
+                <td><strong>Plane 1 only</strong></td>
+                <td>Caller owns loop</td>
+                <td>Same pass-through guarantees; <code>X-Aid-Mode</code> cannot escalate a caller into Plane 2 execution.</td>
+              </tr>
+              <tr>
+                <td>Custom apps / scripts invoking managed agents</td>
+                <td><code>/v1/runs</code>, <code>/v1/sessions</code>, <code>aid run --json</code></td>
+                <td><strong>Plane 2 &rarr; Plane 1</strong></td>
+                <td><code>aid</code> (ADK v2) owns loop</td>
+                <td>MUST pass through Plane 2 policy &amp; sandbox hooks; cannot bypass <code>GatewayLLM</code> directly to upstream keys.</td>
+              </tr>
+              <tr>
+                <td>Peer agents via A2A</td>
+                <td><code>/.well-known/agent-card.json</code> + JSON-RPC/SSE</td>
+                <td><strong>Plane 2 &rarr; Plane 1</strong></td>
+                <td><code>aid</code> (ADK <code>adka2a/v2</code>)</td>
+                <td>External A2A callers default to scoped workspace &amp; explicit policy profile; never inherit interactive human session approvals.</td>
+              </tr>
+              <tr>
+                <td>Human operator in terminal</td>
+                <td><code>$XDG_RUNTIME_DIR/aid/daemon.sock</code> (REST + WS)</td>
+                <td><strong>Control Plane &rarr; Plane 1 &amp; 2</strong></td>
+                <td>View/control layer only</td>
+                <td>Ink TUI MUST NOT store authoritative session state, API keys, or tool-execution logic inside Node.js.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 03 -->
+      <section class="spec-section" id="plane1" data-title="Plane 1 Wire-Faithful Inference Gateway">
+        <div class="section-head">
+          <span class="section-num">03</span>
+          <h2>Plane 1: Wire-Faithful Inference Gateway (<code>backend/internal/gateway/</code>)</h2>
+        </div>
+
+        <div class="tabs" data-tabgroup="plane1">
+          <div class="tab-bar">
+            <button type="button" class="tab-btn active" data-tab="p1-dialects">Dialects &amp; Egress Matrix</button>
+            <button type="button" class="tab-btn" data-tab="p1-ir">Canonical IR (Go)</button>
+            <button type="button" class="tab-btn" data-tab="p1-config">Lanes &amp; Routing YAML</button>
+            <button type="button" class="tab-btn" data-tab="p1-repair">Repair Catalog</button>
+          </div>
+
+          <div class="tab-panel active" data-tab="p1-dialects">
+            <div class="two-col">
+              <div>
+                <h4>Ingress Dialects (Client-Facing <code>:4000</code>)</h4>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Family</th><th>Routes</th><th>Notes</th></tr></thead>
+                    <tbody>
+                      <tr><td>OpenAI Chat</td><td><code>POST /v1/chat/completions</code><br><code>POST /v1/embeddings</code><br><code>GET /v1/models</code></td><td>Supports SSE, <code>tools</code>, <code>response_format</code>, <code>stream_options.include_usage</code>.</td></tr>
+                      <tr><td>OpenAI Responses</td><td><code>POST /v1/responses</code></td><td>Maps reasoning items, output items &amp; stateful <code>previous_response_id</code> passthrough.</td></tr>
+                      <tr><td>Anthropic Messages</td><td><code>POST /v1/messages</code><br><code>POST /v1/messages/count_tokens</code></td><td>Preserves <code>cache_control</code>, <code>thinking</code> blocks + signatures, and tool_use/tool_result ordering.</td></tr>
+                      <tr><td>Gemini REST</td><td><code>POST /v1beta/models/{m}:generateContent</code><br><code>:streamGenerateContent</code></td><td>Accepts SSE (<code>alt=sse</code>) and standard candidate parts including <code>functionCall</code>.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <div>
+                <h4>Egress Drivers (Upstream Providers)</h4>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Driver</th><th>Target Endpoints / Hooks</th><th>Special Handling</th></tr></thead>
+                    <tbody>
+                      <tr><td><code>llamacpp</code> / <code>llama-swap</code></td><td><code>/v1/chat/completions</code>, <code>/props</code>, <code>/slots</code>, <code>/health</code></td><td>Sends <code>cache_prompt: true</code>, session-pinned <code>slot_id</code>, <code>grammar</code> / <code>json_schema</code>; discovers <code>n_ctx</code> dynamically.</td></tr>
+                      <tr><td><code>vllm</code></td><td><code>/v1/chat/completions</code>, <code>/v1/models</code></td><td>Supports guided decoding &amp; prefix caching hints.</td></tr>
+                      <tr><td><code>ollama</code></td><td><code>/api/chat</code> or <code>/v1/chat/completions</code></td><td>Handles <code>keep_alive</code> &amp; local model discovery.</td></tr>
+                      <tr><td><code>openai</code></td><td><code>/v1/chat/completions</code>, <code>/v1/responses</code></td><td>Preserves <code>reasoning_effort</code> &amp; prompt cache usage stats.</td></tr>
+                      <tr><td><code>anthropic</code></td><td><code>/v1/messages</code></td><td>Preserves beta headers, <code>cache_control</code>, thinking signatures verbatim.</td></tr>
+                      <tr><td><code>gemini</code></td><td><code>/v1beta/models/{m}:*</code></td><td>Native safety, thinking config, and structured JSON schema forwarding.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+            <div class="callout">
+              <strong>Mode Header Isolation (<code>X-Aid-Mode</code>)</strong>
+              Clients can send <code>X-Aid-Mode: proxy | record | replay | shadow</code> per request (overriding config default without changing client code). <code>proxy</code> forwards normally; <code>record</code> writes a scrubbed JSONL cassette; <code>replay</code> serves a matching cassette offline (fails loud if absent); <code>shadow</code> returns the primary stream while teeing an async non-blocking copy to a comparison model and logging diff metrics.
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab="p1-ir">
+            <p>The Canonical IR is allocated <strong>only</strong> on cross-dialect translation (<code>ingress != egress</code>) or calls from Plane 2's <code>GatewayLLM</code>. Same-dialect traffic streams through a lossless raw-JSON/SSE path preserving vendor fields byte-for-byte.</p>
+            <div class="code-wrap">
+              <div class="code-header"><span>backend/internal/gateway/ir/types.go</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>package ir
+
+import "encoding/json"
+
+type Dialect string
+
+const (
+    DialectOpenAIChat      Dialect = "openai_chat"
+    DialectOpenAIResponses Dialect = "openai_responses"
+    DialectAnthropic       Dialect = "anthropic_messages"
+    DialectGemini          Dialect = "gemini_generate"
+)
+
+type Request struct {
+    TraceID          string            `json:"trace_id"`
+    CallerTag        string            `json:"caller_tag"`       // e.g. claude-code, adk-internal
+    SessionID        string            `json:"session_id,omitempty"`
+    Model            string            `json:"model"`            // Logical alias or concrete ID
+    Stream           bool              `json:"stream"`
+    System           []ContentBlock    `json:"system,omitempty"` // Immutable prefix segment 1
+    Tools            []ToolDef         `json:"tools,omitempty"`  // Canonical name-sorted segment 2
+    Messages         []Message         `json:"messages"`         // Append-only history segment 3
+    ToolChoice       ToolChoice        `json:"tool_choice,omitempty"`
+    ResponseSchema   json.RawMessage   `json:"response_schema,omitempty"`
+    Grammar          string            `json:"grammar,omitempty"` // llama.cpp GBNF optional
+    Params           GenerationParams  `json:"params"`
+    PrefixHash       string            `json:"prefix_hash"`       // SHA-256 over immutable prefix
+    SlotAffinityKey  string            `json:"slot_affinity_key,omitempty"`
+    CacheBreakpoints []CacheBreakpoint `json:"cache_breakpoints,omitempty"`
+    VendorExtensions map[string]json.RawMessage `json:"vendor_extensions,omitempty"`
+}
+
+type ContentBlock struct {
+    Type      string          `json:"type"` // text|thinking|tool_use|tool_result|image|redacted
+    Text      string          `json:"text,omitempty"`
+    Signature string          `json:"signature,omitempty"` // Anthropic thinking signature preserved
+    ToolID    string          `json:"tool_id,omitempty"`
+    ToolName  string          `json:"tool_name,omitempty"`
+    ArgsJSON  json.RawMessage `json:"args_json,omitempty"`
+    IsError   bool            `json:"is_error,omitempty"`
+    MediaType string          `json:"media_type,omitempty"`
+    Data      []byte          `json:"data,omitempty"`
+    CacheCtrl json.RawMessage `json:"cache_control,omitempty"`
+}
+
+type ToolDef struct {
+    Name        string          `json:"name"`
+    Description string          `json:"description,omitempty"`
+    SchemaJSON  json.RawMessage `json:"schema_json"` // Canonicalized key order for KV stability
+    Strict      bool            `json:"strict,omitempty"`
+}
+
+type UsageMetrics struct {
+    InputTokens         int64   `json:"input_tokens"`
+    OutputTokens        int64   `json:"output_tokens"`
+    CachedInputTokens   int64   `json:"cached_input_tokens"`
+    CacheWriteTokens    int64   `json:"cache_write_tokens"`
+    ReasoningTokens     int64   `json:"reasoning_tokens"`
+    PromptEvalMS        float64 `json:"prompt_eval_ms"`
+    EvalMS              float64 `json:"eval_ms"`
+    TTFTMS              float64 `json:"ttft_ms"`
+    TokensPerSec        float64 `json:"tokens_per_sec"`
+    EstimatedCostUSD    float64 `json:"estimated_cost_usd"`
+    KVPrefixStatus      string  `json:"kv_prefix_status"` // hit|miss|partial|unknown
+}</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab="p1-config">
+            <p>Lanes isolate hardware contention characteristics. Specifically, <code>local-gpu</code> prevents <code>llama-swap</code> from thrashing VRAM by enforcing concurrency <code>1</code>, model-sticky batching, and a cooldown before switching resident weights.</p>
+            <div class="code-wrap">
+              <div class="code-header"><span>~/.config/aid/config.yaml (excerpt: lanes, routing, budgets)</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>server:
+  proxy_listen: "127.0.0.1:4000"
+  control_socket: "${XDG_RUNTIME_DIR}/aid/daemon.sock"
+  control_tcp: "" # e.g. "127.0.0.1:4001" (requires bearer token)
+
+guardrails:
+  secret_mode: "redact" # block | redact | warn (fails closed on scanner error)
+  reversible_memory_map: true # in-memory only; zero raw secrets written to disk
+  max_repair_buffer_bytes: 262144 # 256 KiB cap (INV-3)
+  tag_lookahead_bytes: 32
+  retry_on_malformed_tool: true # only when flushed_user_bytes == 0
+
+lanes:
+  local-gpu:
+    driver: llamacpp
+    base_url: "http://127.0.0.1:11434"
+    max_concurrent: 1
+    queue_timeout: "45s"
+    sticky_model_window: "90s"   # Prefer queued requests matching active VRAM model
+    switch_cooldown: "8s"        # Prevent rapid llama-swap load/unload thrash
+    cache_prompt: true
+    slot_affinity: true
+    circuit_breaker:
+      failure_threshold: 3       # CLOSED -> OPEN after 3 consecutive errors
+      open_duration: "30s"       # OPEN -> HALF_OPEN probe interval
+      half_open_max_probes: 1
+    retries:
+      max_attempts: 2
+      backoff_base: "250ms"
+
+  lan-gpu:
+    driver: llamacpp
+    base_url: "http://192.168.50.254:11434"
+    max_concurrent: 2
+    queue_timeout: "30s"
+    circuit_breaker: { failure_threshold: 3, open_duration: "20s", half_open_max_probes: 1 }
+
+  cloud-fast:
+    driver: gemini
+    api_key_env: "GEMINI_API_KEY"
+    max_concurrent: 16
+    retries: { max_attempts: 3, backoff_base: "400ms" }
+
+  cloud-frontier:
+    driver: anthropic
+    api_key_env: "ANTHROPIC_API_KEY"
+    max_concurrent: 8
+    retries: { max_attempts: 3, backoff_base: "600ms" }
+
+routes:
+  - alias: "default-code"
+    match: { requires_tools: true, max_context_tokens: 32768 }
+    primary: "local-gpu/qwen3-coder-30b"
+    fallbacks: ["lan-gpu/qwen3-coder-30b", "cloud-fast/gemini-flash"]
+
+  - alias: "embed-default"
+    match: { endpoint: "/v1/embeddings" }
+    primary: "lan-gpu/embeddinggemma-2"
+    fallbacks: ["local-gpu/embeddinggemma-2"]
+
+budgets:
+  per_session_usd: 2.00
+  daily_usd: 15.00
+  monthly_usd: 120.00
+  per_session_max_tokens: 500000
+  on_exceed: "deny_cloud_allow_local" # deny | deny_cloud_allow_local | warn</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab="p1-repair">
+            <p>Local quantized models routinely emit slightly malformed reasoning tags or tool JSON. The FSM repairs these deterministically while logging exact <code>repairs_applied</code> tags visible in the TUI Live Proxy Inspector:</p>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Defect Class</th><th>Before (Raw Upstream Output)</th><th>After (Normalized Wire Event)</th><th>Safety Guard</th></tr></thead>
+                <tbody>
+                  <tr>
+                    <td><code>reasoning_tag_split</code></td>
+                    <td><code>&lt;think&gt;check file&lt;/think&gt;Done.</code></td>
+                    <td>Thinking block: <code>"check file"</code>; Text delta: <code>"Done."</code></td>
+                    <td>Matches <code>&lt;think&gt;</code>, <code>&lt;reasoning&gt;</code>; 32B lookahead.</td>
+                  </tr>
+                  <tr>
+                    <td><code>xml_tool_call</code></td>
+                    <td><code>&lt;tool_call&gt;{"name":"fs.read","arguments":{"path":"a.go"}}&lt;/tool_call&gt;</code></td>
+                    <td>Native <code>tool_use</code> / <code>tool_calls</code> event with generated deterministic call ID.</td>
+                    <td>Only active when request declared matching tool name.</td>
+                  </tr>
+                  <tr>
+                    <td><code>fenced_json_tool</code></td>
+                    <td><code>```json\n{"name":"fs.read","args":{"path":"a.go"}}\n```</code></td>
+                    <td>Native tool call if schema validates against declared toolset.</td>
+                    <td>Falls back to raw text if unknown name or schema mismatch.</td>
+                  </tr>
+                  <tr>
+                    <td><code>trailing_comma_quotes</code></td>
+                    <td><code>{'path': 'main.go',}</code></td>
+                    <td><code>{"path": "main.go"}</code></td>
+                    <td>Lexer-level fix (never corrupts quotes inside string literals).</td>
+                  </tr>
+                  <tr>
+                    <td><code>unescaped_newlines</code></td>
+                    <td>Raw literal <code>\n</code> inside JSON string value</td>
+                    <td>Properly escaped <code>\\n</code></td>
+                    <td>Tracked via string-literal FSM state.</td>
+                  </tr>
+                  <tr>
+                    <td><code>stringified_args</code></td>
+                    <td><code>"arguments": "{\"path\":\"a.go\"}"</code></td>
+                    <td>Parsed object matching target dialect expectation</td>
+                    <td>Anthropic expects object; OpenAI Chat accepts JSON string.</td>
+                  </tr>
+                  <tr>
+                    <td><code>missing_close_brace</code></td>
+                    <td>Truncated <code>{"path":"a.go"</code> at <code>stop</code></td>
+                    <td>Closed only if JSON validates tool schema and required keys</td>
+                    <td>Rejected if required fields are missing (prevents bogus calls).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="callout warn">
+              <strong>Constrained Retry Rule (<code>retry_on_malformed_tool</code>)</strong>
+              If tool JSON cannot be safely repaired, Plane 1 may automatically issue <em>one</em> retry with stricter <code>json_schema</code> / GBNF <code>grammar</code> <strong>strictly if <code>flushed_user_bytes == 0</code></strong>. Once user prose has been sent down the SSE stream, retrying would duplicate visible output and is forbidden.
+            </div>
+          </div>
+        </div>
+
+        <h3>7-Stage Ordered Middleware Pipeline &amp; Bounded Streaming Repair FSM</h3>
+        <div class="diagram-box">
+          <svg viewBox="0 0 980 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Plane 1 Middleware Pipeline and Streaming Repair FSM">
+            <defs>
+              <marker id="mArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#98a6bd"/>
+              </marker>
+              <marker id="mGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+              </marker>
+              <marker id="mAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/>
+              </marker>
+              <marker id="mRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149"/>
+              </marker>
+            </defs>
+
+            <!-- Pipeline Title -->
+            <text x="18" y="24" fill="#58a6ff" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">A. ORDERED MIDDLEWARE PIPELINE  (Plane 1 Hot Path)</text>
+
+            <!-- 7 stages -->
+            <g font-family="ui-monospace, monospace" font-size="10">
+              <rect x="18" y="38" width="122" height="62" rx="7" fill="#151c28" stroke="#58a6ff" stroke-width="1.3"/>
+              <text x="79" y="57" text-anchor="middle" fill="#58a6ff" font-weight="700">1. Attribution</text>
+              <text x="79" y="73" text-anchor="middle" fill="#e6ecf5">caller_tag</text>
+              <text x="79" y="87" text-anchor="middle" fill="#98a6bd">X-Aid-Mode</text>
+
+              <path d="M 140 69 L 154 69" stroke="#98a6bd" stroke-width="1.6" marker-end="url(#mArr)"/>
+
+              <rect x="155" y="38" width="122" height="62" rx="7" fill="#151c28" stroke="#f85149" stroke-width="1.3"/>
+              <text x="216" y="57" text-anchor="middle" fill="#f85149" font-weight="700">2. In-Guard</text>
+              <text x="216" y="73" text-anchor="middle" fill="#e6ecf5">Secrets / PII</text>
+              <text x="216" y="87" text-anchor="middle" fill="#98a6bd">block|redact</text>
+
+              <path d="M 277 69 L 291 69" stroke="#98a6bd" stroke-width="1.6" marker-end="url(#mArr)"/>
+
+              <rect x="292" y="38" width="126" height="62" rx="7" fill="#151c28" stroke="#39c5cf" stroke-width="1.3"/>
+              <text x="355" y="57" text-anchor="middle" fill="#39c5cf" font-weight="700">3. Dialect</text>
+              <text x="355" y="73" text-anchor="middle" fill="#e6ecf5">Lossless if eq</text>
+              <text x="355" y="87" text-anchor="middle" fill="#98a6bd">prefix_hash</text>
+
+              <path d="M 418 69 L 432 69" stroke="#98a6bd" stroke-width="1.6" marker-end="url(#mArr)"/>
+
+              <rect x="433" y="38" width="126" height="62" rx="7" fill="#151c28" stroke="#d29922" stroke-width="1.3"/>
+              <text x="496" y="57" text-anchor="middle" fill="#d29922" font-weight="700">4. Scheduler</text>
+              <text x="496" y="73" text-anchor="middle" fill="#e6ecf5">Sticky VRAM</text>
+              <text x="496" y="87" text-anchor="middle" fill="#98a6bd">Budget + CB</text>
+
+              <path d="M 559 69 L 573 69" stroke="#98a6bd" stroke-width="1.6" marker-end="url(#mArr)"/>
+
+              <rect x="574" y="38" width="122" height="62" rx="7" fill="#151c28" stroke="#3fb950" stroke-width="1.3"/>
+              <text x="635" y="57" text-anchor="middle" fill="#3fb950" font-weight="700">5. Stream FSM</text>
+              <text x="635" y="73" text-anchor="middle" fill="#e6ecf5">32B window</text>
+              <text x="635" y="87" text-anchor="middle" fill="#98a6bd">256 KiB cap</text>
+
+              <path d="M 696 69 L 710 69" stroke="#98a6bd" stroke-width="1.6" marker-end="url(#mArr)"/>
+
+              <rect x="711" y="38" width="120" height="62" rx="7" fill="#151c28" stroke="#f85149" stroke-width="1.3"/>
+              <text x="771" y="57" text-anchor="middle" fill="#f85149" font-weight="700">6. Out-Guard</text>
+              <text x="771" y="73" text-anchor="middle" fill="#e6ecf5">Leak check</text>
+              <text x="771" y="87" text-anchor="middle" fill="#98a6bd">Restore map</text>
+
+              <path d="M 831 69 L 845 69" stroke="#98a6bd" stroke-width="1.6" marker-end="url(#mArr)"/>
+
+              <rect x="846" y="38" width="116" height="62" rx="7" fill="#151c28" stroke="#a371f7" stroke-width="1.3"/>
+              <text x="904" y="57" text-anchor="middle" fill="#a371f7" font-weight="700">7. Sink</text>
+              <text x="904" y="73" text-anchor="middle" fill="#e6ecf5">OTel + SQLite</text>
+              <text x="904" y="87" text-anchor="middle" fill="#98a6bd">JSONL cassette</text>
+            </g>
+
+            <!-- Divider -->
+            <line x1="18" y1="126" x2="962" y2="126" stroke="#253042" stroke-dasharray="5 5"/>
+
+            <!-- FSM Title -->
+            <text x="18" y="152" fill="#3fb950" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">B. BOUNDED STREAMING REPAIR FSM  (Stage 5 Detail · max_repair_buffer_bytes = 256 KiB)</text>
+
+            <rect x="28" y="198" width="136" height="64" rx="10" fill="#151c28" stroke="#3fb950" stroke-width="2"/>
+            <text x="96" y="224" text-anchor="middle" fill="#e6ecf5" font-size="12.5" font-weight="700" font-family="ui-monospace, monospace">TEXT</text>
+            <text x="96" y="241" text-anchor="middle" fill="#3fb950" font-size="9.5" font-family="ui-monospace, monospace">flush immediately</text>
+            <text x="96" y="253" text-anchor="middle" fill="#98a6bd" font-size="9" font-family="ui-monospace, monospace">TTFT hot path</text>
+
+            <!-- TEXT -> MAYBE_TAG -->
+            <path d="M 164 230 L 246 230" stroke="#d29922" stroke-width="1.8" marker-end="url(#mAmber)"/>
+            <text x="205" y="221" text-anchor="middle" fill="#d29922" font-size="9.5" font-family="ui-monospace, monospace">'&lt;' | '`' | '{'</text>
+
+            <rect x="248" y="198" width="150" height="64" rx="10" fill="#151c28" stroke="#d29922" stroke-width="2"/>
+            <text x="323" y="224" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="ui-monospace, monospace">MAYBE_TAG</text>
+            <text x="323" y="241" text-anchor="middle" fill="#d29922" font-size="9.5" font-family="ui-monospace, monospace">&lt;= 32B lookahead</text>
+            <text x="323" y="253" text-anchor="middle" fill="#98a6bd" font-size="9" font-family="ui-monospace, monospace">mismatch -> flush</text>
+
+            <!-- MAYBE_TAG -> TEXT mismatch return -->
+            <path d="M 290 262 C 250 302, 145 302, 112 264" stroke="#98a6bd" stroke-width="1.4" fill="none" stroke-dasharray="4 3" marker-end="url(#mArr)"/>
+            <text x="200" y="308" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">not a tag prefix (emit literal bytes)</text>
+
+            <!-- Fan out to 4 specialized states -->
+            <path d="M 398 210 L 498 176" stroke="#a371f7" stroke-width="1.6" fill="none" marker-end="url(#mArr)"/>
+            <path d="M 398 222 L 498 220" stroke="#58a6ff" stroke-width="1.6" fill="none" marker-end="url(#mArr)"/>
+            <path d="M 398 238 L 498 264" stroke="#39c5cf" stroke-width="1.6" fill="none" marker-end="url(#mArr)"/>
+            <path d="M 398 250 L 498 308" stroke="#d29922" stroke-width="1.6" fill="none" marker-end="url(#mArr)"/>
+
+            <rect x="500" y="156" width="210" height="36" rx="7" fill="#151c28" stroke="#a371f7" stroke-width="1.4"/>
+            <text x="605" y="178" text-anchor="middle" fill="#e6ecf5" font-size="11" font-weight="700" font-family="ui-monospace, monospace">THINKING (&lt;think&gt;/&lt;reasoning&gt;)</text>
+
+            <rect x="500" y="201" width="210" height="36" rx="7" fill="#151c28" stroke="#58a6ff" stroke-width="1.4"/>
+            <text x="605" y="223" text-anchor="middle" fill="#e6ecf5" font-size="11" font-weight="700" font-family="ui-monospace, monospace">TOOL_XML (&lt;tool_call&gt;...)</text>
+
+            <rect x="500" y="246" width="210" height="36" rx="7" fill="#151c28" stroke="#39c5cf" stroke-width="1.4"/>
+            <text x="605" y="268" text-anchor="middle" fill="#e6ecf5" font-size="11" font-weight="700" font-family="ui-monospace, monospace">TOOL_FENCED_JSON (```json)</text>
+
+            <rect x="500" y="291" width="210" height="36" rx="7" fill="#151c28" stroke="#d29922" stroke-width="1.4"/>
+            <text x="605" y="313" text-anchor="middle" fill="#e6ecf5" font-size="11" font-weight="700" font-family="ui-monospace, monospace">TOOL_BARE_JSON ({"name":...})</text>
+
+            <!-- Outputs -->
+            <path d="M 710 174 L 776 174" stroke="#3fb950" stroke-width="1.6" marker-end="url(#mGreen)"/>
+            <rect x="778" y="156" width="178" height="36" rx="7" fill="#101620" stroke="#3fb950"/>
+            <text x="867" y="178" text-anchor="middle" fill="#3fb950" font-size="10.2" font-family="ui-monospace, monospace">stream thinking delta</text>
+
+            <path d="M 710 219 L 760 250" stroke="#3fb950" stroke-width="1.5" fill="none"/>
+            <path d="M 710 264 L 776 264" stroke="#3fb950" stroke-width="1.6" marker-end="url(#mGreen)"/>
+            <path d="M 710 309 L 760 278" stroke="#3fb950" stroke-width="1.5" fill="none"/>
+            <rect x="778" y="232" width="178" height="60" rx="7" fill="#101620" stroke="#58a6ff"/>
+            <text x="867" y="253" text-anchor="middle" fill="#58a6ff" font-size="10.2" font-weight="700" font-family="ui-monospace, monospace">Repair + Schema Check</text>
+            <text x="867" y="269" text-anchor="middle" fill="#98a6bd" font-size="9.2" font-family="ui-monospace, monospace">valid -> tool_use event</text>
+            <text x="867" y="282" text-anchor="middle" fill="#d29922" font-size="9.2" font-family="ui-monospace, monospace">invalid &amp; 0B flushed -> retry</text>
+
+            <!-- Cap overflow escape -->
+            <path d="M 605 327 L 605 335 L 867 335 L 867 325" stroke="#f85149" stroke-width="1.2" fill="none" stroke-dasharray="3 3"/>
+            <text x="867" y="317" text-anchor="middle" fill="#f85149" font-size="9.2" font-family="ui-monospace, monospace">&gt;256 KiB -> emit raw + flag</text>
+          </svg>
+          <div class="diagram-caption">Figure 2 — Ordered 7-stage middleware pipeline and bounded streaming repair FSM (INV-3). THINKING deltas stream live; only tool-call JSON buffers up to 256 KiB.</div>
+        </div>
+      </section>
+
+      <!-- SECTION 04 -->
+      <section class="spec-section" id="plane2" data-title="Plane 2 Google ADK v2 Agentic Runtime">
+        <div class="section-head">
+          <span class="section-num">04</span>
+          <h2>Plane 2: Google ADK v2 Agentic Runtime (<code>backend/internal/runtime/</code>)</h2>
+        </div>
+
+        <p>Plane 2 embeds the official first-party <strong><code>google.golang.org/adk/v2</code></strong> Go SDK. Instead of calling provider SDKs directly, every ADK agent talks to an in-process <strong><code>GatewayLLM</code></strong> implementing <code>model.LLM</code>—inheriting Plane 1's lane scheduler, VRAM affinity, local-model tool repair, secret redaction, budgets, and cassette capture with zero extra HTTP hop.</p>
+
+        <div class="code-wrap">
+          <div class="code-header"><span>backend/internal/runtime/gateway_llm.go — exact ADK v2 model.LLM bridge</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>package runtime
+
+import (
+    "context"
+    "iter"
+
+    "github.com/example/aid/backend/internal/gateway"
+    "google.golang.org/adk/v2/model"
+)
+
+func init() {
+    model.Register("^(?i)aid/.*", func(ctx context.Context, name string) (model.LLM, error) {
+        return NewGatewayLLM(defaultGateway(), name), nil
+    })
+}
+
+type GatewayLLM struct {
+    gw    *gateway.Service
+    alias string // e.g. "aid/default-code" or "aid/local-gpu/qwen3-coder-30b"
+}
+
+func NewGatewayLLM(gw *gateway.Service, alias string) *GatewayLLM {
+    return &amp;GatewayLLM{gw: gw, alias: alias}
+}
+
+func (g *GatewayLLM) Name() string { return g.alias }
+
+func (g *GatewayLLM) Capabilities() model.Capabilities {
+    caps := g.gw.CapabilitiesFor(g.alias)
+    return model.Capabilities{
+        AcceptsOutputSchemaAndTools: caps.SupportsSchemaWithTools,
+    }
+}
+
+func (g *GatewayLLM) GenerateContent(
+    ctx context.Context,
+    req *model.LLMRequest,
+    stream bool,
+) iter.Seq2[*model.LLMResponse, error] {
+    return func(yield func(*model.LLMResponse, error) bool) {
+        irReq, err := translateADKRequest(req, g.alias, stream)
+        if err != nil {
+            yield(nil, err)
+            return
+        }
+        // In-process call into Plane 1 middleware chain (attribution, guard,
+        // prefix hash, sticky VRAM scheduler, streaming repair FSM, cassette sink).
+        for chunk, err := range g.gw.ExecuteIR(ctx, irReq) {
+            if err != nil {
+                yield(nil, err)
+                return
+            }
+            if !yield(translateIRChunkToADK(chunk), nil) {
+                return
+            }
+        }
+    }
+}</code></pre>
+        </div>
+
+        <div class="card-grid">
+          <div class="card">
+            <div class="card-title">Orchestration &amp; Delegation <span class="pill cyan">ADK v2</span></div>
+            <ul>
+              <li>Uses ADK v2 <code>llmagent</code> and directed graph workflows (<code>Sequential</code>, <code>Parallel</code>, <code>Loop</code>, conditional edges, node retries/timeouts, HITL pause/resume) sharing unified <code>agent.Context</code>.</li>
+              <li>Subagent delegation is <strong>monotonically scoped</strong>: a child agent can only narrow (never widen) its parent's workspace root, capability tier allowlist, network flag, and remaining USD/token budget.</li>
+            </ul>
+          </div>
+          <div class="card">
+            <div class="card-title">KV-Cache-Safe Context &amp; Memory <span class="pill green">CONTEXT</span></div>
+            <ul>
+              <li><strong>Dynamic window discovery:</strong> Queries <code>llama.cpp</code> <code>/props</code> (or configured limit) for true effective <code>n_ctx</code>.</li>
+              <li><strong>Watermarked Compaction:</strong> Leaves prefix untouched for full KV-cache hits up to <code>high_watermark: 0.75</code>; then executes <em>one</em> atomic structured summary checkpoint down to <code>low_watermark: 0.35</code> (preserving task goal, modified files, open blockers, and verbatim decisions).</li>
+              <li><strong>Artifact Offloading:</strong> Tool outputs &gt;<code>8 KiB</code> spill to <code>ArtifactService</code>; the model sees compact head/tail + artifact ID + <code>artifact.read</code> handle.</li>
+              <li><strong>MemoryService:</strong> SQLite FTS5 keyword search + local embedding recall via Plane 1 <code>/v1/embeddings</code> behind a swappable Go interface (future PostgreSQL + <code>pgvector</code>).</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>Unified ADK <code>plugin</code> Policy &amp; HITL Approval Engine</h3>
+        <p>All local built-in tools and remote MCP tools traverse the same ADK <code>plugin</code> hook set: <code>BeforeModelCallback</code>, <code>AfterModelCallback</code>, <code>BeforeToolCallback</code>, <code>AfterToolCallback</code>, <code>OnModelErrorCallback</code>, and <code>OnToolErrorCallback</code>.</p>
+
+        <div class="two-col">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Capability Tier</th><th>Matched Operations</th><th>Default Action</th></tr></thead>
+              <tbody>
+                <tr><td><code>read_only</code></td><td><code>fs.read</code>, <code>fs.glob</code>, <code>fs.search</code>, <code>artifact.read</code> (inside workspace)</td><td><span class="pill green">allow</span></td></tr>
+                <tr><td><code>workspace_write</code></td><td><code>fs.edit</code> (inside workspace, optimistic SHA-256 precondition)</td><td><span class="pill amber">ask_user</span></td></tr>
+                <tr><td><code>exec_shell</code></td><td><code>shell.exec</code> (inside <code>bwrap</code>, <code>--unshare-net</code>)</td><td><span class="pill amber">ask_user</span></td></tr>
+                <tr><td><code>network</code></td><td>Outbound shell network or HTTP MCP tools</td><td><span class="pill amber">ask_user</span></td></tr>
+                <tr><td><code>destructive</code></td><td>Outside workspace, recursive delete, git force/push, privilege escalations</td><td><span class="pill red">deny</span></td></tr>
+                <tr><td><code>unknown</code></td><td>Unclassified MCP tool or policy eval error</td><td><span class="pill red">deny (INV-4)</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-wrap" style="margin:14px 0 18px;">
+            <div class="code-header"><span>HITL Pause / Resume Sequence (BeforeToolCallback)</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>1. Model emits tool_use {fs.edit path:"main.go", patch:...}
+2. BeforeToolCallback classifies tier = workspace_write
+3. Policy rule matches "ask_user" -> check session grant cache
+4. Cache miss -> persist pending approval row in SQLite
+   (status='pending', expires_at, diff_preview, sandbox_profile)
+5. Pause ADK invocation cleanly; emit WS event:
+   run.approval.required {approval_id, tool, args, diff}
+6. Operator resolves via TUI ([a]/[s]/[d]) or POST /v1/approvals/{id}
+   • approve_once    -> execute tool once, audit log
+   • approve_session -> cache grant for (session, tool, scope)
+   • deny(reason)    -> return structured tool error to model
+7. ADK resumes invocation deterministically from paused state.</code></pre>
+          </div>
+        </div>
+
+        <details open>
+          <summary>Built-in Tool Pack, MCP Aggregation &amp; Linux <code>bwrap</code> Sandbox Invocation</summary>
+          <div class="details-body">
+            <ul>
+              <li><strong>Built-in Tools:</strong> <code>fs.read</code> (line-ranged), <code>fs.glob</code>, <code>fs.search</code>, <code>fs.edit</code> (optimistic SHA-256 hash precondition prevents stale overwrites), <code>shell.exec</code>, and <code>artifact.read</code> (range/grep over offloaded tool outputs).</li>
+              <li><strong>MCP Aggregation:</strong> Connects stdio and HTTP/SSE MCP servers via ADK MCP toolsets, namespaced deterministically as <code>mcp.&lt;server&gt;.&lt;tool&gt;</code>. Every MCP tool declares a capability tier in config; unclassified tools default to <code>deny</code>.</li>
+              <li><strong>Pluggable <code>SandboxDriver</code>:</strong> <code>bwrap</code> (default, verified at <code>/usr/bin/bwrap</code>), <code>docker</code> (optional per-session container), <code>policy-only</code> (explicit opt-in only; <strong>forbidden</strong> under <code>sandbox.mode: strict</code>).</li>
+            </ul>
+            <div class="code-wrap" style="margin-bottom:0;">
+              <div class="code-header"><span>Exact Default bwrap Invocation (exec_shell inside workspace)</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>/usr/bin/bwrap \
+  --ro-bind / / \
+  --bind "$WORKSPACE" "$WORKSPACE" \
+  --tmpfs /tmp \
+  --proc /proc \
+  --dev /dev \
+  --unshare-pid \
+  --unshare-ipc \
+  --unshare-uts \
+  --unshare-net \          # dropped ONLY when tool holds explicit 'network' grant
+  --die-with-parent \
+  --new-session \
+  --clearenv \             # zero host secrets / API keys leaked into child process
+  --setenv PATH "/usr/local/bin:/usr/bin:/bin" \
+  --setenv HOME "/tmp" \
+  --setenv TERM "dumb" \
+  --chdir "$WORKSPACE" \
+  -- /usr/bin/sh -lc "$CMD"
+# Enforced alongside wall-clock timeout, stdout/stderr byte cap (spill to ArtifactService),
+# and process-group SIGKILL cleanup on context cancel.</code></pre>
+            </div>
+          </div>
+        </details>
+
+        <h3>App &amp; Multi-Agent Exposure</h3>
+        <p>Plane 2 exposes <code>/v1/runs</code> (start, stream, cancel, inspect), <code>/v1/sessions</code> (list, resume, fork, export), and ADK's native <strong>A2A server</strong> (<code>google.golang.org/adk/server/adka2a/v2</code>) publishing <code>/.well-known/agent-card.json</code> plus JSON-RPC/SSE streaming for cross-service agent delegation.</p>
+      </section>
+
+      <!-- SECTION 05 -->
+      <section class="spec-section" id="control-tui" data-title="Control Plane Daemon Lifecycle and Ink TUI">
+        <div class="section-head">
+          <span class="section-num">05</span>
+          <h2>Control Plane, Daemon Lifecycle &amp; Ink TUI (<code>contracts/</code>, <code>tui/</code>)</h2>
+        </div>
+
+        <div class="card-grid three">
+          <div class="card">
+            <div class="card-title">Socket &amp; Port Topology</div>
+            <ul>
+              <li><strong>Control UDS:</strong> <code>$XDG_RUNTIME_DIR/aid/daemon.sock</code> (mode <code>0600</code>, lockfile <code>daemon.lock</code>).</li>
+              <li><strong>Optional Control TCP:</strong> <code>127.0.0.1:4001</code> (disabled by default; requires bearer token).</li>
+              <li><strong>Inference Proxy:</strong> <code>127.0.0.1:4000</code> (Plane 1 OpenAI/Anthropic/Gemini).</li>
+            </ul>
+          </div>
+          <div class="card">
+            <div class="card-title">Auto-Spawn &amp; Durability</div>
+            <ul>
+              <li>TUI checks <code>daemon.sock</code> <code>GET /healthz</code>; if absent, acquires <code>daemon.lock</code>, spawns <code>aidd serve --daemon</code>, polls readiness (&lt;100ms).</li>
+              <li>Closing TUI detaches cleanly without killing proxy traffic or running agents.</li>
+              <li><code>signal.NotifyContext(SIGTERM)</code> drains active SSE streams, flushes SQLite WAL, and removes stale socket.</li>
+            </ul>
+          </div>
+          <div class="card">
+            <div class="card-title">systemd --user Option</div>
+            <ul>
+              <li><code>//dist:package</code> ships an optional <code>aid.service</code> unit for always-on proxy usage across terminal sessions.</li>
+              <li>Headless commands (<code>aid run --json</code>, <code>aid doctor</code>, <code>aid eval run</code>) invoke Go directly (~5ms startup).</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>Control-Plane Endpoints (Generated from <code>contracts/openapi.yaml</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Method / Path</th><th>Purpose</th><th>Request / Stream Semantics</th></tr></thead>
+            <tbody>
+              <tr><td><code>GET /healthz</code></td><td>Daemon readiness, uptime, active lanes, DB schema version</td><td>JSON &lt;5ms; used for auto-spawn probe</td></tr>
+              <tr><td><code>GET /v1/events?after_seq=N&amp;topics=...</code></td><td>Resumable typed event stream (WebSocket or SSE)</td><td>Monotonic <code>seq</code> cursor prevents dropped tokens/approvals on detach</td></tr>
+              <tr><td><code>POST /v1/runs</code></td><td>Start a managed Plane 2 ADK run</td><td>Accepts <code>session_id</code>, <code>agent</code>, <code>prompt</code>, <code>policy_profile</code>, <code>budget_cap</code></td></tr>
+              <tr><td><code>GET /v1/runs/{id}</code> / <code>POST .../cancel</code></td><td>Inspect run state or cancel active execution</td><td>Propagates context cancellation into LLM stream &amp; <code>bwrap</code> PGID</td></tr>
+              <tr><td><code>GET /v1/sessions</code> / <code>POST /v1/sessions/{id}/fork</code></td><td>List, resume, export, or branch sessions</td><td>Forking copies event log pointer without duplicating binary artifacts</td></tr>
+              <tr><td><code>GET /v1/approvals</code> / <code>POST /v1/approvals/{id}</code></td><td>List pending HITL requests; submit decision</td><td><code>decision: approve_once | approve_session | deny</code> + optional reason</td></tr>
+              <tr><td><code>GET /v1/traces</code> / <code>GET /v1/traces/{id}</code></td><td>Query Plane 1 proxy traces &amp; repair diffs</td><td>Filters by <code>caller_tag</code>, <code>lane</code>, <code>kv_prefix_status</code>, <code>repaired</code></td></tr>
+              <tr><td><code>POST /v1/cassettes</code> / <code>POST /v1/cassettes/{id}/replay</code></td><td>Save trace as JSONL cassette; replay on target model</td><td>Pre-scrubs secrets before writing to disk</td></tr>
+              <tr><td><code>POST /v1/evals/run</code> / <code>GET /v1/evals/{id}</code></td><td>Trigger eval suite (replay or live matrix) &amp; stream scores</td><td>Results persisted in <code>eval_runs</code> / <code>eval_results</code></td></tr>
+              <tr><td><code>GET /v1/lanes</code> / <code>GET /v1/budgets</code></td><td>Live VRAM slot status, circuit breaker state, spend ledger</td><td>Drives TUI status footer &amp; lane switcher</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-header"><span>Typed Event Envelope (contracts/events.schema.json)</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>{
+  "seq": 10482,
+  "ts_ns": 1766353200123456789,
+  "topic": "run.approval.required",   // proxy.trace.started|updated|done, run.token, run.thinking,
+                                      // run.tool.called|result, run.approval.required|resolved,
+                                      // lane.state_changed, budget.warning, eval.progress
+  "trace_id": "tr_01JFK7A...",
+  "session_id": "ses_01JFK6Z...",
+  "run_id": "run_01JFK70...",
+  "payload": {
+    "approval_id": "apr_01JFK7B...",
+    "tool": "fs.edit",
+    "capability_tier": "workspace_write",
+    "target": "backend/internal/gateway/fsm.go",
+    "diff_preview": "--- a/fsm.go\n+++ b/fsm.go\n@@ -42,3 +42,4 @@ ...",
+    "sandbox_profile": "bwrap:strict:no-net",
+    "expires_at": "2026-12-21T21:48:00Z"
+  }
+}</code></pre>
+        </div>
+
+        <h3>Ink TUI Architecture &amp; Three-View Layout</h3>
+        <p>The Ink client maintains a single headless reducer fed by a <strong>30Hz (33ms) coalescing queue</strong> that merges rapid <code>run.token</code> and <code>proxy.trace.updated</code> deltas before invoking React state updates. Committed conversation turns and completed trace rows render inside Ink's <code>&lt;Static&gt;</code> region so scrolling history never triggers full-tree re-renders.</p>
+
+        <div class="tabs" data-tabgroup="tui-views">
+          <div class="tab-bar">
+            <button type="button" class="tab-btn active" data-tab="tv-agent">1. Agent Workspace</button>
+            <button type="button" class="tab-btn" data-tab="tv-proxy">2. Live Proxy Inspector</button>
+            <button type="button" class="tab-btn" data-tab="tv-eval">3. Eval &amp; Cassette Runner</button>
+          </div>
+          <div class="tab-panel active" data-tab="tv-agent">
+            <div class="tui-frame">+----------------------------------------------------------------------------------------+
+| aid v0.1 | [1:Agent] 2:Proxy 3:Eval | ses_01JFK6Z (forked) | lane:local-gpu/qwen3-30b |
++----------------------------------------------------------------------------------------+
+| &gt; Fix trailing comma repair bug in fsm.go and run Bazel tests                         |
+|   [v] Thinking (412 tok, 1.8s)  &lt;-- toggle [t]                                        |
+|   [ok] fs.read backend/internal/gateway/fsm.go (lines 1-140)                          |
+|                                                                                        |
+|   +--- APPROVAL REQUIRED [workspace_write] ---------------------------+                |
+|   | Tool: fs.edit   Target: backend/internal/gateway/fsm.go           |                |
+|   | -  case ',': return flush(b)                                      |                |
+|   | +  case ',': if peekNonWS() == '}' { return skipComma(b) }        |                |
+|   | [a] Approve once   [s] Session grant   [d] Deny   [i] Full diff   |                |
+|   +-------------------------------------------------------------------+                |
++----------------------------------------------------------------------------------------+
+| ctx: 41% [|||||......] (13.4k/32k) | KV: HIT | cost: $0.00 | bwrap:strict | [?] keys  |
++----------------------------------------------------------------------------------------+</div>
+            <p>Keys: <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> switch views &middot; <kbd>t</kbd> toggle thinking block &middot; <kbd>a</kbd>/<kbd>s</kbd>/<kbd>d</kbd>/<kbd>i</kbd> HITL approval modal &middot; <kbd>Ctrl+F</kbd> fork session &middot; <kbd>Ctrl+M</kbd> switch model/lane &middot; <kbd>Ctrl+D</kbd> detach (daemon keeps running).</p>
+          </div>
+          <div class="tab-panel" data-tab="tv-proxy">
+            <div class="tui-frame">+----------------------------------------------------------------------------------------+
+| aid v0.1 | 1:Agent [2:Proxy] 3:Eval | :4000 UP | local-gpu: BUSY (q=1) | lan-gpu: OK  |
++----------------------------------------------------------------------------------------+
+| TIME     CALLER       DIALECT        LANE          KV     TTFT   TOK/S  REPAIR  SECRETS|
+| 16:40:12 claude-code  anth->anth     cloud-front   HIT    410ms  68.2   -       0      |
+| 16:40:15 opencode     oai->llamacpp  local-gpu     HIT    182ms  54.7   xml,tc  1 red  |
+| 16:40:19 adk-internal ir->llamacpp   local-gpu     PART   610ms  51.1   -       0      |
++----------------------------------------------------------------------------------------+
+| SELECTED: 16:40:15 opencode  (prefix_hash: 9f3c...a21e)   [c] Save Cassette [r] Replay |
+| RAW:      &lt;tool_call&gt;{'name':'fs.read','arguments':{'path':'a.go',}}&lt;/tool_call&gt;       |
+| REPAIRED: tool_calls[0] = fs.read({"path":"a.go"})  [flags: xml_tool_call, comma]      |
++----------------------------------------------------------------------------------------+</div>
+            <p>Keys: <kbd>j</kbd>/<kbd>k</kbd> navigate waterfall &middot; <kbd>Enter</kbd> inspect full scrubbed request/response &middot; <kbd>c</kbd> save as JSONL cassette &middot; <kbd>r</kbd> replay selected request against another lane/model &middot; <kbd>/</kbd> filter by caller/repair/status.</p>
+          </div>
+          <div class="tab-panel" data-tab="tv-eval">
+            <div class="tui-frame">+----------------------------------------------------------------------------------------+
+| aid v0.1 | 1:Agent 2:Proxy [3:Eval] | Suite: tool-repair-v1 (24 cassettes)             |
++----------------------------------------------------------------------------------------+
+| MODEL                     PASS   TOOL-ACC   SCHEMA   P50 TTFT   TOK/S   COST    MODE   |
+| local-gpu/qwen3-30b       22/24   91.7%     100%     195ms      53.4    $0.00   live   |
+| lan-gpu/qwen3-30b         22/24   91.7%     100%     240ms      48.9    $0.00   live   |
+| cloud-fast/gemini-flash   24/24  100.0%     100%     310ms     142.0    $0.04   live   |
+| cassette-baseline (CI)    24/24  100.0%     100%      4ms        n/a    $0.00   replay |
++----------------------------------------------------------------------------------------+
+| [Enter] Diff failing cases (2)   [R] Re-run matrix   [e] Export JSON report            |
++----------------------------------------------------------------------------------------+</div>
+            <p>Keys: <kbd>Enter</kbd> open failing cassette diff &middot; <kbd>R</kbd> trigger live matrix run &middot; <kbd>e</kbd> export machine-readable JSON report &middot; <kbd>f</kbd> filter regressions only.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 06 -->
+      <section class="spec-section" id="storage" data-title="Persistence SQLite and JSONL Cassette Schemas">
+        <div class="section-head">
+          <span class="section-num">06</span>
+          <h2>Persistence &amp; Cassette Schemas (<code>backend/internal/store/</code>)</h2>
+        </div>
+
+        <p>Default persistence uses zero-CGO pure-Go <strong><code>modernc.org/sqlite</code></strong> at <code>~/.local/share/aid/state.db</code> so <code>rules_go</code> compiles a clean static binary with zero C compiler dependency. Repository interfaces (<code>SessionStore</code>, <code>ArtifactStore</code>, <code>MemoryStore</code>, <code>TraceStore</code>, <code>CassetteStore</code>) isolate SQL so a PostgreSQL + <code>pgvector</code> adapter can be dropped in later without altering Plane 1 or Plane 2.</p>
+
+        <div class="tabs" data-tabgroup="storage-schemas">
+          <div class="tab-bar">
+            <button type="button" class="tab-btn active" data-tab="st-sqlite">SQLite DDL (state.db)</button>
+            <button type="button" class="tab-btn" data-tab="st-cassette">JSONL Cassette Format</button>
+          </div>
+
+          <div class="tab-panel active" data-tab="st-sqlite">
+            <div class="code-wrap">
+              <div class="code-header"><span>backend/internal/store/sqlite/migrations/0001_init.sql</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE sessions (
+    session_id      TEXT PRIMARY KEY,
+    parent_id       TEXT REFERENCES sessions(session_id),
+    title           TEXT NOT NULL DEFAULT '',
+    agent_name      TEXT NOT NULL,
+    workspace_root  TEXT NOT NULL,
+    policy_profile  TEXT NOT NULL,
+    state_json      TEXT NOT NULL DEFAULT '{}',
+    created_at_ns   INTEGER NOT NULL,
+    updated_at_ns   INTEGER NOT NULL
+);
+
+CREATE TABLE adk_events (
+    event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    invocation_id   TEXT NOT NULL,
+    author          TEXT NOT NULL,
+    kind            TEXT NOT NULL, -- user|model|thinking|tool_call|tool_result|compaction|approval
+    payload_json    TEXT NOT NULL, -- scrubbed prior to insert (INV-4)
+    token_count     INTEGER NOT NULL DEFAULT 0,
+    is_checkpoint   INTEGER NOT NULL DEFAULT 0,
+    created_at_ns   INTEGER NOT NULL
+);
+CREATE INDEX idx_adk_events_session ON adk_events(session_id, event_id);
+
+CREATE TABLE artifacts (
+    artifact_id     TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    sha256          TEXT NOT NULL,
+    mime_type       TEXT NOT NULL,
+    byte_size       INTEGER NOT NULL,
+    storage_path    TEXT NOT NULL, -- content-addressed under ~/.local/share/aid/artifacts/
+    summary_text    TEXT NOT NULL,
+    created_at_ns   INTEGER NOT NULL
+);
+
+CREATE TABLE proxy_traces (
+    trace_id          TEXT PRIMARY KEY,
+    session_id        TEXT,
+    caller_tag        TEXT NOT NULL,
+    mode              TEXT NOT NULL, -- proxy|record|replay|shadow
+    ingress_dialect   TEXT NOT NULL,
+    egress_dialect    TEXT NOT NULL,
+    lane              TEXT NOT NULL,
+    model_requested   TEXT NOT NULL,
+    model_served      TEXT NOT NULL,
+    prefix_hash       TEXT NOT NULL,
+    kv_prefix_status  TEXT NOT NULL, -- hit|miss|partial|unknown
+    status_code       INTEGER NOT NULL,
+    input_tokens      INTEGER NOT NULL DEFAULT 0,
+    output_tokens     INTEGER NOT NULL DEFAULT 0,
+    cached_tokens     INTEGER NOT NULL DEFAULT 0,
+    ttft_ms           REAL NOT NULL DEFAULT 0,
+    tokens_per_sec    REAL NOT NULL DEFAULT 0,
+    cost_usd          REAL NOT NULL DEFAULT 0,
+    repairs_json      TEXT NOT NULL DEFAULT '[]',
+    redaction_count   INTEGER NOT NULL DEFAULT 0,
+    fallback_hops     INTEGER NOT NULL DEFAULT 0,
+    cassette_sha256   TEXT,
+    created_at_ns     INTEGER NOT NULL
+);
+CREATE INDEX idx_proxy_traces_time ON proxy_traces(created_at_ns DESC);
+
+CREATE TABLE budget_ledger (
+    ledger_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope           TEXT NOT NULL, -- session:&lt;id&gt; | day:YYYY-MM-DD | month:YYYY-MM
+    trace_id        TEXT NOT NULL REFERENCES proxy_traces(trace_id),
+    tokens_total    INTEGER NOT NULL,
+    cost_usd        REAL NOT NULL,
+    created_at_ns   INTEGER NOT NULL
+);
+CREATE INDEX idx_budget_scope ON budget_ledger(scope);
+
+CREATE TABLE memory_entries (
+    memory_id       TEXT PRIMARY KEY,
+    session_id      TEXT,
+    scope           TEXT NOT NULL, -- workspace:&lt;hash&gt; | global | session:&lt;id&gt;
+    content         TEXT NOT NULL,
+    embedding_blob  BLOB,          -- float32 LE vector; NULL if embeddings offline
+    embedding_model TEXT,
+    created_at_ns   INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE memory_fts USING fts5(
+    memory_id UNINDEXED,
+    scope UNINDEXED,
+    content,
+    tokenize = 'porter unicode61'
+);
+
+CREATE TABLE approvals_audit (
+    approval_id     TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL REFERENCES sessions(session_id),
+    tool_name       TEXT NOT NULL,
+    capability_tier TEXT NOT NULL,
+    args_summary    TEXT NOT NULL, -- scrubbed
+    decision        TEXT NOT NULL, -- approve_once|approve_session|deny|timeout
+    decided_by      TEXT NOT NULL, -- tui|api|policy
+    reason          TEXT,
+    created_at_ns   INTEGER NOT NULL,
+    decided_at_ns   INTEGER
+);
+
+CREATE TABLE eval_runs (
+    eval_run_id     TEXT PRIMARY KEY,
+    suite_name      TEXT NOT NULL,
+    mode            TEXT NOT NULL, -- replay|live
+    models_json     TEXT NOT NULL,
+    summary_json    TEXT NOT NULL,
+    created_at_ns   INTEGER NOT NULL
+);
+
+CREATE TABLE eval_results (
+    result_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    eval_run_id     TEXT NOT NULL REFERENCES eval_runs(eval_run_id) ON DELETE CASCADE,
+    cassette_sha256 TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    passed          INTEGER NOT NULL,
+    scores_json     TEXT NOT NULL,
+    diff_json       TEXT NOT NULL DEFAULT '{}'
+);</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab="st-cassette">
+            <p>Cassettes are stored content-addressed under <code>~/.local/share/aid/cassettes/&lt;sha256&gt;.jsonl</code> (and checked into <code>evals/cassettes/</code> for offline Bazel regression tests). <strong>Invariant INV-4:</strong> The secret scrubber runs <em>before</em> serialization; if scrubbing fails, the cassette write aborts.</p>
+            <div class="code-wrap">
+              <div class="code-header"><span>evals/cassettes/sample-xml-tool-repair.jsonl</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>{"type":"header","schema_version":1,"cassette_sha256":"9f3c...","recorded_at":"2026-12-21T21:40:15Z","ingress_dialect":"openai_chat","egress_dialect":"openai_chat","lane":"local-gpu","model_served":"qwen3-coder-30b","prefix_hash":"a71e...","redaction_manifest":{"rules_hit":["openai_key"],"count":1}}
+{"type":"request","body":{"model":"qwen3-coder-30b","stream":true,"messages":[{"role":"user","content":"Read main.go using key [REDACTED:openai_key:1]"}],"tools":[{"type":"function","function":{"name":"fs.read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]}}
+{"type":"sse_chunk","seq":0,"delta_ms":182,"raw":"data: {\"choices\":[{\"delta\":{\"content\":\"&lt;think&gt;Inspect file&lt;/think&gt;\"}}]}\n\n"}
+{"type":"sse_chunk","seq":1,"delta_ms":19,"raw":"data: {\"choices\":[{\"delta\":{\"content\":\"&lt;tool_call&gt;{'name':'fs.read','arguments':{'path':'main.go',}}&lt;/tool_call&gt;\"}}]}\n\n"}
+{"type":"sse_chunk","seq":2,"delta_ms":11,"raw":"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"}
+{"type":"repaired_output","repairs_applied":["reasoning_tag_split","xml_tool_call","trailing_comma_quotes"],"thinking":"Inspect file","tool_calls":[{"id":"call_0","name":"fs.read","arguments":{"path":"main.go"}}]}
+{"type":"tool_io","call_id":"call_0","tool":"fs.read","result_sha256":"4b9d...","exit_code":0,"result_truncated":"package main\n..."}</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 07 -->
+      <section class="spec-section" id="evals" data-title="Evaluation and Benchmark Engine">
+        <div class="section-head">
+          <span class="section-num">07</span>
+          <h2>Evaluation &amp; Benchmark Engine (<code>evals/</code>, <code>backend/internal/eval/</code>)</h2>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-title">Mode A — Hermetic Cassette Replay <span class="pill green">CI / OFFLINE</span></div>
+            <p>Runs automatically inside <code>bazel test //evals/...</code> with zero network access. Replays raw SSE chunks (including synthetic <code>delta_ms</code> timing) through Plane 1's streaming repair FSM, dialect translator, secret redactor, and Plane 2's policy/compaction engine to verify zero regressions.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Mode B — Live Model Matrix <span class="pill amber">MANUAL / LIVE</span></div>
+            <p>Tagged <code>tags = ["manual", "external"]</code> in Bazel and triggered via <code>aid eval run --suite tool-repair-v1 --models local-gpu/qwen3-30b,cloud-fast/gemini-flash</code> or TUI View 3. Compares pass rate, tool accuracy, schema validity, TTFT, tok/s, and USD cost across local and cloud candidates.</p>
+          </div>
+        </div>
+
+        <h3>Pluggable Grader Catalog &amp; Suite Manifest</h3>
+        <div class="code-wrap">
+          <div class="code-header"><span>evals/suites/tool-repair-v1.yaml</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>suite: "tool-repair-v1"
+version: 1
+mode_default: "replay" # replay | live
+cassettes:
+  - "evals/cassettes/sample-xml-tool-repair.jsonl"
+  - "evals/cassettes/fenced-json-trailing-comma.jsonl"
+  - "evals/cassettes/anthropic-thinking-passthrough.jsonl"
+  - "evals/cassettes/secret-redaction-boundary.jsonl"
+
+graders:
+  - type: "json_schema"        # Validates repaired tool args against declared schema
+    required_pass_rate: 1.00
+  - type: "tool_call_match"    # exact | fuzzy (ordered or set-based tool name + args)
+    match_mode: "fuzzy"
+    required_pass_rate: 0.90
+  - type: "sandbox_exit_code"  # Optional: replay tool output or execute inside bwrap
+    enabled: false
+  - type: "perf_budget"        # Enforces latency &amp; cost guardrails in live mode
+    max_p50_ttft_ms: 800
+    max_total_cost_usd: 0.50
+  - type: "secret_zero_leak"   # Asserts zero canary secret tokens in output/cassette/DB
+    required_pass_rate: 1.00
+  - type: "llm_judge"          # Optional rubric scorer pinned to explicit judge model
+    enabled: false
+    model: "cloud-fast/gemini-flash"</code></pre>
+        </div>
+      </section>
+
+      <!-- SECTION 08 -->
+      <section class="spec-section" id="bazel" data-title="Bazel 9 Bzlmod Build Codegen and Packaging Graph">
+        <div class="section-head">
+          <span class="section-num">08</span>
+          <h2>Bazel 9 Bzlmod Build, Codegen &amp; Packaging Graph</h2>
+        </div>
+
+        <p>One Bazel 9 Bzlmod dependency graph owns Go compilation, TypeScript/Ink bundling, OpenAPI code generation, drift enforcement, offline cassette testing, and release packaging.</p>
+
+        <div class="code-wrap">
+          <div class="code-header"><span>Target Repository Layout (~/projects/aid/)</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>~/projects/aid/
+├── MODULE.bazel                  # Hermetic Go 1.27, Node 26, rules_go, gazelle, rules_js/ts
+├── BUILD.bazel                   # Top-level aliases: //:daemon, //:tui, //:gazelle, //:check
+├── go.mod / go.sum               # Read by @gazelle go_deps.from_file
+├── package.json / pnpm-lock.yaml # Read by @rules_js npm.npm_translate_lock
+├── contracts/
+│   ├── openapi.yaml              # Control-plane REST + WS schema (single source of truth)
+│   ├── events.schema.json        # Typed streaming event envelope schema
+│   └── BUILD.bazel               # oapi-codegen + openapi-typescript + write_source_files + drift_test
+├── backend/
+│   ├── cmd/aidd/                 # Daemon &amp; headless CLI entrypoint
+│   ├── internal/gateway/         # Plane 1: dialects, IR, prefix hash, scheduler, FSM, cassettes
+│   ├── internal/runtime/         # Plane 2: GatewayLLM, ADK v2 graphs, plugins, MCP, bwrap, memory
+│   ├── internal/store/           # Repository interfaces + modernc.org/sqlite (WAL/FTS5)
+│   ├── internal/control/         # UDS/TCP HTTP+SSE+WS control server, HITL approval broker
+│   └── internal/eval/            # Replay &amp; live matrix eval runner + graders
+├── tui/
+│   ├── src/client/               # Typed UDS/WS client + 30Hz event coalescing store
+│   ├── src/views/                # AgentWorkspace, ProxyInspector, EvalRunner (Ink/React)
+│   └── BUILD.bazel               # ts_project + js_test (ink-testing-library)
+├── evals/
+│   ├── suites/                   # YAML eval definitions
+│   ├── cassettes/                # Scrubbed offline JSONL cassettes
+│   └── BUILD.bazel               # Offline replay bazel tests + manual live matrix targets
+├── dist/
+│   ├── aid                       # Thin launcher dispatching interactive -> TUI, headless -> aidd
+│   ├── aid.service               # Optional systemd --user unit
+│   └── BUILD.bazel               # //dist:package tarball bundling static aidd + TUI + config
+└── docs/
+    └── aid-architecture-spec.html</code></pre>
+        </div>
+
+        <div class="two-col">
+          <div class="code-wrap">
+            <div class="code-header"><span>MODULE.bazel (blueprint)</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>module(name = "aid", version = "0.1.0")
+
+bazel_dep(name = "bazel_skylib", version = "1.7.1")
+bazel_dep(name = "platforms", version = "0.0.10")
+bazel_dep(name = "aspect_bazel_lib", version = "2.14.0")
+bazel_dep(name = "rules_go", version = "0.66.0")
+bazel_dep(name = "gazelle", version = "2.0.0-beta.3")
+bazel_dep(name = "rules_js", version = "3.6.1")
+bazel_dep(name = "aspect_rules_ts", version = "3.10.1")
+
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.download(version = "1.27.5")
+
+go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
+go_deps.from_file(go_mod = "//:go.mod")
+
+node = use_extension("@rules_js//npm:extensions.bzl", "node")
+node.toolchain(node_version = "26.15.1")
+
+npm = use_extension("@rules_js//npm:extensions.bzl", "npm")
+npm.npm_translate_lock(
+    name = "npm",
+    pnpm_lock = "//:pnpm-lock.yaml",
+)
+use_repo(npm, "npm")
+
+rules_ts_ext = use_extension("@aspect_rules_ts//ts:extensions.bzl", "ext")
+rules_ts_ext.deps(ts_version = "5.8.3")
+use_repo(rules_ts_ext, "npm_typescript")</code></pre>
+          </div>
+
+          <div class="code-wrap">
+            <div class="code-header"><span>contracts/BUILD.bazel (IDE-visible + drift-tested)</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>load("@aspect_bazel_lib//lib:write_source_files.bzl", "write_source_files")
+load("@npm//:openapi-typescript/package_json.bzl", "bin")
+
+genrule(
+    name = "gen_go_api",
+    srcs = ["openapi.yaml"],
+    outs = ["api.gen.go"],
+    tools = ["@com_github_oapi_codegen_oapi_codegen_v2//cmd/oapi-codegen"],
+    cmd = "$(location @com_github_oapi_codegen_oapi_codegen_v2//cmd/oapi-codegen) " +
+          "-generate types,std-http-server -package controlapi " +
+          "$(location openapi.yaml) &gt; $@",
+)
+
+bin.openapi_typescript(
+    name = "gen_ts_api",
+    srcs = ["openapi.yaml"],
+    outs = ["api.gen.d.ts"],
+    args = ["$(location openapi.yaml)", "-o", "$(location api.gen.d.ts)"],
+)
+
+# Syncs outputs into tree so gopls &amp; TS LSP work without extra drivers;
+# also emits //contracts:drift_test to fail builds on ungenerated edits.
+write_source_files(
+    name = "update",
+    files = {
+        "../backend/internal/control/api.gen.go": ":gen_go_api",
+        "../tui/src/client/api.gen.d.ts": ":gen_ts_api",
+    },
+    diff_test = True, # creates :update_test (aliased as :drift_test)
+)</code></pre>
+          </div>
+        </div>
+
+        <p style="font-size:0.84rem;color:var(--text-muted);margin-top:-10px;"><em>Note:</em> Exact BCR patch versions in <code>MODULE.bazel</code> and <code>write_source_files</code> relative output paths will be pinned empirically during M0 via Bazel resolution; <code>rules_go</code> builds with <code>pure = "on"</code> / zero CGO using <code>modernc.org/sqlite</code>.</p>
+
+        <h3>Canonical Bazel Command Matrix</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Command</th><th>Action</th><th>Network Required?</th></tr></thead>
+            <tbody>
+              <tr><td><code>bazel build //...</code></td><td>Builds static Go <code>aidd</code>, generated contracts, Ink TUI bundle &amp; <code>//dist:package</code></td><td>No (after fetch)</td></tr>
+              <tr><td><code>bazel test //...</code></td><td>Runs all hermetic Go tests, <code>//contracts:drift_test</code>, cassette replay evals &amp; Ink tests</td><td><strong>No (sandboxed)</strong></td></tr>
+              <tr><td><code>bazel run //contracts:update</code></td><td>Regenerates Go + TS API bindings into source tree for IDE/LSP visibility</td><td>No</td></tr>
+              <tr><td><code>bazel run //:gazelle</code></td><td>Updates Go <code>BUILD.bazel</code> files from imports and <code>go.mod</code></td><td>No</td></tr>
+              <tr><td><code>bazel run //:daemon</code></td><td>Launches <code>aidd serve</code> locally against <code>~/.config/aid/config.yaml</code></td><td>Upstream LLMs only</td></tr>
+              <tr><td><code>bazel run //:tui</code></td><td>Launches Ink TUI (auto-spawns <code>aidd</code> over UDS if absent)</td><td>No</td></tr>
+              <tr><td><code>bazel build //dist:package</code></td><td>Produces self-contained tarball (<code>aidd</code>, bundled TUI, <code>aid</code> launcher, <code>aid.service</code>)</td><td>No</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 09 -->
+      <section class="spec-section" id="fmea" data-title="Security Threat Model and Failure Mode Analysis FMEA">
+        <div class="section-head">
+          <span class="section-num">09</span>
+          <h2>Security Threat Model &amp; Failure Mode Analysis (FMEA)</h2>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Failure Mode / Threat</th>
+                <th>Severity</th>
+                <th>Root Cause</th>
+                <th>Architectural Mitigation</th>
+                <th>Verification / Test Gate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong><code>llama-swap</code> VRAM thrashing</strong></td>
+                <td><span class="sev-high">HIGH</span></td>
+                <td>Concurrent requests targeting different models force rapid load/unload cycles.</td>
+                <td><code>local-gpu</code> lane enforces <code>max_concurrent: 1</code>, <code>sticky_model_window</code> batching, and <code>switch_cooldown</code>.</td>
+                <td>Scheduler unit test with alternating model queue verifies batch order &amp; cooldown delay.</td>
+              </tr>
+              <tr>
+                <td><strong>Secret leakage to disk or tool env</strong></td>
+                <td><span class="sev-crit">CRITICAL</span></td>
+                <td>Raw API keys logged in prompts, cassettes, SQLite events, or inherited by shell tools.</td>
+                <td>Fail-closed pre-write scrubber before SQLite/OTel/JSONL; <code>bwrap --clearenv</code> with minimal allowlist; reversible map lives in RAM only.</td>
+                <td>Canary-secret cassette &amp; <code>shell.exec env</code> test asserts zero canary hits in DB, files, or stdout.</td>
+              </tr>
+              <tr>
+                <td><strong>Streaming parser memory stall / high TTFT</strong></td>
+                <td><span class="sev-high">HIGH</span></td>
+                <td>Naive regex buffering waits for EOF or accumulates unbounded malformed JSON.</td>
+                <td>32B tag lookahead FSM; normal prose flushes immediately; hard <code>256 KiB</code> cap triggers safe raw emission + <code>repair_overflow</code>.</td>
+                <td>Streaming fuzz test feeds 1 MiB unclosed <code>&lt;tool_call&gt;</code>; verifies bounded RSS &amp; immediate prose TTFT.</td>
+              </tr>
+              <tr>
+                <td><strong>Double compaction / lost vendor fields</strong></td>
+                <td><span class="sev-high">HIGH</span></td>
+                <td>Routing third-party CLI traffic through ADK IR or rewriting historical turns.</td>
+                <td>INV-1 zero-ADK pass-through when <code>ingress == egress</code>; INV-2 immutable prefix + SHA-256 <code>prefix_hash</code> monitoring.</td>
+                <td>Anthropic cassette golden test asserts byte-identical <code>cache_control</code> &amp; thinking signature preservation.</td>
+              </tr>
+              <tr>
+                <td><strong>TUI disconnect mid-HITL approval</strong></td>
+                <td><span class="sev-med">MEDIUM</span></td>
+                <td>Client crash or SSH drop while ADK run waits on <code>ask_user</code> gate.</td>
+                <td>Approval row persists in SQLite; <code>aidd</code> stays alive; reattaching TUI replays <code>after_seq</code> cursor and restores modal until expiry/decision.</td>
+                <td>Integration test disconnects WS client mid-approval, reconnects, approves, asserts clean resume.</td>
+              </tr>
+              <tr>
+                <td><strong>Go / TS contract drift</strong></td>
+                <td><span class="sev-med">MEDIUM</span></td>
+                <td>Editing control-plane endpoints without regenerating client or server types.</td>
+                <td>INV-5: <code>openapi.yaml</code> drives both languages via Bazel; <code>write_source_files</code> creates failing <code>drift_test</code>.</td>
+                <td><code>bazel test //contracts:drift_test</code> fails when generated files differ from spec.</td>
+              </tr>
+              <tr>
+                <td><strong>Prompt-injection sandbox escape</strong></td>
+                <td><span class="sev-crit">CRITICAL</span></td>
+                <td>Malicious repo text instructs model to run destructive commands or exfiltrate host files.</td>
+                <td><code>bwrap</code> ro-root + workspace-only bind + <code>--unshare-net</code> + <code>--clearenv</code> + capability-tier HITL approval + fail-closed if <code>bwrap</code> missing.</td>
+                <td>Sandbox policy test blocks outside-workspace writes, network curl, and missing-<code>bwrap</code> fallback under <code>strict</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Upstream provider outage / hang</strong></td>
+                <td><span class="sev-high">HIGH</span></td>
+                <td>LAN GPU offline or cloud 429/5xx stalling all waiting callers.</td>
+                <td>Per-lane circuit breaker (<code>CLOSED &rarr; OPEN &rarr; HALF_OPEN</code>), bounded retries, exponential backoff, ordered failover chain.</td>
+                <td>Mock upstream test trips breaker after 3 failures, routes seamlessly to fallback, probes recovery.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 10 -->
+      <section class="spec-section" id="roadmap" data-title="Phased Delivery Roadmap Acceptance Gates and Future Extensions">
+        <div class="section-head">
+          <span class="section-num">10</span>
+          <h2>Phased Delivery Roadmap (M0 &rarr; M4) &amp; Future Extensions</h2>
+        </div>
+
+        <p>All six capability pillars are specified upfront above so schemas, prefix invariants, policy hooks, and cassette formats never require breaking rewrites. Execution proceeds in five shippable milestones with hard Bazel acceptance gates:</p>
+
+        <div class="tabs" data-tabgroup="milestones">
+          <div class="tab-bar">
+            <button type="button" class="tab-btn active" data-tab="ms-matrix">Overview Matrix</button>
+            <button type="button" class="tab-btn" data-tab="ms-m0">M0 Foundation</button>
+            <button type="button" class="tab-btn" data-tab="ms-m1">M1 Gateway</button>
+            <button type="button" class="tab-btn" data-tab="ms-m2">M2 ADK Runtime</button>
+            <button type="button" class="tab-btn" data-tab="ms-m3">M3 Parity</button>
+            <button type="button" class="tab-btn" data-tab="ms-m4">M4 Evals &amp; A2A</button>
+          </div>
+
+          <div class="tab-panel active" data-tab="ms-matrix">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Milestone</th><th>Core Deliverables</th><th>Acceptance Gate</th></tr></thead>
+                <tbody>
+                  <tr>
+                    <td><strong>M0: Foundation</strong></td>
+                    <td>Bazel 9 Bzlmod skeleton, <code>contracts/</code> codegen + <code>drift_test</code>, SQLite WAL migrations, <code>aidd</code> UDS <code>/healthz</code>, Ink TUI shell with auto-spawn.</td>
+                    <td><code>bazel build //...</code> and <code>bazel test //...</code> pass 100% offline; running <code>aid</code> auto-spawns <code>aidd</code> and connects over UDS.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>M1: Plane 1 Gateway + Inspector</strong></td>
+                    <td>OpenAI Chat + Anthropic Messages ingress/egress, lossless pass-through + IR translator, <code>llama-swap</code> sticky VRAM lane scheduler, streaming FSM (<code>&lt;think&gt;</code> + tool repair), secret redactor, JSONL cassettes, TUI Live Proxy Inspector.</td>
+                    <td>Point Claude Code / OpenCode at <code>:4000</code> &rarr; <code>llama-swap</code> + cloud fallback; inspect KV-prefix status &amp; repairs in TUI; save cassette &amp; replay offline in <code>bazel test</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>M2: Plane 2 ADK v2 + Sandbox</strong></td>
+                    <td>In-process <code>GatewayLLM</code>, ADK v2 <code>llmagent</code> + graph runner, SQLite <code>SessionService</code> + disk <code>ArtifactService</code>, <code>bwrap</code> sandboxed built-ins, MCP toolsets, ADK <code>plugin</code> policy + HITL approvals, TUI Agent Workspace.</td>
+                    <td>Multi-turn coding task in TUI using <code>bwrap</code> shell/edit + MCP tool + approval pause/resume; detach &amp; reattach mid-run with zero lost state.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>M3: Compaction, Memory &amp; Parity</strong></td>
+                    <td>Watermarked KV-cache-safe compaction (75%&rarr;35%), <code>8 KiB</code> artifact offloading, SQLite FTS5 + embedding <code>MemoryService</code>, OpenAI Responses + Gemini dialect parity, budgets/circuit-breakers, full audit log.</td>
+                    <td>Multi-turn cassette stress test keeps KV hits until watermark, compacts cleanly without losing task state, and verifies zero secret leaks in SQLite, cassettes, or tool env.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>M4: Evals, A2A &amp; Distribution</strong></td>
+                    <td>Hermetic + live matrix eval runner, TUI Eval view, ADK <code>adka2a/v2</code> Agent Card + JSON-RPC/SSE, <code>/v1/runs</code> API + lightweight Go/TS clients, <code>//dist:package</code> + <code>systemd --user</code> unit.</td>
+                    <td>Run multi-model eval matrix over recorded cassettes; invoke agent externally via <code>/v1/runs</code> and A2A; install cleanly from <code>//dist:package</code>.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab="ms-m0">
+            <ul>
+              <li>Initialize <code>~/projects/aid</code> with <code>MODULE.bazel</code>, root <code>BUILD.bazel</code>, <code>go.mod</code>, <code>package.json</code>, <code>pnpm-lock.yaml</code>.</li>
+              <li>Author initial <code>contracts/openapi.yaml</code> &amp; <code>events.schema.json</code>; verify <code>bazel run //contracts:update</code> and <code>bazel test //contracts:drift_test</code>.</li>
+              <li>Implement SQLite migration runner (<code>modernc.org/sqlite</code>) applying <code>0001_init.sql</code> with WAL/FK pragmas.</li>
+              <li>Wire <code>aidd serve</code> UDS listener with lockfile + <code>/healthz</code>, and Ink TUI auto-spawn handshake (&lt;100ms).</li>
+            </ul>
+          </div>
+
+          <div class="tab-panel" data-tab="ms-m1">
+            <ul>
+              <li>Ship Plane 1 middleware chain with zero ADK dependency (INV-1 verified by Bazel dependency query <code>bazel query "somepath(//backend/internal/gateway/..., @org_golang_google_adk_v2//...)"</code> returning empty).</li>
+              <li>Implement lossless pass-through for matching dialects + Canonical IR translation between OpenAI Chat and Anthropic Messages.</li>
+              <li>Build 32B-lookahead streaming FSM with <code>256 KiB</code> cap, full repair catalog, and <code>flushed_user_bytes == 0</code> retry rule.</li>
+              <li>Deliver sticky-VRAM lane scheduler, fail-closed secret redactor, JSONL cassette record/replay, and TUI Live Proxy Inspector (<code>[c]</code> save, <code>[r]</code> replay).</li>
+            </ul>
+          </div>
+
+          <div class="tab-panel" data-tab="ms-m2">
+            <ul>
+              <li>Implement <code>GatewayLLM</code> implementing <code>google.golang.org/adk/v2/model.LLM</code> and register <code>aid/*</code> factory.</li>
+              <li>Implement ADK SQLite <code>SessionService</code>, disk <code>ArtifactService</code>, and unified <code>plugin</code> policy/HITL approval broker.</li>
+              <li>Build <code>bwrap</code> <code>SandboxDriver</code> (default strict) + built-in tool pack + MCP toolset aggregation (<code>mcp.&lt;server&gt;.&lt;tool&gt;</code>).</li>
+              <li>Ship TUI Agent Workspace with 30Hz coalescing, <code>&lt;Static&gt;</code> history, collapsible <code>&lt;think&gt;</code>, and interactive HITL approval modal.</li>
+            </ul>
+          </div>
+
+          <div class="tab-panel" data-tab="ms-m3">
+            <ul>
+              <li>Add dynamic <code>/props</code> context window discovery, 75%&rarr;35% watermarked compaction checkpoints, and <code>8 KiB</code> tool-output offloading.</li>
+              <li>Implement hybrid SQLite FTS5 + embedding vector <code>MemoryService</code> via Plane 1 <code>/v1/embeddings</code>.</li>
+              <li>Complete OpenAI Responses (<code>/v1/responses</code>) and Gemini (<code>:generateContent</code> / <code>:streamGenerateContent</code>) dialect parity.</li>
+              <li>Enable session/daily/monthly USD &amp; token budgets, circuit breakers, shadow A/B mode (<code>X-Aid-Mode: shadow</code>), and complete audit queries.</li>
+            </ul>
+          </div>
+
+          <div class="tab-panel" data-tab="ms-m4">
+            <ul>
+              <li>Implement hermetic replay + live matrix eval engine with all 6 graders and TUI Eval &amp; Cassette Runner view.</li>
+              <li>Expose <code>google.golang.org/adk/server/adka2a/v2</code> Agent Card and JSON-RPC/SSE streaming alongside <code>/v1/runs</code> client packages.</li>
+              <li>Build <code>//dist:package</code> release tarball including static <code>aidd</code>, bundled TUI, <code>aid</code> launcher, sample config, and <code>aid.service</code>.</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>Explicit Future Extensions (Post-v1, Non-Blocking)</h3>
+        <div class="card-grid three">
+          <div class="card">
+            <div class="card-title">PostgreSQL + pgvector Driver</div>
+            <p>Drop-in implementation of the Section 6 repository interfaces for shared team deployments, centralized trace indexing, and large-scale vector memory.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Browser / OpenTUI Clients</div>
+            <p>Because the Go daemon owns all state behind <code>openapi.yaml</code> + <code>/v1/events</code>, a web inspector or Bun/OpenTUI client attaches alongside Ink with zero backend changes.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Cross-Platform Sandbox &amp; Dev UX</div>
+            <p>macOS Seatbelt driver implementing <code>SandboxDriver</code>, plus optional dev tooling installs (<code>bazelisk</code>, <code>buildifier</code>, <code>ibazel</code>).</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const root = document.documentElement;
+      const themeToggle = document.getElementById("themeToggle");
+      const mobileThemeBtn = document.getElementById("mobileThemeBtn");
+      const sidebar = document.getElementById("sidebar");
+      const mobileMenuBtn = document.getElementById("mobileMenuBtn");
+      const searchInput = document.getElementById("specSearch");
+      const searchMeta = document.getElementById("searchMeta");
+      const tocLinks = Array.from(document.querySelectorAll("#tocNav a"));
+      const sections = Array.from(document.querySelectorAll("section.spec-section"));
+
+      // Theme persistence
+      function applyTheme(theme) {
+        root.setAttribute("data-theme", theme);
+        const nextLabel = theme === "dark" ? "Light" : "Dark";
+        if (themeToggle) themeToggle.textContent = nextLabel;
+        if (mobileThemeBtn) mobileThemeBtn.textContent = nextLabel;
+        try { localStorage.setItem("aid-spec-theme", theme); } catch (_) {}
+      }
+
+      try {
+        const saved = localStorage.getItem("aid-spec-theme");
+        if (saved === "light" || saved === "dark") applyTheme(saved);
+      } catch (_) {}
+
+      function toggleTheme() {
+        applyTheme(root.getAttribute("data-theme") === "dark" ? "light" : "dark");
+      }
+
+      if (themeToggle) themeToggle.addEventListener("click", toggleTheme);
+      if (mobileThemeBtn) mobileThemeBtn.addEventListener("click", toggleTheme);
+
+      if (mobileMenuBtn && sidebar) {
+        mobileMenuBtn.addEventListener("click", () => {
+          sidebar.classList.toggle("open");
+        });
+        tocLinks.forEach((link) => {
+          link.addEventListener("click", () => {
+            sidebar.classList.remove("open");
+          });
+        });
+      }
+
+      // Tabs
+      document.querySelectorAll(".tabs").forEach((group) => {
+        const buttons = Array.from(group.querySelectorAll(".tab-btn"));
+        const panels = Array.from(group.querySelectorAll(".tab-panel"));
+        buttons.forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const target = btn.getAttribute("data-tab");
+            buttons.forEach((b) => b.classList.toggle("active", b === btn));
+            panels.forEach((p) => p.classList.toggle("active", p.getAttribute("data-tab") === target));
+          });
+        });
+      });
+
+      // Expand / collapse all details
+      const expandAllBtn = document.getElementById("expandAllBtn");
+      const collapseAllBtn = document.getElementById("collapseAllBtn");
+      if (expandAllBtn) {
+        expandAllBtn.addEventListener("click", () => {
+          document.querySelectorAll("details").forEach((d) => { d.open = true; });
+        });
+      }
+      if (collapseAllBtn) {
+        collapseAllBtn.addEventListener("click", () => {
+          document.querySelectorAll("details").forEach((d) => { d.open = false; });
+        });
+      }
+
+      // Copy-to-clipboard buttons
+      document.querySelectorAll(".code-wrap").forEach((wrap) => {
+        const btn = wrap.querySelector(".copy-btn");
+        const code = wrap.querySelector("pre");
+        if (!btn || !code) return;
+        btn.addEventListener("click", async () => {
+          const text = code.innerText;
+          let ok = false;
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(text);
+              ok = true;
+            }
+          } catch (_) {}
+          if (!ok) {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            try { ok = document.execCommand("copy"); } catch (_) {}
+            document.body.removeChild(ta);
+          }
+          btn.textContent = ok ? "Copied" : "Failed";
+          btn.classList.toggle("copied", ok);
+          window.setTimeout(() => {
+            btn.textContent = "Copy";
+            btn.classList.remove("copied");
+          }, 1500);
+        });
+      });
+
+      // Quick filter/search across sections and TOC
+      if (searchInput) {
+        searchInput.addEventListener("input", () => {
+          const q = searchInput.value.trim().toLowerCase();
+          let visibleCount = 0;
+          sections.forEach((sec) => {
+            const haystack = (
+              (sec.getAttribute("data-title") || "") + " " + sec.textContent
+            ).toLowerCase();
+            const match = !q || haystack.includes(q);
+            sec.classList.toggle("search-hidden", !match);
+            const link = tocLinks.find((a) => a.getAttribute("href") === "#" + sec.id);
+            if (link) link.classList.toggle("filtered-out", !match);
+            if (match) visibleCount += 1;
+          });
+          if (searchMeta) {
+            searchMeta.textContent = q
+              ? visibleCount + " / " + sections.length + " sections match"
+              : sections.length + " sections indexed";
+          }
+        });
+      }
+
+      // Active section scroll-spy
+      function setActive(id) {
+        tocLinks.forEach((link) => {
+          link.classList.toggle("active", link.getAttribute("href") === "#" + id);
+        });
+      }
+
+      if ("IntersectionObserver" in window) {
+        const observer = new IntersectionObserver(
+          (entries) => {
+            const visible = entries
+              .filter((e) => e.isIntersecting)
+              .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+            if (visible.length > 0) setActive(visible[0].target.id);
+          },
+          { rootMargin: "-15% 0px -70% 0px", threshold: [0, 0.25] }
+        );
+        sections.forEach((sec) => observer.observe(sec));
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,199 @@
+package control_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ak/aid/backend/internal/control"
+	"github.com/ak/aid/backend/internal/control/controlapi"
+	"github.com/ak/aid/backend/internal/store/sqlite"
+)
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "aid-t-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func unixHTTPClient(socketPath string) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", socketPath)
+			},
+		},
+		Timeout: 5 * time.Second,
+	}
+}
+
+func TestDaemonLockExclusivity(t *testing.T) {
+	dir := shortTempDir(t)
+	lockPath := filepath.Join(dir, "daemon.lock")
+
+	f1, err := control.AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("first AcquireLock failed: %v", err)
+	}
+	defer f1.Close()
+
+	f2, err := control.AcquireLock(lockPath)
+	if !errors.Is(err, control.ErrAlreadyLocked) {
+		if f2 != nil {
+			_ = f2.Close()
+		}
+		t.Fatalf("second AcquireLock err = %v, want ErrAlreadyLocked", err)
+	}
+}
+
+func TestControlServerOverUnixSocket(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := shortTempDir(t)
+	sockPath := filepath.Join(dir, "daemon.sock")
+	dbPath := filepath.Join(dir, "state.db")
+
+	db, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer ln.Close()
+
+	info, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat socket: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("socket mode = %o, want 0600", perm)
+	}
+
+	broker := control.NewEventBroker(128)
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:   "127.0.0.1:4000",
+		ControlSocket: sockPath,
+		Store:         db,
+		Broker:        broker,
+	})
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Shutdown(context.Background()) }()
+
+	client := unixHTTPClient(sockPath)
+
+	// 1. GET /healthz
+	resp, err := client.Get("http://unix/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want 200", resp.StatusCode)
+	}
+	var health controlapi.HealthResponse
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		t.Fatalf("decode health: %v", err)
+	}
+	if health.Status != controlapi.Ok {
+		t.Fatalf("health.Status = %q, want ok", health.Status)
+	}
+	if health.DbSchemaVersion != 1 {
+		t.Fatalf("health.DbSchemaVersion = %d, want 1", health.DbSchemaVersion)
+	}
+
+	// 2. POST /v1/sessions (persisted in SQLite WAL and emits session.created event)
+	title := "M0 Test Session"
+	body, _ := json.Marshal(controlapi.CreateSessionRequest{
+		AgentName:     "coder",
+		WorkspaceRoot: dir,
+		Title:         &title,
+	})
+	postResp, err := client.Post("http://unix/v1/sessions", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /v1/sessions: %v", err)
+	}
+	defer postResp.Body.Close()
+	if postResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/sessions status = %d, want 201", postResp.StatusCode)
+	}
+	var created controlapi.Session
+	if err := json.NewDecoder(postResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created session: %v", err)
+	}
+
+	// 3. GET /v1/sessions
+	listResp, err := client.Get("http://unix/v1/sessions")
+	if err != nil {
+		t.Fatalf("GET /v1/sessions: %v", err)
+	}
+	defer listResp.Body.Close()
+	var list controlapi.SessionListResponse
+	if err := json.NewDecoder(listResp.Body).Decode(&list); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	if len(list.Sessions) != 1 || list.Sessions[0].SessionId != created.SessionId {
+		t.Fatalf("unexpected sessions list: %+v", list.Sessions)
+	}
+
+	// 4. GET /v1/events?after_seq=0 replays session.created AND streams live event
+	sseCtx, sseCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer sseCancel()
+	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, "http://unix/v1/events?after_seq=0", nil)
+	sseClient := &http.Client{Transport: client.Transport}
+	sseResp, err := sseClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/events: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/events status = %d, want 200", sseResp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(sseResp.Body)
+	readEvent := func() control.Event {
+		t.Helper()
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "data: ") {
+				var ev control.Event
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+					t.Fatalf("decode SSE event %q: %v", line, err)
+				}
+				return ev
+			}
+		}
+		t.Fatalf("SSE stream ended before event arrived: err=%v", scanner.Err())
+		return control.Event{}
+	}
+
+	replayed := readEvent()
+	if replayed.Seq != 1 || replayed.Topic != "session.created" || replayed.SessionID != created.SessionId {
+		t.Fatalf("unexpected replayed event: %+v", replayed)
+	}
+
+	broker.Publish("lane.state_changed", "tr_1", "", "", map[string]any{"lane": "local-gpu", "state": "closed"})
+	live := readEvent()
+	if live.Seq != 2 || live.Topic != "lane.state_changed" {
+		t.Fatalf("unexpected live event: %+v", live)
+	}
+}

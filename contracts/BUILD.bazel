@@ -1,0 +1,51 @@
+load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
+load("@npm//:openapi-typescript/package_json.bzl", "bin")
+
+exports_files([
+    "events.schema.json",
+    "oapi-codegen.yaml",
+    "openapi.yaml",
+])
+
+genrule(
+    name = "gen_go_api",
+    srcs = [
+        "oapi-codegen.yaml",
+        "openapi.yaml",
+    ],
+    outs = ["api.gen.go"],
+    cmd = "$(location @com_github_oapi_codegen_oapi_codegen_v2//cmd/oapi-codegen) " +
+          "-config $(location oapi-codegen.yaml) $(location openapi.yaml) > $@",
+    tools = ["@com_github_oapi_codegen_oapi_codegen_v2//cmd/oapi-codegen"],
+    visibility = ["//visibility:public"],
+)
+
+bin.openapi_typescript(
+    name = "gen_ts_api",
+    srcs = ["openapi.yaml"],
+    outs = ["api.gen.d.ts"],
+    args = [
+        "$(rootpath openapi.yaml)",
+        "-o",
+        "$(rootpath api.gen.d.ts)",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+write_source_files(
+    name = "update",
+    additional_update_targets = [
+        "//backend/internal/control/controlapi:update_api",
+        "//tui:update_api",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "drift_test",
+    tests = [
+        "//backend/internal/control/controlapi:update_api_test",
+        "//tui:update_api_test",
+    ],
+    visibility = ["//visibility:public"],
+)

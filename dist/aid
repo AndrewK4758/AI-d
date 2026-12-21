@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AIDD_BIN="${AID_DAEMON_BIN:-${SCRIPT_DIR}/aidd}"
+TUI_BIN="${AID_TUI_BIN:-${SCRIPT_DIR}/aid_tui}"
+
+cmd="${1:-}"
+case "$cmd" in
+  serve|doctor|status|version|run|eval|proxy|daemon)
+    exec "$AIDD_BIN" "$@"
+    ;;
+  ""|chat|inspect|ui)
+    export AID_DAEMON_BIN="$AIDD_BIN"
+    exec "$TUI_BIN" "$@"
+    ;;
+  *)
+    echo "aid: unknown command '$cmd'" >&2
+    echo "usage: aid [chat|inspect|ui|serve|status|doctor|version]" >&2
+    exit 2
+    ;;
+esac

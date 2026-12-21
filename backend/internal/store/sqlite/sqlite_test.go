@@ -1,0 +1,162 @@
+package sqlite_test
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ak/aid/backend/internal/store"
+	"github.com/ak/aid/backend/internal/store/sqlite"
+)
+
+func TestOpenPragmasAndIdempotentReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	db, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+
+	var mode string
+	if err := db.SQL().QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&mode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if strings.ToLower(mode) != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
+	}
+
+	var fk int
+	if err := db.SQL().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&fk); err != nil {
+		t.Fatalf("query foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", fk)
+	}
+
+	ver, err := db.SchemaVersion(ctx)
+	if err != nil {
+		t.Fatalf("SchemaVersion(): %v", err)
+	}
+	if ver != 1 {
+		t.Fatalf("SchemaVersion() = %d, want 1", ver)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+
+	// Idempotent reopen must keep schema version 1 without errors.
+	db2, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("second Open() failed: %v", err)
+	}
+	defer db2.Close()
+
+	ver2, err := db2.SchemaVersion(ctx)
+	if err != nil {
+		t.Fatalf("second SchemaVersion(): %v", err)
+	}
+	if ver2 != 1 {
+		t.Fatalf("second SchemaVersion() = %d, want 1", ver2)
+	}
+}
+
+func TestFTS5MemorySearch(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "fts.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.SQL().ExecContext(ctx,
+		`INSERT INTO memory_fts(memory_id, scope, content) VALUES (?, ?, ?)`,
+		"mem_1", "workspace:test", "bubblewrap namespace sandbox prevents secret leaks",
+	); err != nil {
+		t.Fatalf("insert memory_fts: %v", err)
+	}
+
+	var gotID string
+	if err := db.SQL().QueryRowContext(ctx,
+		`SELECT memory_id FROM memory_fts WHERE memory_fts MATCH ?`,
+		"sandbox AND secret",
+	).Scan(&gotID); err != nil {
+		t.Fatalf("FTS5 MATCH failed: %v", err)
+	}
+	if gotID != "mem_1" {
+		t.Fatalf("got memory_id = %q, want mem_1", gotID)
+	}
+}
+
+func TestSessionsCRUDTable(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer db.Close()
+
+	cases := []struct {
+		name    string
+		params  store.CreateSessionParams
+		wantErr bool
+	}{
+		{
+			name: "missing agent_name",
+			params: store.CreateSessionParams{
+				WorkspaceRoot: "/tmp/ws",
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing workspace_root",
+			params: store.CreateSessionParams{
+				AgentName: "coder",
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid session with default policy",
+			params: store.CreateSessionParams{
+				Title:         "First session",
+				AgentName:     "coder",
+				WorkspaceRoot: "/tmp/ws",
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, err := db.CreateSession(ctx, tc.params)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CreateSession() unexpected error: %v", err)
+			}
+			if !strings.HasPrefix(rec.SessionID, "ses_") {
+				t.Fatalf("unexpected session_id %q", rec.SessionID)
+			}
+			if rec.PolicyProfile != "default-strict" {
+				t.Fatalf("policy_profile = %q, want default-strict", rec.PolicyProfile)
+			}
+		})
+	}
+
+	list, err := db.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions(): %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("len(ListSessions()) = %d, want 1", len(list))
+	}
+	if list[0].Title != "First session" {
+		t.Fatalf("Title = %q, want First session", list[0].Title)
+	}
+}

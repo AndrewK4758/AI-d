@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ak/aid/contracts/events.schema.json",
+  "title": "EventEnvelope",
+  "description": "Typed monotonic event envelope streamed over /v1/events (SSE/WebSocket).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["seq", "ts_ns", "topic", "payload"],
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Monotonic per-daemon sequence number for after_seq resumability."
+    },
+    "ts_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix timestamp in nanoseconds when the event was published."
+    },
+    "topic": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Dot-delimited topic such as session.created, proxy.trace.updated, or run.approval.required."
+    },
+    "trace_id": {
+      "type": "string",
+      "description": "Optional correlation trace ID."
+    },
+    "session_id": {
+      "type": "string",
+      "description": "Optional session ID."
+    },
+    "run_id": {
+      "type": "string",
+      "description": "Optional managed ADK run ID."
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Topic-specific JSON payload (pre-scrubbed prior to publication)."
+    }
+  }
+}

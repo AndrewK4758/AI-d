@@ -1,0 +1,19 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library")
+
+go_library(
+    name = "aidd_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/ak/aid/backend/cmd/aidd",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//backend/internal/control",
+        "//backend/internal/store/sqlite",
+    ],
+)
+
+go_binary(
+    name = "aidd",
+    embed = [":aidd_lib"],
+    pure = "on",
+    visibility = ["//visibility:public"],
+)

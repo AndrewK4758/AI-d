@@ -1,0 +1,7 @@
+packages:
+  - "tui"
+allowBuilds: {}
+packageExtensions:
+  ink-testing-library@4.0.0:
+    peerDependencies:
+      ink: ">=4.0.0"

@@ -1,0 +1,77 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { after, describe, it } from "node:test";
+import {
+  createSession,
+  ensureDaemon,
+  listSessions,
+  resolveDaemonBin,
+} from "./client/uds-client.js";
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+describe("aidd auto-spawn end-to-end over UDS", () => {
+  // Short directory under /tmp avoids Linux Unix socket ~108-byte path limit in Bazel TEST_TMPDIR.
+  const tmpDir = fs.mkdtempSync(path.join("/tmp", "aid-e2e-"));
+  let daemonPid: number | null = null;
+
+  after(() => {
+    if (daemonPid !== null) {
+      try {
+        process.kill(daemonPid, "SIGTERM");
+      } catch {
+        // Already exited.
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("auto-spawns static Go aidd, persists sessions in SQLite WAL, and cleans socket on SIGTERM", async () => {
+    const daemonBin = resolveDaemonBin();
+    assert.ok(fs.existsSync(daemonBin), `Expected aidd binary at ${daemonBin}`);
+
+    const socketPath = path.join(tmpDir, "daemon.sock");
+    const dbPath = path.join(tmpDir, "state.db");
+
+    const health = await ensureDaemon({ socketPath, dbPath, daemonBin, timeoutMs: 8000 });
+    daemonPid = Number(health.pid);
+
+    assert.equal(health.status, "ok");
+    assert.equal(health.db_schema_version, 1);
+    assert.ok(daemonPid > 0);
+
+    const sockMode = fs.statSync(socketPath).mode & 0o777;
+    assert.equal(sockMode, 0o600);
+
+    const created = await createSession(socketPath, {
+      agent_name: "coder",
+      workspace_root: tmpDir,
+      title: "E2E Auto-Spawn Session",
+    });
+    assert.match(created.session_id, /^ses_/);
+
+    const sessions = await listSessions(socketPath);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0]?.session_id, created.session_id);
+    assert.equal(sessions[0]?.title, "E2E Auto-Spawn Session");
+
+    process.kill(daemonPid, "SIGTERM");
+    const deadline = Date.now() + 5000;
+    let exited = false;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(daemonPid, 0);
+        await sleep(25);
+      } catch {
+        exited = true;
+        break;
+      }
+    }
+    assert.equal(exited, true, `aidd PID ${daemonPid} did not exit after SIGTERM`);
+    daemonPid = null;
+    assert.equal(fs.existsSync(socketPath), false, "daemon.sock should be removed on graceful shutdown");
+  });
+});

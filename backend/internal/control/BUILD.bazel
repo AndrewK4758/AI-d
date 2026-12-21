@@ -1,0 +1,26 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "control",
+    srcs = [
+        "daemon.go",
+        "events.go",
+        "server.go",
+    ],
+    importpath = "github.com/ak/aid/backend/internal/control",
+    visibility = ["//backend:__subpackages__"],
+    deps = [
+        "//backend/internal/control/controlapi",
+        "//backend/internal/store",
+    ],
+)
+
+go_test(
+    name = "control_test",
+    srcs = ["server_test.go"],
+    deps = [
+        ":control",
+        "//backend/internal/control/controlapi",
+        "//backend/internal/store/sqlite",
+    ],
+)
