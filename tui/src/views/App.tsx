@@ -2,12 +2,15 @@ import { Box, Text, useApp, useInput } from "ink";
 import React, { useState } from "react";
 import type {
   ApprovalRequest,
+  EvalRunDetail,
+  EvalRunSummary,
   HealthResponse,
   ProxyTrace,
   ProxyTraceDetail,
   Session,
 } from "../client/uds-client.js";
 import { AgentWorkspace, type TurnItem } from "./AgentWorkspace.js";
+import { EvalRunner } from "./EvalRunner.js";
 import { ProxyInspector } from "./ProxyInspector.js";
 
 export type ViewTab = "agent" | "proxy" | "eval";
@@ -24,6 +27,8 @@ export interface AppProps {
   compactedCount?: number;
   traces?: ProxyTrace[];
   selectedTraceDetail?: ProxyTraceDetail | null;
+  evalRuns?: EvalRunSummary[];
+  activeEvalDetail?: EvalRunDetail | null;
   statusMessage?: string;
   socketPath: string;
   initialTab?: ViewTab;
@@ -32,6 +37,8 @@ export interface AppProps {
   onSelectTrace?: (traceId: string) => void;
   onSaveCassette?: (traceId: string) => void;
   onReplayTrace?: (trace: ProxyTrace) => void;
+  onRunEval?: (suiteName: string, mode: "replay" | "live") => void;
+  onExportEval?: (evalRunId: string) => void;
 }
 
 export function App({
@@ -46,6 +53,8 @@ export function App({
   compactedCount = 0,
   traces = [],
   selectedTraceDetail = null,
+  evalRuns = [],
+  activeEvalDetail = null,
   statusMessage = "",
   socketPath,
   initialTab = "agent",
@@ -54,6 +63,8 @@ export function App({
   onSelectTrace,
   onSaveCassette,
   onReplayTrace,
+  onRunEval,
+  onExportEval,
 }: AppProps): React.ReactElement {
   const [tab, setTab] = useState<ViewTab>(initialTab);
   const [isTyping, setIsTyping] = useState(false);
@@ -129,14 +140,14 @@ export function App({
         )}
 
         {tab === "eval" && (
-          <Box flexDirection="column">
-            <Text bold color="cyan">
-              Eval &amp; Cassette Runner (M4 Placeholder)
-            </Text>
-            <Text color="gray">
-              Offline JSONL cassette replay and multi-model matrix runner land in M4.
-            </Text>
-          </Box>
+          <EvalRunner
+            runs={evalRuns}
+            activeDetail={activeEvalDetail}
+            statusMessage={statusMessage}
+            isActive={tab === "eval"}
+            onRunEval={onRunEval}
+            onExportEval={onExportEval}
+          />
         )}
       </Box>
 

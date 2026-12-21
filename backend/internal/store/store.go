@@ -127,6 +127,25 @@ type BudgetUsageSummary struct {
 	MonthlyUSD    float64
 }
 
+type EvalRunRecord struct {
+	EvalRunID   string
+	SuiteName   string
+	Mode        string
+	ModelsJSON  string
+	SummaryJSON string
+	CreatedAtNS int64
+}
+
+type EvalResultRecord struct {
+	ResultID       int64
+	EvalRunID      string
+	CassetteSHA256 string
+	Model          string
+	Passed         bool
+	ScoresJSON     string
+	DiffJSON       string
+}
+
 // Store defines the persistence boundary so SQLite can later be joined by a
 // PostgreSQL + pgvector implementation without touching Plane 1 or Plane 2.
 type Store interface {
@@ -154,5 +173,10 @@ type Store interface {
 	ListMemoryWithEmbeddings(ctx context.Context, scope string, limit int) ([]MemoryEntryRecord, error)
 	RecordBudgetLedger(ctx context.Context, rec BudgetEntryRecord) error
 	QueryBudgetUsage(ctx context.Context, sessionID string, sinceDayNS, sinceMonthNS int64) (BudgetUsageSummary, error)
+	RecordEvalRun(ctx context.Context, rec EvalRunRecord) error
+	RecordEvalResult(ctx context.Context, rec EvalResultRecord) error
+	GetEvalRun(ctx context.Context, evalRunID string) (EvalRunRecord, error)
+	ListEvalRuns(ctx context.Context, limit int) ([]EvalRunRecord, error)
+	ListEvalResults(ctx context.Context, evalRunID string) ([]EvalResultRecord, error)
 	Close() error
 }

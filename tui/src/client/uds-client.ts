@@ -27,6 +27,13 @@ export type ForkSessionRequest = components["schemas"]["ForkSessionRequest"];
 export type BudgetSummary = components["schemas"]["BudgetSummary"];
 export type ApprovalAuditEntry = components["schemas"]["ApprovalAuditEntry"];
 export type ApprovalAuditListResponse = components["schemas"]["ApprovalAuditListResponse"];
+export type RunEvalRequest = components["schemas"]["RunEvalRequest"];
+export type EvalGraderOutcome = components["schemas"]["EvalGraderOutcome"];
+export type EvalModelSummary = components["schemas"]["EvalModelSummary"];
+export type EvalCaseResult = components["schemas"]["EvalCaseResult"];
+export type EvalRunSummary = components["schemas"]["EvalRunSummary"];
+export type EvalRunListResponse = components["schemas"]["EvalRunListResponse"];
+export type EvalRunDetail = components["schemas"]["EvalRunDetail"];
 
 export interface EnsureDaemonOptions {
   socketPath: string;
@@ -319,6 +326,37 @@ export async function listApprovalAudit(
     throw new Error(`GET /v1/approvals/audit returned HTTP ${status}`);
   }
   return data.entries;
+}
+
+export async function listEvals(socketPath: string): Promise<EvalRunSummary[]> {
+  const { status, data } = await unixRequest<EvalRunListResponse>(socketPath, "GET", "/v1/evals");
+  if (status !== 200) {
+    throw new Error(`GET /v1/evals returned HTTP ${status}`);
+  }
+  return data.runs;
+}
+
+export async function runEval(
+  socketPath: string,
+  body: RunEvalRequest,
+): Promise<EvalRunDetail> {
+  const { status, data } = await unixRequest<EvalRunDetail>(socketPath, "POST", "/v1/evals/run", body, 30000);
+  if (status !== 201) {
+    throw new Error(`POST /v1/evals/run returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function getEval(socketPath: string, evalRunId: string): Promise<EvalRunDetail> {
+  const { status, data } = await unixRequest<EvalRunDetail>(
+    socketPath,
+    "GET",
+    `/v1/evals/${encodeURIComponent(evalRunId)}`,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/evals/${evalRunId} returned HTTP ${status}`);
+  }
+  return data;
 }
 
 export function subscribeEvents(

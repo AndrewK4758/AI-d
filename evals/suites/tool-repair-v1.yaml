@@ -1,0 +1,25 @@
+suite: "tool-repair-v1"
+version: 1
+mode_default: "replay"
+cassettes:
+  - "evals/cassettes/xml-tool-repair.jsonl"
+  - "evals/cassettes/fenced-json-trailing-comma.jsonl"
+  - "evals/cassettes/anthropic-passthrough.jsonl"
+  - "evals/cassettes/secret-redaction-boundary.jsonl"
+
+graders:
+  - type: "json_schema"
+    required_pass_rate: 1.00
+  - type: "tool_call_match"
+    match_mode: "fuzzy"
+    required_pass_rate: 0.90
+  - type: "sandbox_exit_code"
+    enabled: false
+  - type: "perf_budget"
+    max_p50_ttft_ms: 800
+    max_total_cost_usd: 0.50
+  - type: "secret_zero_leak"
+    required_pass_rate: 1.00
+  - type: "llm_judge"
+    enabled: false
+    model: "cloud-fast/gemini-flash"

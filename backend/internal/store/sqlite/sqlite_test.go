@@ -420,3 +420,48 @@ func TestForkMemoryAndBudgetLedger(t *testing.T) {
 		t.Fatalf("unexpected budget usage: %+v", usage)
 	}
 }
+
+func TestEvalRunsAndResults(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "eval.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	if err := db.RecordEvalRun(ctx, store.EvalRunRecord{
+		EvalRunID:   "eval_1",
+		SuiteName:   "tool-repair-v1",
+		Mode:        "replay",
+		ModelsJSON:  `["cassette-baseline"]`,
+		SummaryJSON: `[{"model":"cassette-baseline","passed":4,"total":4}]`,
+	}); err != nil {
+		t.Fatalf("RecordEvalRun: %v", err)
+	}
+	if err := db.RecordEvalResult(ctx, store.EvalResultRecord{
+		EvalRunID:      "eval_1",
+		CassetteSHA256: "abc123",
+		Model:          "cassette-baseline",
+		Passed:         true,
+		ScoresJSON:     `{"json_schema":1}`,
+		DiffJSON:       `{}`,
+	}); err != nil {
+		t.Fatalf("RecordEvalResult: %v", err)
+	}
+
+	got, err := db.GetEvalRun(ctx, "eval_1")
+	if err != nil || got.SuiteName != "tool-repair-v1" {
+		t.Fatalf("GetEvalRun: %+v err=%v", got, err)
+	}
+	if _, err := db.GetEvalRun(ctx, "missing"); err != store.ErrNotFound {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	runs, err := db.ListEvalRuns(ctx, 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("ListEvalRuns: %+v err=%v", runs, err)
+	}
+	results, err := db.ListEvalResults(ctx, "eval_1")
+	if err != nil || len(results) != 1 || !results[0].Passed {
+		t.Fatalf("ListEvalResults: %+v err=%v", results, err)
+	}
+}

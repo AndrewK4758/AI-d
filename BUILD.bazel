@@ -8,6 +8,7 @@ load("@npm//:defs.bzl", "npm_link_all_packages")
 # gazelle:exclude tui
 # gazelle:exclude .bazelbsp
 # gazelle:exclude .bsp
+# gazelle:exclude dist
 
 exports_files([
     "package.json",
@@ -40,5 +41,11 @@ alias(
 alias(
     name = "tui",
     actual = "//tui:aid_tui",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "package",
+    actual = "//dist:package",
     visibility = ["//visibility:public"],
 )

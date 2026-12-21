@@ -7,17 +7,22 @@ import {
   defaultSocketPath,
   ensureDaemon,
   getBudgets,
+  getEval,
   getTrace,
   listApprovals,
+  listEvals,
   listSessions,
   listTraces,
   replayCassette,
   resolveDaemonBin,
+  runEval,
   saveCassette,
   startRun,
   subscribeEvents,
   type ApprovalRequest,
   type BudgetSummary,
+  type EvalRunDetail,
+  type EvalRunSummary,
   type EventEnvelope,
   type HealthResponse,
   type ProxyTrace,
@@ -41,6 +46,8 @@ const SUBSCRIBED_TOPICS = [
   "run.compacted",
   "budget.warning",
   "budget.exceeded",
+  "eval.progress",
+  "eval.completed",
 ];
 
 function initialTabFromArgs(args: string[]): ViewTab {
@@ -83,6 +90,7 @@ interface LiveShellProps {
   initialSessions: Session[];
   initialTraces: ProxyTrace[];
   initialApprovals: ApprovalRequest[];
+  initialEvals: EvalRunSummary[];
   initialTab: ViewTab;
 }
 
@@ -92,10 +100,13 @@ function LiveShell({
   initialSessions,
   initialTraces,
   initialApprovals,
+  initialEvals,
   initialTab,
 }: LiveShellProps): React.ReactElement {
   const [sessions, setSessions] = useState<Session[]>(initialSessions);
   const [traces, setTraces] = useState<ProxyTrace[]>(initialTraces);
+  const [evalRuns, setEvalRuns] = useState<EvalRunSummary[]>(initialEvals);
+  const [activeEvalDetail, setActiveEvalDetail] = useState<EvalRunDetail | null>(null);
   const [detail, setDetail] = useState<ProxyTraceDetail | null>(null);
   const [statusMessage, setStatusMessage] = useState("");
   const [turns, setTurns] = useState<TurnItem[]>([]);
@@ -124,6 +135,7 @@ function LiveShell({
         let refreshSessions = false;
         let refreshApprovals = false;
         let refreshBudgets = false;
+        let refreshEvals = false;
         let compactInc = 0;
         const newTurns: TurnItem[] = [];
         let thinkDelta = "";
@@ -205,6 +217,13 @@ function LiveShell({
               refreshBudgets = true;
               nextMsg = `Budget exceeded: ${String(ev.payload.reason ?? "")}`;
               break;
+            case "eval.progress":
+              nextMsg = `Eval ${String(ev.payload.model ?? "")} ${String(ev.payload.cassette ?? "")}: ${ev.payload.passed ? "PASS" : "FAIL"}`;
+              break;
+            case "eval.completed":
+              refreshEvals = true;
+              nextMsg = `Eval completed: ${String(ev.payload.eval_run_id ?? "")}`;
+              break;
           }
         }
 
@@ -245,6 +264,9 @@ function LiveShell({
           getBudgets(socketPath, activeSessionRef.current)
             .then((b) => setBudgetSummary(formatBudget(b)))
             .catch(() => {});
+        }
+        if (refreshEvals) {
+          listEvals(socketPath).then(setEvalRuns).catch(() => {});
         }
       },
     });
@@ -334,6 +356,31 @@ function LiveShell({
     [socketPath],
   );
 
+  const handleRunEval = useCallback(
+    (suiteName: string, mode: "replay" | "live") => {
+      runEval(socketPath, { suite_name: suiteName, mode })
+        .then((rep) => {
+          setActiveEvalDetail(rep);
+          setStatusMessage(`Eval ${rep.eval_run_id.slice(0, 10)} completed (${rep.results.length} cases)`);
+          return listEvals(socketPath).then(setEvalRuns);
+        })
+        .catch((err) => setStatusMessage(`Eval failed: ${String(err)}`));
+    },
+    [socketPath],
+  );
+
+  const handleExportEval = useCallback(
+    (evalRunId: string) => {
+      getEval(socketPath, evalRunId)
+        .then((rep) => {
+          setActiveEvalDetail(rep);
+          setStatusMessage(`Loaded eval report ${rep.eval_run_id} (${rep.results.length} results)`);
+        })
+        .catch((err) => setStatusMessage(`Export failed: ${String(err)}`));
+    },
+    [socketPath],
+  );
+
   return (
     <App
       health={initialHealth}
@@ -347,6 +394,8 @@ function LiveShell({
       compactedCount={compactedCount}
       traces={traces}
       selectedTraceDetail={detail}
+      evalRuns={evalRuns}
+      activeEvalDetail={activeEvalDetail}
       statusMessage={statusMessage}
       socketPath={socketPath}
       initialTab={initialTab}
@@ -355,6 +404,8 @@ function LiveShell({
       onSelectTrace={handleSelectTrace}
       onSaveCassette={handleSaveCassette}
       onReplayTrace={handleReplayTrace}
+      onRunEval={handleRunEval}
+      onExportEval={handleExportEval}
     />
   );
 }
@@ -365,10 +416,11 @@ async function main(): Promise<void> {
   const daemonBin = resolveDaemonBin();
 
   const health = await ensureDaemon({ socketPath, dbPath, daemonBin });
-  const [sessions, traces, approvals] = await Promise.all([
+  const [sessions, traces, approvals, evalRuns] = await Promise.all([
     listSessions(socketPath),
     listTraces(socketPath),
     listApprovals(socketPath),
+    listEvals(socketPath),
   ]);
 
   render(
@@ -378,6 +430,7 @@ async function main(): Promise<void> {
       initialSessions={sessions}
       initialTraces={traces}
       initialApprovals={approvals}
+      initialEvals={evalRuns}
       initialTab={initialTabFromArgs(process.argv.slice(2))}
     />,
   );

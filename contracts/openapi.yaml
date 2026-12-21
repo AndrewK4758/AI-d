@@ -396,6 +396,69 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApprovalAuditListResponse"
+  /v1/evals:
+    get:
+      operationId: listEvals
+      summary: List persisted eval runs newest-first
+      responses:
+        "200":
+          description: Eval runs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalRunListResponse"
+  /v1/evals/run:
+    post:
+      operationId: runEval
+      summary: Run an offline cassette replay or live multi-model eval matrix
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunEvalRequest"
+      responses:
+        "201":
+          description: Eval run completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalRunDetail"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Eval error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/evals/{eval_run_id}:
+    get:
+      operationId: getEval
+      summary: Fetch summary rows and per-case results for an eval run
+      parameters:
+        - name: eval_run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Eval run detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalRunDetail"
+        "404":
+          description: Eval run not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
 components:
   schemas:
@@ -1059,3 +1122,178 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ApprovalAuditEntry"
+
+    RunEvalRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - suite_name
+      properties:
+        suite_name:
+          type: string
+        suite_path:
+          type: string
+        mode:
+          type: string
+          enum: ["replay", "live"]
+        models:
+          type: array
+          items:
+            type: string
+
+    EvalGraderOutcome:
+      type: object
+      additionalProperties: false
+      required:
+        - type
+        - passed
+        - score
+      properties:
+        type:
+          type: string
+        passed:
+          type: boolean
+        score:
+          type: number
+          format: double
+        reason:
+          type: string
+
+    EvalModelSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - model
+        - mode
+        - passed
+        - total
+        - tool_accuracy
+        - schema_validity
+        - p50_ttft_ms
+        - avg_tok_per_sec
+        - total_cost_usd
+      properties:
+        model:
+          type: string
+        mode:
+          type: string
+        passed:
+          type: integer
+          format: int64
+        total:
+          type: integer
+          format: int64
+        tool_accuracy:
+          type: number
+          format: double
+        schema_validity:
+          type: number
+          format: double
+        p50_ttft_ms:
+          type: number
+          format: double
+        avg_tok_per_sec:
+          type: number
+          format: double
+        total_cost_usd:
+          type: number
+          format: double
+
+    EvalCaseResult:
+      type: object
+      additionalProperties: false
+      required:
+        - cassette_sha256
+        - cassette_name
+        - model
+        - passed
+        - scores
+      properties:
+        cassette_sha256:
+          type: string
+        cassette_name:
+          type: string
+        model:
+          type: string
+        passed:
+          type: boolean
+        scores:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvalGraderOutcome"
+        diff:
+          type: string
+
+    EvalRunSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - eval_run_id
+        - suite_name
+        - mode
+        - models
+        - created_at_ns
+        - summary_rows
+      properties:
+        eval_run_id:
+          type: string
+        suite_name:
+          type: string
+        mode:
+          type: string
+        models:
+          type: array
+          items:
+            type: string
+        created_at_ns:
+          type: integer
+          format: int64
+        summary_rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvalModelSummary"
+
+    EvalRunListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - runs
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvalRunSummary"
+
+    EvalRunDetail:
+      type: object
+      additionalProperties: false
+      required:
+        - eval_run_id
+        - suite_name
+        - mode
+        - models
+        - created_at_ns
+        - summary_rows
+        - results
+      properties:
+        eval_run_id:
+          type: string
+        suite_name:
+          type: string
+        mode:
+          type: string
+        models:
+          type: array
+          items:
+            type: string
+        created_at_ns:
+          type: integer
+          format: int64
+        summary_rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvalModelSummary"
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvalCaseResult"

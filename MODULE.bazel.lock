@@ -683,6 +683,11 @@
       ],
       "required_mod_files_v1": [
         {
+          "importpath": "github.com/a2aproject/a2a-go/v2",
+          "sha256": "aacb630ac8106797557f031b131510a0dc3a5caeb10920d40ae0fe2a8d352cb7",
+          "version": "v2.9.0"
+        },
+        {
           "importpath": "github.com/modelcontextprotocol/go-sdk",
           "sha256": "8679c6a4a8447d6d2d7e3ac99e922161ba1a0eaa881d7666d503cc473cdbc8a3",
           "version": "v1.9.1"
@@ -1613,14 +1618,14 @@
           "version": "v1.0.0"
         },
         {
-          "importpath": "github.com/a2aproject/a2a-go/v2",
-          "sha256": "aacb630ac8106797557f031b131510a0dc3a5caeb10920d40ae0fe2a8d352cb7",
-          "version": "v2.9.0"
-        },
-        {
           "importpath": "github.com/anthropics/anthropic-sdk-go",
           "sha256": "dd2c4e10f80730610d263da67d73fd75653bcc85b0d34b4da6a4a9c943f8ff64",
           "version": "v1.84.0"
+        },
+        {
+          "importpath": "github.com/awalterschulze/gographviz",
+          "sha256": "756a871aa62f7c3fea98f45b2025a49c5a6e807a81bb15ed622ca78ba7ec4dcc",
+          "version": "v2.0.3+incompatible"
         },
         {
           "importpath": "github.com/bahlo/generic-list-go",
@@ -1636,6 +1641,11 @@
           "importpath": "github.com/buger/jsonparser",
           "sha256": "587c18b3f32f8b7dcd3fccc82a5f5520ea624c037c85d597b2eb5d958063a1b5",
           "version": "v1.1.2"
+        },
+        {
+          "importpath": "github.com/cenkalti/backoff/v7",
+          "sha256": "42ba262e7357ae6c3b5c0c38a68bf93c1911ef7709ebd85b0375245393d06b48",
+          "version": "v7.0.3"
         },
         {
           "importpath": "github.com/census-instrumentation/opencensus-proto",
@@ -1676,6 +1686,16 @@
           "importpath": "github.com/google/pprof",
           "sha256": "fd2f90bd81ea77110fb737e57bf73a6bb0d1a6d53bcdd90fdea9d26272c46ac3",
           "version": "v0.0.0-20261016150608-1facf8f91b50"
+        },
+        {
+          "importpath": "github.com/gorilla/mux",
+          "sha256": "f291c6cca97f4c0e46c8fc4dc1005380d225800a42f28774928bec80f2c553bd",
+          "version": "v1.8.1"
+        },
+        {
+          "importpath": "github.com/grpc-ecosystem/grpc-gateway/v2",
+          "sha256": "5b88fe08bedf10f6700cf8286f44dd0ea7397de758875f7865668963c4e0c330",
+          "version": "v2.34.0"
         },
         {
           "importpath": "github.com/hashicorp/golang-lru/v2",
@@ -1721,6 +1741,11 @@
           "importpath": "github.com/kr/text",
           "sha256": "f63879b204f6ce895cea53594b814f5ac0af08486b33b1ca79c657384efbc726",
           "version": "v0.2.0"
+        },
+        {
+          "importpath": "github.com/mitchellh/mapstructure",
+          "sha256": "d12bdf0950c494088fd93604ade1596974054ba165729d6ba133633c27daffe3",
+          "version": "v1.5.0"
         },
         {
           "importpath": "github.com/oapi-codegen/nullable",
@@ -1788,9 +1813,34 @@
           "version": "v1.4.13"
         },
         {
+          "importpath": "go.opentelemetry.io/contrib/detectors/gcp",
+          "sha256": "7d3c36675ebb804b1d6c42dadd71f5581a5b43f1f0f2514f69c2281a83a75270",
+          "version": "v1.48.0"
+        },
+        {
           "importpath": "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc",
           "sha256": "9340b8539547543a593f0d2ba7d818f2fc07a6c912412139f46330a8c31b00c0",
           "version": "v0.72.0"
+        },
+        {
+          "importpath": "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp",
+          "sha256": "d60ab7a91f454534ed3a356e23ca74c221f1b55ce2c0342642947e6587b5e728",
+          "version": "v0.24.0"
+        },
+        {
+          "importpath": "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp",
+          "sha256": "cafef88e26b0849d0d7eaf7c2693423b1588d387a69c508e962046c56762e24a",
+          "version": "v1.48.0"
+        },
+        {
+          "importpath": "go.opentelemetry.io/otel/exporters/otlp/otlptrace",
+          "sha256": "57c72dc0116eed9e5f18d6044078128583d3f48e933f72143b4802cf64aa7537",
+          "version": "v1.48.0"
+        },
+        {
+          "importpath": "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp",
+          "sha256": "bdde6a1caa6e0ddf38dd2dbf37f3b816ea7dae9cd859a907cba0a2531969cc2b",
+          "version": "v1.48.0"
         },
         {
           "importpath": "go.opentelemetry.io/otel/sdk",
@@ -1808,9 +1858,24 @@
           "version": "v1.48.0"
         },
         {
+          "importpath": "go.opentelemetry.io/proto/otlp",
+          "sha256": "96abc99bfee514d8e2c608ea359d32642285d86a106120fa8f17d00a350a6482",
+          "version": "v1.12.0"
+        },
+        {
+          "importpath": "go.opentelemetry.io/proto/slim/otlp",
+          "sha256": "3e9242e4112f161897917158c87d16700e438f6d9f734de3a29723d8d9a9ddb3",
+          "version": "v1.11.1"
+        },
+        {
           "importpath": "go.starlark.net",
           "sha256": "c5a490dbdb1f72bb981aa84258fe42cea5d02aabc615546ba527c465d6769dd4",
           "version": "v0.0.0-20210223155950-e043a3d3c984"
+        },
+        {
+          "importpath": "go.uber.org/goleak",
+          "sha256": "3f15dc6354aae8fe42d3cbd130230731d5c6aae6aa651ca6a73f4c646cda8fec",
+          "version": "v1.3.0"
         },
         {
           "importpath": "go.yaml.in/yaml/v3",

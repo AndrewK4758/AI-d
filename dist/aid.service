@@ -1,0 +1,12 @@
+[Unit]
+Description=aid (AI Daemon) dual-mode inference gateway and ADK v2 runtime
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/aidd serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

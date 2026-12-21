@@ -1,0 +1,53 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files([
+    "aid",
+    "aid.service",
+    "config.sample.yaml",
+])
+
+genrule(
+    name = "package",
+    srcs = [
+        "aid",
+        "aid.service",
+        "config.sample.yaml",
+        "//backend/cmd/aidd",
+        "//evals:cassettes",
+        "//evals:suites",
+        "//tui:pkg_json",
+        "//tui:tui_lib",
+    ],
+    outs = ["aid-0.1.0-linux-amd64.tar.gz"],
+    cmd = """
+        set -euo pipefail
+        STAGE=$$(mktemp -d)
+        trap 'rm -rf "$$STAGE"' EXIT
+        mkdir -p "$$STAGE/bin" "$$STAGE/share/aid/tui" "$$STAGE/share/aid/systemd" "$$STAGE/share/aid/evals/cassettes" "$$STAGE/share/aid/evals/suites"
+        cp $(location //backend/cmd/aidd) "$$STAGE/bin/aidd"
+        cp $(location aid) "$$STAGE/bin/aid"
+        chmod 0755 "$$STAGE/bin/aidd" "$$STAGE/bin/aid"
+        cp $(location aid.service) "$$STAGE/share/aid/systemd/aid.service"
+        cp $(location config.sample.yaml) "$$STAGE/share/aid/config.sample.yaml"
+        cp $(location //tui:pkg_json) "$$STAGE/share/aid/tui/package.json"
+        for f in $(locations //tui:tui_lib); do
+            rel="$${f#*tui/}"
+            mkdir -p "$$STAGE/share/aid/tui/$$(dirname "$$rel")"
+            cp "$$f" "$$STAGE/share/aid/tui/$$rel"
+        done
+        for f in $(locations //evals:cassettes); do
+            cp "$$f" "$$STAGE/share/aid/evals/cassettes/"
+        done
+        for f in $(locations //evals:suites); do
+            cp "$$f" "$$STAGE/share/aid/evals/suites/"
+        done
+        tar -czf $@ -C "$$STAGE" .
+    """,
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "package_test",
+    srcs = ["package_test.sh"],
+    data = [":package"],
+)

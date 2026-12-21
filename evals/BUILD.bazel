@@ -3,3 +3,9 @@ filegroup(
     srcs = glob(["cassettes/*.jsonl"]),
     visibility = ["//visibility:public"],
 )
+
+filegroup(
+    name = "suites",
+    srcs = glob(["suites/*.yaml"]),
+    visibility = ["//visibility:public"],
+)
