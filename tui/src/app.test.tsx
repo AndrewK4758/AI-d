@@ -173,6 +173,8 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
         activeText: "Ready to edit.",
         activeStatus: "waiting_approval",
         pendingApproval: approval,
+        budgetSummary: "cost: $0.42 (day $1.10)",
+        compactedCount: 2,
         socketPath: sampleHealth.control_socket,
         onSubmitPrompt: (p) => submitted.push(p),
         onDecideApproval: (id, d) => decisions.push([id, d]),
@@ -180,6 +182,8 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
     );
     try {
       const f0 = inst.lastFrame() ?? "";
+      assert.match(f0, /compacted: 2/);
+      assert.match(f0, /cost: \$0\.42/);
       assert.match(f0, /\[>\] Thinking/);
       assert.doesNotMatch(f0, /checking imports first/);
       assert.match(f0, /APPROVAL REQUIRED \[workspace_write\] \(bwrap:strict:no-net\)/);

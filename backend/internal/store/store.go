@@ -100,6 +100,33 @@ type TraceFilter struct {
 	RepairedOnly bool
 }
 
+type MemoryEntryRecord struct {
+	MemoryID       string
+	SessionID      string
+	Scope          string
+	Content        string
+	Embedding      []float32
+	EmbeddingModel string
+	CreatedAtNS    int64
+	Score          float64
+}
+
+type BudgetEntryRecord struct {
+	LedgerID    int64
+	Scope       string
+	TraceID     string
+	TokensTotal int64
+	CostUSD     float64
+	CreatedAtNS int64
+}
+
+type BudgetUsageSummary struct {
+	SessionUSD    float64
+	SessionTokens int64
+	DailyUSD      float64
+	MonthlyUSD    float64
+}
+
 // Store defines the persistence boundary so SQLite can later be joined by a
 // PostgreSQL + pgvector implementation without touching Plane 1 or Plane 2.
 type Store interface {
@@ -109,6 +136,7 @@ type Store interface {
 	GetSession(ctx context.Context, sessionID string) (SessionRecord, error)
 	UpdateSessionState(ctx context.Context, sessionID, stateJSON string) error
 	DeleteSession(ctx context.Context, sessionID string) error
+	ForkSession(ctx context.Context, parentSessionID, title string) (SessionRecord, error)
 	AppendADKEvent(ctx context.Context, rec ADKEventRecord) (int64, error)
 	ListADKEvents(ctx context.Context, sessionID string) ([]ADKEventRecord, error)
 	RecordArtifact(ctx context.Context, rec ArtifactRecord) error
@@ -121,5 +149,10 @@ type Store interface {
 	ListProxyTraces(ctx context.Context, filter TraceFilter) ([]ProxyTraceRecord, error)
 	GetProxyTrace(ctx context.Context, traceID string) (ProxyTraceRecord, error)
 	UpdateTraceCassette(ctx context.Context, traceID, sha256 string) error
+	PutMemory(ctx context.Context, rec MemoryEntryRecord) error
+	SearchMemoryFTS(ctx context.Context, scope, query string, limit int) ([]MemoryEntryRecord, error)
+	ListMemoryWithEmbeddings(ctx context.Context, scope string, limit int) ([]MemoryEntryRecord, error)
+	RecordBudgetLedger(ctx context.Context, rec BudgetEntryRecord) error
+	QueryBudgetUsage(ctx context.Context, sessionID string, sinceDayNS, sinceMonthNS int64) (BudgetUsageSummary, error)
 	Close() error
 }

@@ -135,6 +135,95 @@ func (s *Server) CreateSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, sessionToAPI(rec))
 }
 
+func (s *Server) ForkSession(w http.ResponseWriter, r *http.Request, sessionId string) {
+	var req controlapi.ForkSessionRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	rec, err := s.cfg.Store.ForkSession(r.Context(), sessionId, derefStr(req.Title))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	s.cfg.Broker.Publish("session.forked", "", rec.SessionID, "", map[string]any{
+		"session_id": rec.SessionID,
+		"parent_id":  sessionId,
+		"title":      rec.Title,
+	})
+	writeJSON(w, http.StatusCreated, sessionToAPI(rec))
+}
+
+func (s *Server) GetBudgets(w http.ResponseWriter, r *http.Request, params controlapi.GetBudgetsParams) {
+	sid := derefStr(params.SessionId)
+	if s.cfg.Gateway == nil {
+		writeJSON(w, http.StatusOK, controlapi.BudgetSummary{
+			OnExceed: "deny_cloud_allow_local",
+		})
+		return
+	}
+	st, err := s.cfg.Gateway.BudgetSnapshot(r.Context(), sid)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	var reasonPtr *string
+	if st.Reason != "" {
+		v := st.Reason
+		reasonPtr = &v
+	}
+	writeJSON(w, http.StatusOK, controlapi.BudgetSummary{
+		SessionUsd:             st.SessionUSD,
+		SessionTokens:          st.SessionTokens,
+		DailyUsd:               st.DailyUSD,
+		MonthlyUsd:             st.MonthlyUSD,
+		PerSessionUsdCap:       st.Caps.PerSessionUSD,
+		DailyUsdCap:            st.Caps.DailyUSD,
+		MonthlyUsdCap:          st.Caps.MonthlyUSD,
+		PerSessionMaxTokensCap: st.Caps.PerSessionMaxTokens,
+		OnExceed:               st.Caps.OnExceed,
+		Exceeded:               st.Exceeded,
+		Reason:                 reasonPtr,
+	})
+}
+
+func (s *Server) ListApprovalAudit(w http.ResponseWriter, r *http.Request, params controlapi.ListApprovalAuditParams) {
+	recs, err := s.cfg.Store.ListApprovalsAudit(r.Context(), derefStr(params.SessionId))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	entries := make([]controlapi.ApprovalAuditEntry, 0, len(recs))
+	for _, rec := range recs {
+		var reasonPtr *string
+		if rec.Reason != "" {
+			v := rec.Reason
+			reasonPtr = &v
+		}
+		var decidedPtr *int64
+		if rec.DecidedAtNS > 0 {
+			v := rec.DecidedAtNS
+			decidedPtr = &v
+		}
+		entries = append(entries, controlapi.ApprovalAuditEntry{
+			ApprovalId:     rec.ApprovalID,
+			SessionId:      rec.SessionID,
+			ToolName:       rec.ToolName,
+			CapabilityTier: rec.CapabilityTier,
+			ArgsSummary:    rec.ArgsSummary,
+			Decision:       rec.Decision,
+			DecidedBy:      rec.DecidedBy,
+			Reason:         reasonPtr,
+			CreatedAtNs:    rec.CreatedAtNS,
+			DecidedAtNs:    decidedPtr,
+		})
+	}
+	writeJSON(w, http.StatusOK, controlapi.ApprovalAuditListResponse{Entries: entries})
+}
+
 func (s *Server) ListLanes(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, controlapi.LaneListResponse{Lanes: s.currentLanes()})
 }

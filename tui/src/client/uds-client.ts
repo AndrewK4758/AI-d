@@ -23,6 +23,10 @@ export type ApprovalDecisionResponse = components["schemas"]["ApprovalDecisionRe
 export type StartRunRequest = components["schemas"]["StartRunRequest"];
 export type RunSummary = components["schemas"]["RunSummary"];
 export type RunDetail = components["schemas"]["RunDetail"];
+export type ForkSessionRequest = components["schemas"]["ForkSessionRequest"];
+export type BudgetSummary = components["schemas"]["BudgetSummary"];
+export type ApprovalAuditEntry = components["schemas"]["ApprovalAuditEntry"];
+export type ApprovalAuditListResponse = components["schemas"]["ApprovalAuditListResponse"];
 
 export interface EnsureDaemonOptions {
   socketPath: string;
@@ -269,6 +273,52 @@ export async function decideApproval(
     throw new Error(`POST /v1/approvals/${approvalId} returned HTTP ${status}`);
   }
   return data;
+}
+
+export async function forkSession(
+  socketPath: string,
+  sessionId: string,
+  title?: string,
+): Promise<Session> {
+  const body: ForkSessionRequest = title ? { title } : {};
+  const { status, data } = await unixRequest<Session>(
+    socketPath,
+    "POST",
+    `/v1/sessions/${encodeURIComponent(sessionId)}/fork`,
+    body,
+  );
+  if (status !== 201) {
+    throw new Error(`POST /v1/sessions/${sessionId}/fork returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function getBudgets(
+  socketPath: string,
+  sessionId?: string,
+): Promise<BudgetSummary> {
+  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+  const { status, data } = await unixRequest<BudgetSummary>(socketPath, "GET", `/v1/budgets${qs}`);
+  if (status !== 200) {
+    throw new Error(`GET /v1/budgets returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function listApprovalAudit(
+  socketPath: string,
+  sessionId?: string,
+): Promise<ApprovalAuditEntry[]> {
+  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+  const { status, data } = await unixRequest<ApprovalAuditListResponse>(
+    socketPath,
+    "GET",
+    `/v1/approvals/audit${qs}`,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/approvals/audit returned HTTP ${status}`);
+  }
+  return data.entries;
 }
 
 export function subscribeEvents(

@@ -4,7 +4,9 @@ go_library(
     name = "dialect",
     srcs = [
         "anthropic.go",
+        "gemini.go",
         "openai_chat.go",
+        "openai_responses.go",
         "passthrough.go",
     ],
     importpath = "github.com/ak/aid/backend/internal/gateway/dialect",

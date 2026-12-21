@@ -260,3 +260,144 @@ func TestExecuteIRWithRepairAndTracePersistence(t *testing.T) {
 		t.Fatalf("traces = %+v err=%v", traces, err)
 	}
 }
+
+func TestResponsesGeminiEmbeddingsPropsBudgetAndShadow(t *testing.T) {
+	ctx := context.Background()
+	var shadowHits atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/props":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"default_generation_settings":{"n_ctx":65536}}`)
+		case "/v1/embeddings":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "sk-proj-EMBEDSECRET") {
+				t.Errorf("secret leaked to embedding upstream: %s", string(body))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"model":"embed-m","data":[{"index":0,"embedding":[0.1,0.2,0.3]}]}`)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"qwen3","choices":[{"index":0,"message":{"role":"assistant","content":"primary reply"}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`)
+		}
+	}))
+	defer primarySrv.Close()
+
+	shadowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		shadowHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"s1","object":"chat.completion","model":"shadow-m","choices":[{"index":0,"message":{"role":"assistant","content":"shadow reply"}}],"usage":{"prompt_tokens":100,"completion_tokens":25}}`)
+	}))
+	defer shadowSrv.Close()
+
+	db, _ := sqlite.Open(ctx, filepath.Join(t.TempDir(), "m3gw.db"))
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Budgets = config.BudgetsConfig{PerSessionUSD: 0.0001, OnExceed: "deny_cloud_allow_local"}
+	cfg.Lanes = map[string]config.LaneConfig{
+		"local-gpu": {
+			Driver: "llamacpp", BaseURL: primarySrv.URL, MaxConcurrent: 2, QueueTimeout: 2 * time.Second,
+			CircuitBreaker: config.CircuitBreakerConfig{FailureThreshold: 3, OpenDuration: time.Second, HalfOpenMaxProbes: 1},
+			Retries:        config.RetryConfig{MaxAttempts: 1},
+		},
+		"cloud-fast": {
+			Driver: "openai", BaseURL: shadowSrv.URL, MaxConcurrent: 2, QueueTimeout: 2 * time.Second,
+			CircuitBreaker: config.CircuitBreakerConfig{FailureThreshold: 3, OpenDuration: time.Second, HalfOpenMaxProbes: 1},
+			Retries:        config.RetryConfig{MaxAttempts: 1},
+		},
+	}
+	cfg.Routes = []config.RouteConfig{
+		{Alias: "dual", Primary: "local-gpu/qwen3", Fallbacks: []string{"cloud-fast/gpt-4o"}},
+		{Alias: "embed-default", Primary: "local-gpu/embed-m"},
+	}
+
+	pub := &spyPublisher{}
+	gw, err := gateway.New(gateway.Options{Config: cfg, Store: db, Publisher: pub, CassettesDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	proxy := httptest.NewServer(gw.ProxyHandler())
+	defer proxy.Close()
+
+	// 1. Dynamic /props n_ctx discovery
+	if got := gw.ContextWindowFor(ctx, "dual"); got != 65536 {
+		t.Fatalf("ContextWindowFor = %d, want 65536", got)
+	}
+
+	// 2. /v1/embeddings scrubs secrets
+	embResp, err := http.Post(proxy.URL+"/v1/embeddings", "application/json", strings.NewReader(`{"model":"embed-default","input":"token sk-proj-EMBEDSECRET0123456789ABCDEF"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/embeddings: %v", err)
+	}
+	eb, _ := io.ReadAll(embResp.Body)
+	_ = embResp.Body.Close()
+	if embResp.StatusCode != http.StatusOK || !strings.Contains(string(eb), "0.2") {
+		t.Fatalf("embeddings failed: status=%d body=%s", embResp.StatusCode, string(eb))
+	}
+
+	// 3. /v1/messages/count_tokens
+	ctResp, err := http.Post(proxy.URL+"/v1/messages/count_tokens", "application/json", strings.NewReader(`{"messages":[{"role":"user","content":"hello world"}]}`))
+	if err != nil {
+		t.Fatalf("POST count_tokens: %v", err)
+	}
+	cb, _ := io.ReadAll(ctResp.Body)
+	_ = ctResp.Body.Close()
+	if ctResp.StatusCode != http.StatusOK || !strings.Contains(string(cb), `"input_tokens"`) {
+		t.Fatalf("count_tokens failed: status=%d body=%s", ctResp.StatusCode, string(cb))
+	}
+
+	// 4. OpenAI /v1/responses + shadow mode teeing
+	respReq, _ := http.NewRequest(http.MethodPost, proxy.URL+"/v1/responses", strings.NewReader(`{"model":"dual","input":"hi"}`))
+	respReq.Header.Set("Content-Type", "application/json")
+	respReq.Header.Set("X-Aid-Mode", "shadow")
+	rResp, err := http.DefaultClient.Do(respReq)
+	if err != nil {
+		t.Fatalf("POST /v1/responses: %v", err)
+	}
+	rb, _ := io.ReadAll(rResp.Body)
+	_ = rResp.Body.Close()
+	if rResp.StatusCode != http.StatusOK || !strings.Contains(string(rb), `"object":"response"`) || !strings.Contains(string(rb), "primary reply") {
+		t.Fatalf("/v1/responses unexpected: status=%d body=%s", rResp.StatusCode, string(rb))
+	}
+
+	// Wait briefly for async shadow goroutine.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && shadowHits.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if shadowHits.Load() != 1 {
+		t.Fatalf("expected 1 async shadow call, got %d", shadowHits.Load())
+	}
+
+	// 5. Gemini :generateContent
+	gResp, err := http.Post(proxy.URL+"/v1beta/models/dual:generateContent", "application/json", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	if err != nil {
+		t.Fatalf("POST gemini: %v", err)
+	}
+	gb, _ := io.ReadAll(gResp.Body)
+	_ = gResp.Body.Close()
+	if gResp.StatusCode != http.StatusOK || !strings.Contains(string(gb), `"candidates"`) || !strings.Contains(string(gb), "primary reply") {
+		t.Fatalf("gemini unexpected: status=%d body=%s", gResp.StatusCode, string(gb))
+	}
+
+	// 6. Budget enforcement (deny_cloud_allow_local blocks cloud-only request once over cap)
+	_ = db.RecordProxyTrace(ctx, store.ProxyTraceRecord{
+		TraceID: "tr_seed_budget", CallerTag: "t", Mode: "proxy", IngressDialect: "openai_chat", EgressDialect: "openai_chat",
+		Lane: "cloud-fast", ModelRequested: "gpt-4o", ModelServed: "gpt-4o", PrefixHash: "p", KVPrefixStatus: "hit", StatusCode: 200,
+	})
+	_ = db.RecordBudgetLedger(ctx, store.BudgetEntryRecord{
+		Scope: "session:ses_broke", TraceID: "tr_seed_budget", TokensTotal: 50000, CostUSD: 1.50, CreatedAtNS: time.Now().UnixNano(),
+	})
+	bReq, _ := http.NewRequest(http.MethodPost, proxy.URL+"/v1/chat/completions", strings.NewReader(`{"model":"cloud-fast/gpt-4o","messages":[{"role":"user","content":"expensive"}]}`))
+	bReq.Header.Set("Content-Type", "application/json")
+	bReq.Header.Set("X-Aid-Session", "ses_broke")
+	bResp, err := http.DefaultClient.Do(bReq)
+	if err != nil {
+		t.Fatalf("POST budget check: %v", err)
+	}
+	_ = bResp.Body.Close()
+	if bResp.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 Payment Required when cloud budget exceeded, got %d", bResp.StatusCode)
+	}
+}

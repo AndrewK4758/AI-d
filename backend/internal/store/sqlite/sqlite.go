@@ -5,16 +5,19 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"embed"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ak/aid/backend/internal/store"
 	_ "modernc.org/sqlite"
@@ -584,6 +587,272 @@ func (s *DB) UpdateTraceCassette(ctx context.Context, traceID, sha256 string) er
 		return store.ErrNotFound
 	}
 	return nil
+}
+
+func (s *DB) ForkSession(ctx context.Context, parentSessionID, title string) (store.SessionRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.SessionRecord{}, fmt.Errorf("begin fork session tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var parent store.SessionRecord
+	err = tx.QueryRowContext(ctx, `
+		SELECT session_id, title, agent_name, workspace_root, policy_profile, state_json
+		FROM sessions WHERE session_id = ?`, parentSessionID).Scan(
+		&parent.SessionID, &parent.Title, &parent.AgentName, &parent.WorkspaceRoot, &parent.PolicyProfile, &parent.StateJSON,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.SessionRecord{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.SessionRecord{}, fmt.Errorf("lookup parent session: %w", err)
+	}
+
+	newIDStr, err := newID("ses")
+	if err != nil {
+		return store.SessionRecord{}, err
+	}
+	forkTitle := strings.TrimSpace(title)
+	if forkTitle == "" {
+		if parent.Title != "" {
+			forkTitle = parent.Title + " (fork)"
+		} else {
+			forkTitle = "fork of " + parent.SessionID
+		}
+	}
+	now := time.Now().UnixNano()
+	pid := parent.SessionID
+	rec := store.SessionRecord{
+		SessionID:     newIDStr,
+		ParentID:      &pid,
+		Title:         forkTitle,
+		AgentName:     parent.AgentName,
+		WorkspaceRoot: parent.WorkspaceRoot,
+		PolicyProfile: parent.PolicyProfile,
+		StateJSON:     parent.StateJSON,
+		CreatedAtNS:   now,
+		UpdatedAtNS:   now,
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO sessions (session_id, parent_id, title, agent_name, workspace_root, policy_profile, state_json, created_at_ns, updated_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.SessionID, pid, rec.Title, rec.AgentName, rec.WorkspaceRoot, rec.PolicyProfile, rec.StateJSON, rec.CreatedAtNS, rec.UpdatedAtNS,
+	); err != nil {
+		return store.SessionRecord{}, fmt.Errorf("insert forked session: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO adk_events (session_id, invocation_id, author, kind, payload_json, token_count, is_checkpoint, created_at_ns)
+		SELECT ?, invocation_id, author, kind, payload_json, token_count, is_checkpoint, created_at_ns
+		FROM adk_events WHERE session_id = ? ORDER BY event_id ASC`,
+		rec.SessionID, pid,
+	); err != nil {
+		return store.SessionRecord{}, fmt.Errorf("copy adk_events to fork: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return store.SessionRecord{}, fmt.Errorf("commit fork session: %w", err)
+	}
+	return rec, nil
+}
+
+func (s *DB) PutMemory(ctx context.Context, rec store.MemoryEntryRecord) error {
+	if strings.TrimSpace(rec.MemoryID) == "" {
+		id, err := newID("mem")
+		if err != nil {
+			return err
+		}
+		rec.MemoryID = id
+	}
+	if strings.TrimSpace(rec.Scope) == "" {
+		rec.Scope = "default"
+	}
+	if rec.CreatedAtNS == 0 {
+		rec.CreatedAtNS = time.Now().UnixNano()
+	}
+	var sessionVal any
+	if rec.SessionID != "" {
+		sessionVal = rec.SessionID
+	}
+	var embBlob any
+	var embModel any
+	if len(rec.Embedding) > 0 {
+		embBlob = encodeFloat32s(rec.Embedding)
+		embModel = rec.EmbeddingModel
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin put memory tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO memory_entries (memory_id, session_id, scope, content, embedding_blob, embedding_model, created_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		rec.MemoryID, sessionVal, rec.Scope, rec.Content, embBlob, embModel, rec.CreatedAtNS,
+	); err != nil {
+		return fmt.Errorf("insert memory_entries: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO memory_fts (memory_id, scope, content)
+		VALUES (?, ?, ?)`,
+		rec.MemoryID, rec.Scope, rec.Content,
+	); err != nil {
+		return fmt.Errorf("insert memory_fts: %w", err)
+	}
+	return tx.Commit()
+}
+
+func (s *DB) SearchMemoryFTS(ctx context.Context, scope, query string, limit int) ([]store.MemoryEntryRecord, error) {
+	ftsQuery := sanitizeFTSQuery(query)
+	if ftsQuery == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 10
+	}
+	if strings.TrimSpace(scope) == "" {
+		scope = "default"
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.memory_id, COALESCE(m.session_id, ''), m.scope, m.content, m.embedding_blob, COALESCE(m.embedding_model, ''), m.created_at_ns, bm25(memory_fts) AS rank
+		FROM memory_fts
+		JOIN memory_entries m ON m.memory_id = memory_fts.memory_id
+		WHERE memory_fts MATCH ? AND memory_fts.scope = ?
+		ORDER BY rank ASC
+		LIMIT ?`, ftsQuery, scope, limit)
+	if err != nil {
+		return nil, fmt.Errorf("search memory_fts: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]store.MemoryEntryRecord, 0)
+	for rows.Next() {
+		var rec store.MemoryEntryRecord
+		var blob []byte
+		var rank float64
+		if err := rows.Scan(&rec.MemoryID, &rec.SessionID, &rec.Scope, &rec.Content, &blob, &rec.EmbeddingModel, &rec.CreatedAtNS, &rank); err != nil {
+			return nil, fmt.Errorf("scan memory_fts row: %w", err)
+		}
+		if len(blob) > 0 {
+			rec.Embedding = decodeFloat32s(blob)
+		}
+		rec.Score = -rank
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *DB) ListMemoryWithEmbeddings(ctx context.Context, scope string, limit int) ([]store.MemoryEntryRecord, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	if strings.TrimSpace(scope) == "" {
+		scope = "default"
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT memory_id, COALESCE(session_id, ''), scope, content, embedding_blob, COALESCE(embedding_model, ''), created_at_ns
+		FROM memory_entries
+		WHERE scope = ? AND embedding_blob IS NOT NULL
+		ORDER BY created_at_ns DESC
+		LIMIT ?`, scope, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list memory embeddings: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]store.MemoryEntryRecord, 0)
+	for rows.Next() {
+		var rec store.MemoryEntryRecord
+		var blob []byte
+		if err := rows.Scan(&rec.MemoryID, &rec.SessionID, &rec.Scope, &rec.Content, &blob, &rec.EmbeddingModel, &rec.CreatedAtNS); err != nil {
+			return nil, fmt.Errorf("scan memory embedding row: %w", err)
+		}
+		rec.Embedding = decodeFloat32s(blob)
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *DB) RecordBudgetLedger(ctx context.Context, rec store.BudgetEntryRecord) error {
+	if strings.TrimSpace(rec.Scope) == "" {
+		return errors.New("budget scope is required")
+	}
+	if rec.CreatedAtNS == 0 {
+		rec.CreatedAtNS = time.Now().UnixNano()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO budget_ledger (scope, trace_id, tokens_total, cost_usd, created_at_ns)
+		VALUES (?, ?, ?, ?, ?)`,
+		rec.Scope, rec.TraceID, rec.TokensTotal, rec.CostUSD, rec.CreatedAtNS,
+	)
+	if err != nil {
+		return fmt.Errorf("insert budget_ledger: %w", err)
+	}
+	return nil
+}
+
+func (s *DB) QueryBudgetUsage(ctx context.Context, sessionID string, sinceDayNS, sinceMonthNS int64) (store.BudgetUsageSummary, error) {
+	var sum store.BudgetUsageSummary
+	if sessionID != "" {
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(cost_usd), 0), COALESCE(SUM(tokens_total), 0)
+			FROM budget_ledger WHERE scope = ?`, "session:"+sessionID).Scan(&sum.SessionUSD, &sum.SessionTokens); err != nil {
+			return sum, fmt.Errorf("query session budget: %w", err)
+		}
+	}
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(cost_usd), 0) FROM budget_ledger WHERE scope = 'global' AND created_at_ns >= ?`,
+		sinceDayNS).Scan(&sum.DailyUSD); err != nil {
+		return sum, fmt.Errorf("query daily budget: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(cost_usd), 0) FROM budget_ledger WHERE scope = 'global' AND created_at_ns >= ?`,
+		sinceMonthNS).Scan(&sum.MonthlyUSD); err != nil {
+		return sum, fmt.Errorf("query monthly budget: %w", err)
+	}
+	return sum, nil
+}
+
+func encodeFloat32s(v []float32) []byte {
+	b := make([]byte, len(v)*4)
+	for i, f := range v {
+		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(f))
+	}
+	return b
+}
+
+func decodeFloat32s(b []byte) []float32 {
+	n := len(b) / 4
+	out := make([]float32, n)
+	for i := 0; i < n; i++ {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return out
+}
+
+func sanitizeFTSQuery(raw string) string {
+	words := strings.FieldsFunc(raw, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+	})
+	if len(words) == 0 {
+		return ""
+	}
+	quoted := make([]string, 0, len(words))
+	seen := make(map[string]bool, len(words))
+	for _, w := range words {
+		lw := strings.ToLower(w)
+		if seen[lw] {
+			continue
+		}
+		seen[lw] = true
+		quoted = append(quoted, `"`+lw+`"`)
+	}
+	return strings.Join(quoted, " OR ")
 }
 
 type rowScanner interface {

@@ -17,6 +17,8 @@ export interface AgentWorkspaceProps {
   activeStatus: string;
   pendingApproval: ApprovalRequest | null;
   statusMessage: string;
+  budgetSummary?: string;
+  compactedCount?: number;
   isActive: boolean;
   onComposerModeChange?: (typing: boolean) => void;
   onSubmitPrompt?: (prompt: string) => void;
@@ -31,6 +33,8 @@ export function AgentWorkspace({
   activeStatus,
   pendingApproval,
   statusMessage,
+  budgetSummary = "",
+  compactedCount = 0,
   isActive,
   onComposerModeChange,
   onSubmitPrompt,
@@ -107,6 +111,8 @@ export function AgentWorkspace({
     <Box flexDirection="column">
       <Text bold color="cyan">
         Agent Workspace (ADK v2) | sessions: {sessions.length} | status: {activeStatus || "idle"}
+        {compactedCount > 0 ? ` | compacted: ${compactedCount}` : ""}
+        {budgetSummary ? ` | ${budgetSummary}` : ""}
       </Text>
 
       {turns.length > 0 && (

@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/ak/aid/backend/internal/gateway/guard"
+	"github.com/ak/aid/backend/internal/runtime/tools"
 	"github.com/ak/aid/backend/internal/store"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/tool"
 )
@@ -247,9 +249,22 @@ func (b *ApprovalBroker) summarizeArgs(toolName string, args map[string]any) (st
 	return text, diff
 }
 
+// PluginOffloadConfig optionally configures automatic >8 KiB artifact offloading
+// for any built-in or MCP tool result inside AfterToolCallback.
+type PluginOffloadConfig struct {
+	Artifacts artifact.Service
+	AppName   string
+	UserID    string
+}
+
 // NewPlugin creates the unified ADK v2 plugin enforcing capability-tier policy
 // and HITL approvals across all built-in and MCP tools.
-func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, onStateChange func(status string)) (*plugin.Plugin, error) {
+func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, onStateChange func(status string), offload ...PluginOffloadConfig) (*plugin.Plugin, error) {
+	var offCfg *PluginOffloadConfig
+	if len(offload) > 0 && offload[0].Artifacts != nil {
+		c := offload[0]
+		offCfg = &c
+	}
 	return plugin.New(plugin.Config{
 		Name: "aid-policy",
 		BeforeToolCallback: func(ctx agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
@@ -311,7 +326,26 @@ func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, 
 				return map[string]any{"denied": true, "error": "unknown_policy_action"}, nil
 			}
 		},
-		AfterToolCallback: func(_ agent.Context, t tool.Tool, _, result map[string]any, toolErr error) (map[string]any, error) {
+		AfterToolCallback: func(ctx agent.Context, t tool.Tool, _, result map[string]any, toolErr error) (map[string]any, error) {
+			var replacement map[string]any
+			if toolErr == nil && offCfg != nil && result != nil {
+				rawRes, err := json.Marshal(result)
+				if err == nil && len(rawRes) > tools.OffloadThresholdBytes {
+					var sc *guard.Scanner
+					if broker != nil {
+						sc = broker.scanner
+					}
+					preview, artFile, offloaded, oerr := tools.OffloadIfOversized(ctx, offCfg.Artifacts, sc, offCfg.AppName, offCfg.UserID, sessionID, t.Name(), string(rawRes))
+					if oerr == nil && offloaded {
+						replacement = map[string]any{
+							"offloaded":   true,
+							"artifact_id": artFile,
+							"preview":     preview,
+						}
+						result = replacement
+					}
+				}
+			}
 			if broker != nil && broker.pub != nil {
 				status := "ok"
 				if toolErr != nil {
@@ -330,7 +364,7 @@ func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, 
 					"summary":   summary,
 				})
 			}
-			return nil, nil
+			return replacement, nil
 		},
 	})
 }

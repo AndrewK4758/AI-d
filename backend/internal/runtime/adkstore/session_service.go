@@ -206,12 +206,19 @@ func (s *SessionService) AppendEvent(ctx context.Context, ses session.Session, e
 	}
 
 	kind := classifyEventKind(ev)
+	isCP := ev.Actions.Compaction != nil
+	tokCount := int64(len(raw) / 4)
+	if ev.UsageMetadata != nil && ev.UsageMetadata.TotalTokenCount > 0 {
+		tokCount = int64(ev.UsageMetadata.TotalTokenCount)
+	}
 	if _, err := s.store.AppendADKEvent(ctx, store.ADKEventRecord{
 		SessionID:    ses.ID(),
 		InvocationID: ev.InvocationID,
 		Author:       ev.Author,
 		Kind:         kind,
 		PayloadJSON:  string(raw),
+		TokenCount:   tokCount,
+		IsCheckpoint: isCP,
 		CreatedAtNS:  ev.Timestamp.UnixNano(),
 	}); err != nil {
 		return err

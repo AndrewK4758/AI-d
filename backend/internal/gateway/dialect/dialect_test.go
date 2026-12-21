@@ -66,3 +66,77 @@ func TestAnthropicToOpenAIRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIResponsesDialectRoundTripAndSSE(t *testing.T) {
+	raw := []byte(`{
+		"model": "gpt-5",
+		"instructions": "Be terse.",
+		"previous_response_id": "resp_prev_9",
+		"stream": true,
+		"tools": [{"type":"function","name":"fs_read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+		"input": [
+			{"role":"user","content":"Check main.go"},
+			{"type":"function_call","call_id":"c1","name":"fs_read","arguments":"{\"path\":\"main.go\"}"},
+			{"type":"function_call_output","call_id":"c1","output":"package main"}
+		]
+	}`)
+	req, err := dialect.ParseOpenAIResponsesRequest(raw)
+	if err != nil {
+		t.Fatalf("ParseOpenAIResponsesRequest: %v", err)
+	}
+	if len(req.System) != 1 || len(req.Tools) != 1 || len(req.Messages) != 3 {
+		t.Fatalf("unexpected parsed responses req: %+v", req)
+	}
+	if !strings.Contains(string(req.VendorExtensions["previous_response_id"]), "resp_prev_9") {
+		t.Fatalf("missing previous_response_id extension: %+v", req.VendorExtensions)
+	}
+	encReq, err := dialect.EncodeOpenAIResponsesRequest(req)
+	if err != nil || !strings.Contains(string(encReq), `"function_call_output"`) {
+		t.Fatalf("EncodeOpenAIResponsesRequest: %s err=%v", string(encReq), err)
+	}
+
+	sseEnc := dialect.NewOpenAIResponsesStreamEncoder("resp_1", "gpt-5")
+	sse := sseEnc.Encode(ir.StreamEvent{Type: ir.EventThinkingDelta, Text: "hm"}) +
+		sseEnc.Encode(ir.StreamEvent{Type: ir.EventTextDelta, Text: "ok"}) +
+		sseEnc.Encode(ir.StreamEvent{Type: ir.EventToolCall, ToolCall: &ir.ToolCall{ID: "c2", Name: "fs_read", Arguments: json.RawMessage(`{"path":"a.go"}`)}}) +
+		sseEnc.Encode(ir.StreamEvent{Type: ir.EventUsage, Usage: &ir.UsageMetrics{InputTokens: 10, OutputTokens: 5}}) +
+		sseEnc.Encode(ir.StreamEvent{Type: ir.EventDone, FinishReason: "stop"})
+
+	for _, want := range []string{"response.reasoning_summary_text.delta", "response.output_text.delta", "response.output_item.done", "response.completed"} {
+		if !strings.Contains(sse, want) {
+			t.Fatalf("missing %q in responses SSE:\n%s", want, sse)
+		}
+	}
+	evs, err := dialect.ParseOpenAIResponsesSSEEvent("response.output_text.delta", `{"delta":"hello"}`)
+	if err != nil || len(evs) != 1 || evs[0].Text != "hello" {
+		t.Fatalf("ParseOpenAIResponsesSSEEvent: %+v err=%v", evs, err)
+	}
+}
+
+func TestGeminiDialectRoundTripAndSSE(t *testing.T) {
+	raw := []byte(`{
+		"systemInstruction": {"parts":[{"text":"Stay grounded."}]},
+		"tools": [{"functionDeclarations":[{"name":"fs_read","description":"read","parameters":{"type":"object"}}]}],
+		"contents": [
+			{"role":"user","parts":[{"text":"Read foo.go"}]},
+			{"role":"model","parts":[{"thought":true,"text":"plan"},{"functionCall":{"id":"g1","name":"fs_read","args":{"path":"foo.go"}}}]},
+			{"role":"user","parts":[{"functionResponse":{"id":"g1","name":"fs_read","response":{"content":"ok"}}}]}
+		]
+	}`)
+	req, err := dialect.ParseGeminiRequest("gemini-2.5-flash", raw)
+	if err != nil {
+		t.Fatalf("ParseGeminiRequest: %v", err)
+	}
+	if len(req.System) != 1 || len(req.Tools) != 1 || len(req.Messages) != 3 {
+		t.Fatalf("unexpected parsed gemini req: %+v", req)
+	}
+	enc, err := dialect.EncodeGeminiRequest(req)
+	if err != nil || !strings.Contains(string(enc), `"functionResponse"`) {
+		t.Fatalf("EncodeGeminiRequest: %s err=%v", string(enc), err)
+	}
+	chunk := dialect.EncodeGeminiSSEChunk("gemini-2.5-flash", ir.StreamEvent{Type: ir.EventTextDelta, Text: "done"})
+	evs, err := dialect.ParseGeminiSSEData(strings.TrimPrefix(strings.TrimSpace(chunk), "data: "))
+	if err != nil || len(evs) != 1 || evs[0].Text != "done" {
+		t.Fatalf("ParseGeminiSSEData: %+v err=%v", evs, err)
+	}
+}

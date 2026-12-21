@@ -93,6 +93,11 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			yield(ir.StreamEvent{}, fmt.Errorf("no route or lane for model %q", clone.Model))
 			return
 		}
+		candidates, err = s.enforceBudget(ctx, sessionID, candidates)
+		if err != nil {
+			yield(ir.StreamEvent{}, err)
+			return
+		}
 
 		s.publish("proxy.trace.started", traceID, sessionID, "", map[string]any{
 			"trace_id":         traceID,
@@ -110,13 +115,16 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 		var lastErr error
 
 		for idx, cand := range candidates {
-			egress = driverDialect(cand.laneCfg.Driver)
+			egress = driverDialect(cand.laneCfg.Driver, ir.DialectOpenAIChat)
 			reqForCand := clone
 			reqForCand.Model = cand.model
 			var upstreamBody []byte
-			if egress == ir.DialectAnthropic {
+			switch egress {
+			case ir.DialectAnthropic:
 				upstreamBody, err = dialect.EncodeAnthropicRequest(&reqForCand)
-			} else {
+			case ir.DialectGemini:
+				upstreamBody, err = dialect.EncodeGeminiRequest(&reqForCand)
+			default:
 				var cachePrompt *bool
 				var slotID *int
 				if cand.laneCfg.Driver == "llamacpp" {
@@ -145,7 +153,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 					lastErr = acqErr
 					break
 				}
-				endpoint := strings.TrimRight(cand.laneCfg.BaseURL, "/") + egressPath(egress)
+				endpoint := strings.TrimRight(cand.laneCfg.BaseURL, "/") + egressPath(egress, cand.model, clone.Stream)
 				upReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(upstreamBody))
 				if reqErr != nil {
 					lease.Release(false)
@@ -288,9 +296,12 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				lastAt = now
 
 				var evs []ir.StreamEvent
-				if egress == ir.DialectAnthropic {
+				switch egress {
+				case ir.DialectAnthropic:
 					evs, _ = dialect.ParseAnthropicSSEEvent(eventName, data)
-				} else {
+				case ir.DialectGemini:
+					evs, _ = dialect.ParseGeminiSSEData(data)
+				default:
 					evs, _ = dialect.ParseOpenAISSEData(data)
 				}
 				for _, ev := range evs {
@@ -379,6 +390,8 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 		if usage.OutputTokens > 0 && elapsedSec > 0 {
 			tokPerSec = float64(usage.OutputTokens) / elapsedSec
 		}
+		usage.EstimatedCostUSD = EstimateCostUSD(chosen.laneCfg.Driver, chosen.model, usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens)
+		s.recordBudget(context.Background(), traceID, sessionID, usage.InputTokens+usage.OutputTokens, usage.EstimatedCostUSD)
 		s.persistTrace(store.ProxyTraceRecord{
 			TraceID:        traceID,
 			SessionID:      sessionID,
@@ -397,6 +410,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			CachedTokens:   usage.CachedInputTokens,
 			TTFTMS:         ttftMS,
 			TokensPerSec:   tokPerSec,
+			CostUSD:        usage.EstimatedCostUSD,
 			RepairsJSON:    string(repJSON),
 			RedactionCount: redactionCount,
 			FallbackHops:   fallbackHops,

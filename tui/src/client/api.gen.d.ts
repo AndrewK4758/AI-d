@@ -210,6 +210,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{session_id}/fork": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Fork a session copying its state and event history without duplicating artifacts */
+        post: operations["forkSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Query live budget ledger spend and configured caps */
+        get: operations["getBudgets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/approvals/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List persisted tool approval audit entries */
+        get: operations["listApprovalAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -429,6 +480,47 @@ export interface components {
             created_at_ns: number;
             /** Format: int64 */
             finished_at_ns?: number;
+        };
+        ForkSessionRequest: {
+            title?: string;
+        };
+        BudgetSummary: {
+            /** Format: double */
+            session_usd: number;
+            /** Format: int64 */
+            session_tokens: number;
+            /** Format: double */
+            daily_usd: number;
+            /** Format: double */
+            monthly_usd: number;
+            /** Format: double */
+            per_session_usd_cap: number;
+            /** Format: double */
+            daily_usd_cap: number;
+            /** Format: double */
+            monthly_usd_cap: number;
+            /** Format: int64 */
+            per_session_max_tokens_cap: number;
+            on_exceed: string;
+            exceeded: boolean;
+            reason?: string;
+        };
+        ApprovalAuditEntry: {
+            approval_id: string;
+            session_id: string;
+            tool_name: string;
+            capability_tier: string;
+            args_summary: string;
+            decision: string;
+            decided_by: string;
+            reason?: string;
+            /** Format: int64 */
+            created_at_ns: number;
+            /** Format: int64 */
+            decided_at_ns?: number;
+        };
+        ApprovalAuditListResponse: {
+            entries: components["schemas"]["ApprovalAuditEntry"][];
         };
     };
     responses: never;
@@ -885,6 +977,85 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    forkSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ForkSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Forked session */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Session"];
+                };
+            };
+            /** @description Parent session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getBudgets: {
+        parameters: {
+            query?: {
+                session_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Budget usage summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetSummary"];
+                };
+            };
+        };
+    };
+    listApprovalAudit: {
+        parameters: {
+            query?: {
+                session_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Approval audit entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalAuditListResponse"];
                 };
             };
         };

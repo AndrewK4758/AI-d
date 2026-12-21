@@ -58,7 +58,7 @@ func (e *Engine) Classify(toolName string) Decision {
 	}
 
 	switch toolName {
-	case "fs_read", "fs.read", "fs_glob", "fs.glob", "fs_search", "fs.search", "artifact_read", "artifact.read":
+	case "fs_read", "fs.read", "fs_glob", "fs.glob", "fs_search", "fs.search", "artifact_read", "artifact.read", "memory_search", "memory.search":
 		return Decision{Tier: TierReadOnly, Action: ActionAllow, Reason: "built-in read-only workspace tool"}
 	case "fs_edit", "fs.edit":
 		return Decision{Tier: TierWorkspaceWrite, Action: ActionAskUser, Reason: "workspace modification requires approval"}
@@ -71,7 +71,7 @@ func (e *Engine) Classify(toolName string) Decision {
 
 func defaultTierForTool(toolName string) Tier {
 	switch toolName {
-	case "fs_read", "fs.read", "fs_glob", "fs.glob", "fs_search", "fs.search", "artifact_read", "artifact.read":
+	case "fs_read", "fs.read", "fs_glob", "fs.glob", "fs_search", "fs.search", "artifact_read", "artifact.read", "memory_search", "memory.search":
 		return TierReadOnly
 	case "fs_edit", "fs.edit":
 		return TierWorkspaceWrite

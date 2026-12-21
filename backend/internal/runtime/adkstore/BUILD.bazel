@@ -4,6 +4,7 @@ go_library(
     name = "adkstore",
     srcs = [
         "artifact_service.go",
+        "memory_service.go",
         "session_service.go",
     ],
     importpath = "github.com/ak/aid/backend/internal/runtime/adkstore",
@@ -12,6 +13,7 @@ go_library(
         "//backend/internal/gateway/guard",
         "//backend/internal/store",
         "@org_golang_google_adk_v2//artifact",
+        "@org_golang_google_adk_v2//memory",
         "@org_golang_google_adk_v2//session",
         "@org_golang_google_genai//:genai",
     ],
@@ -25,6 +27,7 @@ go_test(
         "//backend/internal/gateway/guard",
         "//backend/internal/store/sqlite",
         "@org_golang_google_adk_v2//artifact",
+        "@org_golang_google_adk_v2//memory",
         "@org_golang_google_adk_v2//session",
         "@org_golang_google_genai//:genai",
     ],
