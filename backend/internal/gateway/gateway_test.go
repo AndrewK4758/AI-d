@@ -401,3 +401,160 @@ func TestResponsesGeminiEmbeddingsPropsBudgetAndShadow(t *testing.T) {
 		t.Fatalf("expected 402 Payment Required when cloud budget exceeded, got %d", bResp.StatusCode)
 	}
 }
+
+func TestExecuteIRStreamedAndNonStreamToolCallsAndReasoning(t *testing.T) {
+	ctx := context.Background()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			frames := []string{
+				`data: {"choices":[{"index":0,"delta":{"reasoning_content":"Checking file"}}]}`,
+				`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_s1","type":"function","function":{"name":"fs_read","arguments":"{\"path\":"}}]}}]}`,
+				`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]}}]}`,
+				`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+				`data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7}}`,
+				`data: [DONE]`,
+			}
+			for _, f := range frames {
+				_, _ = io.WriteString(w, f+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"choices":[{"message":{
+				"role":"assistant",
+				"reasoning_content":"Non-stream plan",
+				"content":"Calling tool.",
+				"tool_calls":[{"id":"call_n1","type":"function","function":{"name":"fs_read","arguments":"{\"path\":\"b.go\"}"}}]
+			}}],
+			"usage":{"prompt_tokens":9,"completion_tokens":5}
+		}`)
+	}))
+	defer upstream.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Lanes["local-gpu"] = config.LaneConfig{
+		Driver:        "llamacpp",
+		BaseURL:       upstream.URL,
+		MaxConcurrent: 1,
+		Retries:       config.RetryConfig{MaxAttempts: 1},
+		CircuitBreaker: config.CircuitBreakerConfig{
+			FailureThreshold:  3,
+			OpenDuration:      time.Second,
+			HalfOpenMaxProbes: 1,
+		},
+	}
+	gw, err := gateway.New(gateway.Options{Config: cfg, CassettesDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+
+	// Streamed fragmented delta.tool_calls.
+	var sThink, sCalls, sDone int
+	var sCall *ir.ToolCall
+	for ev, err := range gw.ExecuteIR(ctx, &ir.Request{
+		Model:  "local-gpu/auto",
+		Stream: true,
+		Messages: []ir.Message{{
+			Role:    "user",
+			Content: []ir.ContentBlock{{Type: "text", Text: "read a.go"}},
+		}},
+	}) {
+		if err != nil {
+			t.Fatalf("ExecuteIR stream: %v", err)
+		}
+		switch ev.Type {
+		case ir.EventThinkingDelta:
+			sThink++
+		case ir.EventToolCall:
+			sCalls++
+			sCall = ev.ToolCall
+		case ir.EventDone:
+			sDone++
+		}
+	}
+	if sThink != 1 || sCalls != 1 || sDone != 1 || sCall == nil || sCall.ID != "call_s1" || string(sCall.Arguments) != `{"path":"a.go"}` {
+		t.Fatalf("unexpected stream outcome think=%d calls=%d done=%d call=%+v", sThink, sCalls, sDone, sCall)
+	}
+
+	// Non-streaming message.tool_calls + reasoning_content.
+	var nThink, nText string
+	var nCalls []ir.ToolCall
+	for ev, err := range gw.ExecuteIR(ctx, &ir.Request{
+		Model:  "local-gpu/auto",
+		Stream: false,
+		Messages: []ir.Message{{
+			Role:    "user",
+			Content: []ir.ContentBlock{{Type: "text", Text: "read b.go"}},
+		}},
+	}) {
+		if err != nil {
+			t.Fatalf("ExecuteIR non-stream: %v", err)
+		}
+		switch ev.Type {
+		case ir.EventThinkingDelta:
+			nThink += ev.Text
+		case ir.EventTextDelta:
+			nText += ev.Text
+		case ir.EventToolCall:
+			if ev.ToolCall != nil {
+				nCalls = append(nCalls, *ev.ToolCall)
+			}
+		}
+	}
+	if nThink != "Non-stream plan" || nText != "Calling tool." || len(nCalls) != 1 || nCalls[0].ID != "call_n1" || string(nCalls[0].Arguments) != `{"path":"b.go"}` {
+		t.Fatalf("unexpected non-stream outcome think=%q text=%q calls=%+v", nThink, nText, nCalls)
+	}
+}
+
+func TestContextWindowForLlamaSwapModelsFallback(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/props":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"message":"no model id could be identified"}}`)
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"auto","context_window":163840,"context_length":163840,"meta":{"llamaswap":{"n_ctx":163840}}}]}`)
+		default:
+			upstreamHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Lanes["local-gpu"] = config.LaneConfig{
+		Driver:        "llamacpp",
+		BaseURL:       upstream.URL,
+		MaxConcurrent: 1,
+		Retries:       config.RetryConfig{MaxAttempts: 1},
+		CircuitBreaker: config.CircuitBreakerConfig{
+			FailureThreshold:  3,
+			OpenDuration:      time.Second,
+			HalfOpenMaxProbes: 1,
+		},
+	}
+	gw, err := gateway.New(gateway.Options{Config: cfg, CassettesDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+
+	got := gw.ContextWindowFor(context.Background(), "local-gpu/auto")
+	if got != 163840 {
+		t.Fatalf("expected n_ctx 163840 from /v1/models fallback, got %d", got)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("must not probe /upstream/* endpoints, got %d hits", upstreamHits.Load())
+	}
+}

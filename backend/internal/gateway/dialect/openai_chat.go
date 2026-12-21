@@ -181,6 +181,7 @@ type oaiStreamChunk struct {
 		Delta struct {
 			Content          string        `json:"content,omitempty"`
 			ReasoningContent string        `json:"reasoning_content,omitempty"`
+			Reasoning        string        `json:"reasoning,omitempty"`
 			ToolCalls        []oaiToolCall `json:"tool_calls,omitempty"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason,omitempty"`
@@ -192,6 +193,212 @@ type oaiStreamChunk struct {
 			CachedTokens int64 `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage,omitempty"`
+}
+
+type oaiToolAccum struct {
+	id   string
+	name string
+	args strings.Builder
+}
+
+// OpenAIStreamParser incrementally assembles fragmented OpenAI delta.tool_calls
+// chunks across SSE frames and deduplicates finish_reason vs [DONE] into a
+// single EventDone after trailing usage chunks arrive.
+type OpenAIStreamParser struct {
+	tools         map[int]*oaiToolAccum
+	order         []int
+	pendingFinish string
+	doneEmitted   bool
+}
+
+func NewOpenAIStreamParser() *OpenAIStreamParser {
+	return &OpenAIStreamParser{}
+}
+
+func (p *OpenAIStreamParser) Feed(data string) ([]ir.StreamEvent, error) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if trimmed == "[DONE]" {
+		events := p.flushTools()
+		if !p.doneEmitted {
+			reason := p.pendingFinish
+			if reason == "" {
+				reason = "stop"
+			}
+			p.doneEmitted = true
+			p.pendingFinish = ""
+			events = append(events, ir.StreamEvent{Type: ir.EventDone, FinishReason: reason})
+		}
+		return events, nil
+	}
+	var chunk oaiStreamChunk
+	if err := json.Unmarshal([]byte(trimmed), &chunk); err != nil {
+		return nil, err
+	}
+	var events []ir.StreamEvent
+	if chunk.Usage != nil {
+		events = append(events, ir.StreamEvent{
+			Type: ir.EventUsage,
+			Usage: &ir.UsageMetrics{
+				InputTokens:       chunk.Usage.PromptTokens,
+				OutputTokens:      chunk.Usage.CompletionTokens,
+				CachedInputTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
+			},
+		})
+	}
+	if len(chunk.Choices) > 0 {
+		ch := chunk.Choices[0]
+		reasoning := ch.Delta.ReasoningContent
+		if reasoning == "" {
+			reasoning = ch.Delta.Reasoning
+		}
+		if reasoning != "" {
+			events = append(events, ir.StreamEvent{Type: ir.EventThinkingDelta, Text: reasoning})
+		}
+		if ch.Delta.Content != "" {
+			events = append(events, ir.StreamEvent{Type: ir.EventTextDelta, Text: ch.Delta.Content})
+		}
+		for _, tc := range ch.Delta.ToolCalls {
+			idx := 0
+			if tc.Index != nil {
+				idx = *tc.Index
+			}
+			if p.tools == nil {
+				p.tools = make(map[int]*oaiToolAccum)
+			}
+			acc, ok := p.tools[idx]
+			if !ok {
+				acc = &oaiToolAccum{}
+				p.tools[idx] = acc
+				p.order = append(p.order, idx)
+			}
+			if tc.ID != "" {
+				acc.id = tc.ID
+			}
+			if tc.Function.Name != "" {
+				acc.name = tc.Function.Name
+			}
+			if tc.Function.Arguments != "" {
+				acc.args.WriteString(tc.Function.Arguments)
+			}
+		}
+		if ch.FinishReason != nil && *ch.FinishReason != "" {
+			events = append(events, p.flushTools()...)
+			p.pendingFinish = *ch.FinishReason
+		}
+	}
+	return events, nil
+}
+
+func (p *OpenAIStreamParser) Flush() []ir.StreamEvent {
+	hadTools := len(p.order) > 0
+	events := p.flushTools()
+	if !p.doneEmitted && (p.pendingFinish != "" || hadTools) {
+		reason := p.pendingFinish
+		if reason == "" {
+			reason = "stop"
+		}
+		p.doneEmitted = true
+		p.pendingFinish = ""
+		events = append(events, ir.StreamEvent{Type: ir.EventDone, FinishReason: reason})
+	}
+	return events
+}
+
+func (p *OpenAIStreamParser) flushTools() []ir.StreamEvent {
+	if len(p.order) == 0 {
+		return nil
+	}
+	events := make([]ir.StreamEvent, 0, len(p.order))
+	for _, idx := range p.order {
+		acc := p.tools[idx]
+		id := acc.id
+		if id == "" {
+			id = fmt.Sprintf("call_%d", idx)
+		}
+		args := strings.TrimSpace(acc.args.String())
+		if args == "" {
+			args = "{}"
+		}
+		events = append(events, ir.StreamEvent{
+			Type: ir.EventToolCall,
+			ToolCall: &ir.ToolCall{
+				ID:        id,
+				Name:      acc.name,
+				Arguments: json.RawMessage(args),
+			},
+		})
+	}
+	p.tools = nil
+	p.order = nil
+	return events
+}
+
+// OpenAINonStreamResult captures thinking, text, structured tool calls, and
+// usage metrics from a non-streaming completion response.
+type OpenAINonStreamResult struct {
+	Thinking  string
+	Text      string
+	ToolCalls []ir.ToolCall
+	Usage     ir.UsageMetrics
+}
+
+// ExtractOpenAINonStream parses reasoning_content (or reasoning), content,
+// structured tool_calls, and token usage from an OpenAI-compatible JSON body.
+func ExtractOpenAINonStream(raw []byte) OpenAINonStreamResult {
+	var r struct {
+		Choices []struct {
+			Message struct {
+				Content          string        `json:"content"`
+				ReasoningContent string        `json:"reasoning_content"`
+				Reasoning        string        `json:"reasoning"`
+				ToolCalls        []oaiToolCall `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens        int64 `json:"prompt_tokens"`
+			CompletionTokens    int64 `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil || len(r.Choices) == 0 {
+		return OpenAINonStreamResult{Text: string(raw)}
+	}
+	msg := r.Choices[0].Message
+	thinking := msg.ReasoningContent
+	if thinking == "" {
+		thinking = msg.Reasoning
+	}
+	var calls []ir.ToolCall
+	for idx, tc := range msg.ToolCalls {
+		id := tc.ID
+		if id == "" {
+			id = fmt.Sprintf("call_%d", idx)
+		}
+		args := strings.TrimSpace(tc.Function.Arguments)
+		if args == "" {
+			args = "{}"
+		}
+		calls = append(calls, ir.ToolCall{
+			ID:        id,
+			Name:      tc.Function.Name,
+			Arguments: json.RawMessage(args),
+		})
+	}
+	return OpenAINonStreamResult{
+		Thinking:  thinking,
+		Text:      msg.Content,
+		ToolCalls: calls,
+		Usage: ir.UsageMetrics{
+			InputTokens:       r.Usage.PromptTokens,
+			OutputTokens:      r.Usage.CompletionTokens,
+			CachedInputTokens: r.Usage.PromptTokensDetails.CachedTokens,
+		},
+	}
 }
 
 // ParseOpenAISSEData extracts text, reasoning, tool calls, usage, and finish events.
@@ -220,8 +427,12 @@ func ParseOpenAISSEData(data string) ([]ir.StreamEvent, error) {
 	}
 	if len(chunk.Choices) > 0 {
 		ch := chunk.Choices[0]
-		if ch.Delta.ReasoningContent != "" {
-			events = append(events, ir.StreamEvent{Type: ir.EventThinkingDelta, Text: ch.Delta.ReasoningContent})
+		reasoning := ch.Delta.ReasoningContent
+		if reasoning == "" {
+			reasoning = ch.Delta.Reasoning
+		}
+		if reasoning != "" {
+			events = append(events, ir.StreamEvent{Type: ir.EventThinkingDelta, Text: reasoning})
 		}
 		if ch.Delta.Content != "" {
 			events = append(events, ir.StreamEvent{Type: ir.EventTextDelta, Text: ch.Delta.Content})

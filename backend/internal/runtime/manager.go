@@ -233,7 +233,7 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 		if len(m.cfg.Routes) > 0 {
 			modelAlias = "aid/" + m.cfg.Routes[0].Alias
 		} else {
-			modelAlias = "aid/local-gpu/qwen3-coder-30b"
+			modelAlias = "aid/local-gpu/auto"
 		}
 	}
 	policyProfile := strings.TrimSpace(params.PolicyProfile)
@@ -406,7 +406,10 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 	}
 
 	var respBuf, thinkBuf strings.Builder
-	for ev, err := range r.Run(ctx, defaultUserID, entry.rec.SessionID, userMsg, agent.RunConfig{}) {
+	var streamedTextInTurn, streamedThinkInTurn bool
+	for ev, err := range r.Run(ctx, defaultUserID, entry.rec.SessionID, userMsg, agent.RunConfig{
+		StreamingMode: agent.StreamingModeSSE,
+	}) {
 		if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				setStatus(RunStatusCancelled, "")
@@ -424,6 +427,12 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 				continue
 			}
 			if p.Thought {
+				if !ev.Partial && streamedThinkInTurn {
+					continue
+				}
+				if ev.Partial {
+					streamedThinkInTurn = true
+				}
 				thinkBuf.WriteString(p.Text)
 				entry.mu.Lock()
 				entry.rec.ThinkingText = thinkBuf.String()
@@ -435,6 +444,12 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 					})
 				}
 			} else {
+				if !ev.Partial && streamedTextInTurn {
+					continue
+				}
+				if ev.Partial {
+					streamedTextInTurn = true
+				}
 				respBuf.WriteString(p.Text)
 				entry.mu.Lock()
 				entry.rec.ResponseText = respBuf.String()
@@ -446,6 +461,10 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 					})
 				}
 			}
+		}
+		if !ev.Partial {
+			streamedTextInTurn = false
+			streamedThinkInTurn = false
 		}
 	}
 

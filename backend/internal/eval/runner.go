@@ -391,6 +391,7 @@ func replayCassetteFSM(c cassette.Cassette, tools []ir.ToolDef) (string, string,
 		}
 	}
 	eg := ir.Dialect(c.Header.EgressDialect)
+	oaiParser := dialect.NewOpenAIStreamParser()
 	for _, ch := range c.Chunks {
 		data := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ch.Raw), "data: "))
 		var evs []ir.StreamEvent
@@ -402,7 +403,7 @@ func replayCassetteFSM(c cassette.Cassette, tools []ir.ToolDef) (string, string,
 		case ir.DialectGemini:
 			evs, _ = dialect.ParseGeminiSSEData(data)
 		default:
-			evs, _ = dialect.ParseOpenAISSEData(data)
+			evs, _ = oaiParser.Feed(data)
 		}
 		for _, ev := range evs {
 			if ev.Type == ir.EventTextDelta {
@@ -413,6 +414,14 @@ func replayCassetteFSM(c cassette.Cassette, tools []ir.ToolDef) (string, string,
 				collect(ev)
 			}
 		}
+	}
+	for _, ev := range oaiParser.Flush() {
+		if ev.Type == ir.EventDone {
+			for _, pe := range fsm.Flush() {
+				collect(pe)
+			}
+		}
+		collect(ev)
 	}
 	for _, pe := range fsm.Flush() {
 		collect(pe)
