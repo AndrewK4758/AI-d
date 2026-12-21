@@ -261,6 +261,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/evals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List persisted eval runs newest-first */
+        get: operations["listEvals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/evals/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run an offline cassette replay or live multi-model eval matrix */
+        post: operations["runEval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/evals/{eval_run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetch summary rows and per-case results for an eval run */
+        get: operations["getEval"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -521,6 +572,68 @@ export interface components {
         };
         ApprovalAuditListResponse: {
             entries: components["schemas"]["ApprovalAuditEntry"][];
+        };
+        RunEvalRequest: {
+            suite_name: string;
+            suite_path?: string;
+            /** @enum {string} */
+            mode?: "replay" | "live";
+            models?: string[];
+        };
+        EvalGraderOutcome: {
+            type: string;
+            passed: boolean;
+            /** Format: double */
+            score: number;
+            reason?: string;
+        };
+        EvalModelSummary: {
+            model: string;
+            mode: string;
+            /** Format: int64 */
+            passed: number;
+            /** Format: int64 */
+            total: number;
+            /** Format: double */
+            tool_accuracy: number;
+            /** Format: double */
+            schema_validity: number;
+            /** Format: double */
+            p50_ttft_ms: number;
+            /** Format: double */
+            avg_tok_per_sec: number;
+            /** Format: double */
+            total_cost_usd: number;
+        };
+        EvalCaseResult: {
+            cassette_sha256: string;
+            cassette_name: string;
+            model: string;
+            passed: boolean;
+            scores: components["schemas"]["EvalGraderOutcome"][];
+            diff?: string;
+        };
+        EvalRunSummary: {
+            eval_run_id: string;
+            suite_name: string;
+            mode: string;
+            models: string[];
+            /** Format: int64 */
+            created_at_ns: number;
+            summary_rows: components["schemas"]["EvalModelSummary"][];
+        };
+        EvalRunListResponse: {
+            runs: components["schemas"]["EvalRunSummary"][];
+        };
+        EvalRunDetail: {
+            eval_run_id: string;
+            suite_name: string;
+            mode: string;
+            models: string[];
+            /** Format: int64 */
+            created_at_ns: number;
+            summary_rows: components["schemas"]["EvalModelSummary"][];
+            results: components["schemas"]["EvalCaseResult"][];
         };
     };
     responses: never;
@@ -1056,6 +1169,99 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApprovalAuditListResponse"];
+                };
+            };
+        };
+    };
+    listEvals: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Eval runs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunListResponse"];
+                };
+            };
+        };
+    };
+    runEval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunEvalRequest"];
+            };
+        };
+        responses: {
+            /** @description Eval run completed */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunDetail"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Eval error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getEval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                eval_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Eval run detail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunDetail"];
+                };
+            };
+            /** @description Eval run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

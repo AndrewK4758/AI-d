@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "runtime",
     srcs = [
+        "a2a.go",
         "compaction.go",
         "gateway_llm.go",
         "manager.go",
@@ -19,11 +20,14 @@ go_library(
         "//backend/internal/runtime/sandbox",
         "//backend/internal/runtime/tools",
         "//backend/internal/store",
+        "@com_github_a2aproject_a2a_go_v2//a2a",
+        "@com_github_a2aproject_a2a_go_v2//a2asrv",
         "@org_golang_google_adk_v2//agent",
         "@org_golang_google_adk_v2//agent/llmagent",
         "@org_golang_google_adk_v2//model",
         "@org_golang_google_adk_v2//plugin",
         "@org_golang_google_adk_v2//runner",
+        "@org_golang_google_adk_v2//server/adka2a/v2:adka2a",
         "@org_golang_google_adk_v2//session",
         "@org_golang_google_adk_v2//session/compaction",
         "@org_golang_google_adk_v2//tool",
@@ -34,6 +38,7 @@ go_library(
 go_test(
     name = "runtime_test",
     srcs = [
+        "a2a_test.go",
         "m3_acceptance_test.go",
         "manager_test.go",
     ],
@@ -44,6 +49,7 @@ go_test(
         "//backend/internal/runtime/policy",
         "//backend/internal/store",
         "//backend/internal/store/sqlite",
+        "@com_github_a2aproject_a2a_go_v2//a2a",
         "@com_github_modelcontextprotocol_go_sdk//mcp",
         "@org_golang_google_adk_v2//artifact",
         "@org_golang_google_adk_v2//memory",

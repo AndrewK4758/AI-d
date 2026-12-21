@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "aidclient",
+    srcs = ["client.go"],
+    importpath = "github.com/ak/aid/backend/pkg/aidclient",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "aidclient_test",
+    srcs = ["client_test.go"],
+    deps = [":aidclient"],
+)

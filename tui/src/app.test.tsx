@@ -5,6 +5,7 @@ import React from "react";
 import { EventCoalescer } from "./client/coalescer.js";
 import type {
   ApprovalRequest,
+  EvalRunDetail,
   HealthResponse,
   ProxyTrace,
   ProxyTraceDetail,
@@ -103,16 +104,61 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
     const replayed: string[] = [];
     const selected: string[] = [];
 
+    const runCalls: Array<[string, string]> = [];
+    const evalDetail: EvalRunDetail = {
+      eval_run_id: "eval_99",
+      suite_name: "tool-repair-v1",
+      mode: "replay",
+      models: ["local-gpu/qwen3", "cloud-fast/gemini"],
+      created_at_ns: 1000,
+      summary_rows: [
+        {
+          model: "local-gpu/qwen3",
+          mode: "live",
+          passed: 3,
+          total: 4,
+          tool_accuracy: 0.75,
+          schema_validity: 1.0,
+          p50_ttft_ms: 195,
+          avg_tok_per_sec: 53.4,
+          total_cost_usd: 0,
+        },
+        {
+          model: "cloud-fast/gemini",
+          mode: "live",
+          passed: 4,
+          total: 4,
+          tool_accuracy: 1.0,
+          schema_validity: 1.0,
+          p50_ttft_ms: 310,
+          avg_tok_per_sec: 142.0,
+          total_cost_usd: 0.04,
+        },
+      ],
+      results: [
+        {
+          cassette_sha256: "abc",
+          cassette_name: "xml-tool-repair.jsonl",
+          model: "local-gpu/qwen3",
+          passed: false,
+          scores: [{ type: "tool_call_match", passed: false, score: 0, reason: "arg mismatch" }],
+          diff: "tool_call_match: arg mismatch",
+        },
+      ],
+    };
+
     const inst = render(
       React.createElement(App, {
         health: sampleHealth,
         sessions: sampleSessions,
         traces: sampleTraces,
         selectedTraceDetail: sampleDetail,
+        activeEvalDetail: evalDetail,
         socketPath: sampleHealth.control_socket,
         onSelectTrace: (id) => selected.push(id),
         onSaveCassette: (id) => saved.push(id),
         onReplayTrace: (tr) => replayed.push(tr.trace_id),
+        onRunEval: (s, m) => runCalls.push([s, m]),
       }),
     );
     try {
@@ -145,6 +191,20 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       await new Promise((r) => setTimeout(r, 20));
       const frame3 = inst.lastFrame() ?? "";
       assert.match(frame3, /Eval & Cassette Runner/);
+      assert.match(frame3, /local-gpu\/qwen3/);
+      assert.match(frame3, /cloud-fast\/gemini/);
+
+      inst.stdin.write("f");
+      await new Promise((r) => setTimeout(r, 20));
+      const filtered = inst.lastFrame() ?? "";
+      assert.match(filtered, /FILTER: FAILING/);
+      assert.doesNotMatch(filtered, /cloud-fast\/gemini/);
+
+      inst.stdin.write("\r");
+      inst.stdin.write("R");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /arg mismatch/);
+      assert.deepEqual(runCalls, [["tool-repair-v1", "replay"]]);
     } finally {
       inst.unmount();
     }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ak/aid/backend/internal/control/controlapi"
+	"github.com/ak/aid/backend/internal/eval"
 	"github.com/ak/aid/backend/internal/gateway"
 	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/store"
@@ -26,6 +27,8 @@ type ServerConfig struct {
 	Broker        *EventBroker
 	Gateway       *gateway.Service
 	Runtime       *runtime.Manager
+	Eval          *eval.Engine
+	A2AHandler    http.Handler
 }
 
 type Server struct {
@@ -55,6 +58,10 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	controlapi.HandlerFromMux(s, mux)
 	mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
+	if s.cfg.A2AHandler != nil {
+		mux.Handle("/.well-known/agent-card.json", s.cfg.A2AHandler)
+		mux.Handle("/a2a", s.cfg.A2AHandler)
+	}
 	return mux
 }
 
@@ -222,6 +229,153 @@ func (s *Server) ListApprovalAudit(w http.ResponseWriter, r *http.Request, param
 		})
 	}
 	writeJSON(w, http.StatusOK, controlapi.ApprovalAuditListResponse{Entries: entries})
+}
+
+func (s *Server) ListEvals(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Eval == nil {
+		writeJSON(w, http.StatusOK, controlapi.EvalRunListResponse{Runs: []controlapi.EvalRunSummary{}})
+		return
+	}
+	recs, err := s.cfg.Eval.ListRuns(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	runs := make([]controlapi.EvalRunSummary, 0, len(recs))
+	for _, rec := range recs {
+		var models []string
+		var rows []eval.ModelSummary
+		_ = json.Unmarshal([]byte(rec.ModelsJSON), &models)
+		_ = json.Unmarshal([]byte(rec.SummaryJSON), &rows)
+		if models == nil {
+			models = []string{}
+		}
+		runs = append(runs, controlapi.EvalRunSummary{
+			EvalRunId:   rec.EvalRunID,
+			SuiteName:   rec.SuiteName,
+			Mode:        rec.Mode,
+			Models:      models,
+			CreatedAtNs: rec.CreatedAtNS,
+			SummaryRows: evalSummariesToAPI(rows),
+		})
+	}
+	writeJSON(w, http.StatusOK, controlapi.EvalRunListResponse{Runs: runs})
+}
+
+func (s *Server) RunEval(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Eval == nil {
+		writeError(w, http.StatusServiceUnavailable, "eval_unavailable", "Eval engine is not attached")
+		return
+	}
+	var req controlapi.RunEvalRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.SuiteName) == "" && strings.TrimSpace(derefStr(req.SuitePath)) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "suite_name or suite_path is required")
+		return
+	}
+	mode := ""
+	if req.Mode != nil {
+		mode = string(*req.Mode)
+	}
+	var models []string
+	if req.Models != nil {
+		models = *req.Models
+	}
+	rep, err := s.cfg.Eval.RunSuite(r.Context(), eval.RunSuiteRequest{
+		SuiteName: req.SuiteName,
+		SuitePath: derefStr(req.SuitePath),
+		Mode:      mode,
+		Models:    models,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "eval_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, evalReportToAPI(rep))
+}
+
+func (s *Server) GetEval(w http.ResponseWriter, r *http.Request, evalRunId string) {
+	if s.cfg.Eval == nil {
+		writeError(w, http.StatusServiceUnavailable, "eval_unavailable", "Eval engine is not attached")
+		return
+	}
+	rep, err := s.cfg.Eval.GetRun(r.Context(), evalRunId)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "eval_not_found", fmt.Sprintf("eval run %q not found", evalRunId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, evalReportToAPI(rep))
+}
+
+func evalSummariesToAPI(rows []eval.ModelSummary) []controlapi.EvalModelSummary {
+	out := make([]controlapi.EvalModelSummary, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, controlapi.EvalModelSummary{
+			Model:          r.Model,
+			Mode:           r.Mode,
+			Passed:         r.Passed,
+			Total:          r.Total,
+			ToolAccuracy:   r.ToolAccuracy,
+			SchemaValidity: r.SchemaValidity,
+			P50TtftMs:      r.P50TTFTMS,
+			AvgTokPerSec:   r.AvgTokPerSec,
+			TotalCostUsd:   r.TotalCostUSD,
+		})
+	}
+	return out
+}
+
+func evalReportToAPI(rep *eval.RunReport) controlapi.EvalRunDetail {
+	models := rep.Models
+	if models == nil {
+		models = []string{}
+	}
+	results := make([]controlapi.EvalCaseResult, 0, len(rep.Results))
+	for _, cr := range rep.Results {
+		scores := make([]controlapi.EvalGraderOutcome, 0, len(cr.Scores))
+		for _, sc := range cr.Scores {
+			var reasonPtr *string
+			if sc.Reason != "" {
+				v := sc.Reason
+				reasonPtr = &v
+			}
+			scores = append(scores, controlapi.EvalGraderOutcome{
+				Type:   sc.Type,
+				Passed: sc.Passed,
+				Score:  sc.Score,
+				Reason: reasonPtr,
+			})
+		}
+		var diffPtr *string
+		if cr.Diff != "" {
+			v := cr.Diff
+			diffPtr = &v
+		}
+		results = append(results, controlapi.EvalCaseResult{
+			CassetteSha256: cr.CassetteSHA256,
+			CassetteName:   cr.CassetteName,
+			Model:          cr.Model,
+			Passed:         cr.Passed,
+			Scores:         scores,
+			Diff:           diffPtr,
+		})
+	}
+	return controlapi.EvalRunDetail{
+		EvalRunId:   rep.EvalRunID,
+		SuiteName:   rep.SuiteName,
+		Mode:        rep.Mode,
+		Models:      models,
+		CreatedAtNs: rep.CreatedAtNS,
+		SummaryRows: evalSummariesToAPI(rep.SummaryRows),
+		Results:     results,
+	}
 }
 
 func (s *Server) ListLanes(w http.ResponseWriter, _ *http.Request) {

@@ -8,9 +8,11 @@ go_library(
     deps = [
         "//backend/internal/config",
         "//backend/internal/control",
+        "//backend/internal/eval",
         "//backend/internal/gateway",
         "//backend/internal/runtime",
         "//backend/internal/store/sqlite",
+        "//backend/pkg/aidclient",
     ],
 )
 

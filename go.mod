@@ -3,6 +3,7 @@ module github.com/ak/aid
 go 1.27.5
 
 require (
+	github.com/a2aproject/a2a-go/v2 v2.9.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/oapi-codegen/oapi-codegen/v2 v2.9.0
 	github.com/oapi-codegen/runtime v1.10.0

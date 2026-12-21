@@ -252,4 +252,16 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 		t.Fatalf("GET /v1/approvals/audit: resp=%v err=%v", audResp, err)
 	}
 	_ = audResp.Body.Close()
+
+	// 9. GET /v1/evals returns empty slice and GET /v1/evals/missing returns 503 when eval engine unattached
+	evResp, err := client.Get("http://unix/v1/evals")
+	if err != nil || evResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/evals: resp=%v err=%v", evResp, err)
+	}
+	_ = evResp.Body.Close()
+	evMissing, err := client.Get("http://unix/v1/evals/missing")
+	if err != nil || evMissing.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /v1/evals/missing: resp=%v err=%v", evMissing, err)
+	}
+	_ = evMissing.Body.Close()
 }

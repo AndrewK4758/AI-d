@@ -265,6 +265,24 @@ func (e RunDetailStatus) Valid() bool {
 	}
 }
 
+// Defines values for RunEvalRequestMode.
+const (
+	RunEvalRequestModeLive   RunEvalRequestMode = "live"
+	RunEvalRequestModeReplay RunEvalRequestMode = "replay"
+)
+
+// Valid indicates whether the value is a known member of the RunEvalRequestMode enum.
+func (e RunEvalRequestMode) Valid() bool {
+	switch e {
+	case RunEvalRequestModeLive:
+		return true
+	case RunEvalRequestModeReplay:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RunSummaryStatus.
 const (
 	RunSummaryStatusCancelled       RunSummaryStatus = "cancelled"
@@ -401,6 +419,63 @@ type CreateSessionRequest struct {
 type ErrorResponse struct {
 	Error   string `json:"error"`
 	Message string `json:"message"`
+}
+
+// EvalCaseResult defines model for EvalCaseResult.
+type EvalCaseResult struct {
+	CassetteName   string              `json:"cassette_name"`
+	CassetteSha256 string              `json:"cassette_sha256"`
+	Diff           *string             `json:"diff,omitempty"`
+	Model          string              `json:"model"`
+	Passed         bool                `json:"passed"`
+	Scores         []EvalGraderOutcome `json:"scores"`
+}
+
+// EvalGraderOutcome defines model for EvalGraderOutcome.
+type EvalGraderOutcome struct {
+	Passed bool    `json:"passed"`
+	Reason *string `json:"reason,omitempty"`
+	Score  float64 `json:"score"`
+	Type   string  `json:"type"`
+}
+
+// EvalModelSummary defines model for EvalModelSummary.
+type EvalModelSummary struct {
+	AvgTokPerSec   float64 `json:"avg_tok_per_sec"`
+	Mode           string  `json:"mode"`
+	Model          string  `json:"model"`
+	P50TtftMs      float64 `json:"p50_ttft_ms"`
+	Passed         int64   `json:"passed"`
+	SchemaValidity float64 `json:"schema_validity"`
+	ToolAccuracy   float64 `json:"tool_accuracy"`
+	Total          int64   `json:"total"`
+	TotalCostUsd   float64 `json:"total_cost_usd"`
+}
+
+// EvalRunDetail defines model for EvalRunDetail.
+type EvalRunDetail struct {
+	CreatedAtNs int64              `json:"created_at_ns"`
+	EvalRunId   string             `json:"eval_run_id"`
+	Mode        string             `json:"mode"`
+	Models      []string           `json:"models"`
+	Results     []EvalCaseResult   `json:"results"`
+	SuiteName   string             `json:"suite_name"`
+	SummaryRows []EvalModelSummary `json:"summary_rows"`
+}
+
+// EvalRunListResponse defines model for EvalRunListResponse.
+type EvalRunListResponse struct {
+	Runs []EvalRunSummary `json:"runs"`
+}
+
+// EvalRunSummary defines model for EvalRunSummary.
+type EvalRunSummary struct {
+	CreatedAtNs int64              `json:"created_at_ns"`
+	EvalRunId   string             `json:"eval_run_id"`
+	Mode        string             `json:"mode"`
+	Models      []string           `json:"models"`
+	SuiteName   string             `json:"suite_name"`
+	SummaryRows []EvalModelSummary `json:"summary_rows"`
 }
 
 // EventEnvelope defines model for EventEnvelope.
@@ -540,6 +615,17 @@ type RunDetail struct {
 // RunDetailStatus defines model for RunDetail.Status.
 type RunDetailStatus string
 
+// RunEvalRequest defines model for RunEvalRequest.
+type RunEvalRequest struct {
+	Mode      *RunEvalRequestMode `json:"mode,omitempty"`
+	Models    *[]string           `json:"models,omitempty"`
+	SuiteName string              `json:"suite_name"`
+	SuitePath *string             `json:"suite_path,omitempty"`
+}
+
+// RunEvalRequestMode defines model for RunEvalRequest.Mode.
+type RunEvalRequestMode string
+
 // RunSummary defines model for RunSummary.
 type RunSummary struct {
 	CreatedAtNs  int64            `json:"created_at_ns"`
@@ -613,6 +699,9 @@ type SaveCassetteJSONRequestBody = SaveCassetteRequest
 // ReplayCassetteJSONRequestBody defines body for ReplayCassette for application/json ContentType.
 type ReplayCassetteJSONRequestBody = ReplayCassetteRequest
 
+// RunEvalJSONRequestBody defines body for RunEval for application/json ContentType.
+type RunEvalJSONRequestBody = RunEvalRequest
+
 // StartRunJSONRequestBody defines body for StartRun for application/json ContentType.
 type StartRunJSONRequestBody = StartRunRequest
 
@@ -648,6 +737,15 @@ type ServerInterface interface {
 	// ReplayCassette Replay a cassette offline through the repair FSM or live against a target model
 	// (POST /v1/cassettes/{cassette_sha256}/replay)
 	ReplayCassette(w http.ResponseWriter, r *http.Request, cassetteSha256 string)
+	// ListEvals List persisted eval runs newest-first
+	// (GET /v1/evals)
+	ListEvals(w http.ResponseWriter, r *http.Request)
+	// RunEval Run an offline cassette replay or live multi-model eval matrix
+	// (POST /v1/evals/run)
+	RunEval(w http.ResponseWriter, r *http.Request)
+	// GetEval Fetch summary rows and per-case results for an eval run
+	// (GET /v1/evals/{eval_run_id})
+	GetEval(w http.ResponseWriter, r *http.Request, evalRunId string)
 	// ListLanes List configured inference lanes and live health
 	// (GET /v1/lanes)
 	ListLanes(w http.ResponseWriter, r *http.Request)
@@ -851,6 +949,60 @@ func (siw *ServerInterfaceWrapper) ReplayCassette(w http.ResponseWriter, r *http
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ReplayCassette(w, r, cassetteSha256)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListEvals operation middleware
+func (siw *ServerInterfaceWrapper) ListEvals(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListEvals(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// RunEval operation middleware
+func (siw *ServerInterfaceWrapper) RunEval(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.RunEval(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetEval operation middleware
+func (siw *ServerInterfaceWrapper) GetEval(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "eval_run_id" -------------
+	var evalRunId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "eval_run_id", r.PathValue("eval_run_id"), &evalRunId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "eval_run_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetEval(w, r, evalRunId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1229,6 +1381,9 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/sessions/{session_id}/fork", wrapper.ForkSession)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/budgets", wrapper.GetBudgets)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/approvals/audit", wrapper.ListApprovalAudit)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/evals", wrapper.ListEvals)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/evals/run", wrapper.RunEval)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/evals/{eval_run_id}", wrapper.GetEval)
 
 	return m
 }

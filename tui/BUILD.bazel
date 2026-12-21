@@ -8,6 +8,7 @@ npm_link_all_packages(name = "node_modules")
 js_library(
     name = "pkg_json",
     srcs = ["package.json"],
+    visibility = ["//dist:__pkg__"],
 )
 
 write_source_files(
@@ -33,6 +34,7 @@ ts_project(
     source_map = True,
     transpiler = "tsc",
     tsconfig = ":tsconfig.json",
+    visibility = ["//dist:__pkg__"],
     deps = [
         ":node_modules/@types/node",
         ":node_modules/@types/react",

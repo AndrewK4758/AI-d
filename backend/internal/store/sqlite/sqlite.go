@@ -818,6 +818,111 @@ func (s *DB) QueryBudgetUsage(ctx context.Context, sessionID string, sinceDayNS,
 	return sum, nil
 }
 
+func (s *DB) RecordEvalRun(ctx context.Context, rec store.EvalRunRecord) error {
+	if strings.TrimSpace(rec.EvalRunID) == "" {
+		return errors.New("eval_run_id is required")
+	}
+	if rec.ModelsJSON == "" {
+		rec.ModelsJSON = "[]"
+	}
+	if rec.SummaryJSON == "" {
+		rec.SummaryJSON = "[]"
+	}
+	if rec.CreatedAtNS == 0 {
+		rec.CreatedAtNS = time.Now().UnixNano()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO eval_runs (eval_run_id, suite_name, mode, models_json, summary_json, created_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		rec.EvalRunID, rec.SuiteName, rec.Mode, rec.ModelsJSON, rec.SummaryJSON, rec.CreatedAtNS,
+	)
+	if err != nil {
+		return fmt.Errorf("insert eval_run: %w", err)
+	}
+	return nil
+}
+
+func (s *DB) RecordEvalResult(ctx context.Context, rec store.EvalResultRecord) error {
+	passed := 0
+	if rec.Passed {
+		passed = 1
+	}
+	if rec.ScoresJSON == "" {
+		rec.ScoresJSON = "{}"
+	}
+	if rec.DiffJSON == "" {
+		rec.DiffJSON = "{}"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO eval_results (eval_run_id, cassette_sha256, model, passed, scores_json, diff_json)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		rec.EvalRunID, rec.CassetteSHA256, rec.Model, passed, rec.ScoresJSON, rec.DiffJSON,
+	)
+	if err != nil {
+		return fmt.Errorf("insert eval_result: %w", err)
+	}
+	return nil
+}
+
+func (s *DB) GetEvalRun(ctx context.Context, evalRunID string) (store.EvalRunRecord, error) {
+	var rec store.EvalRunRecord
+	err := s.db.QueryRowContext(ctx, `
+		SELECT eval_run_id, suite_name, mode, models_json, summary_json, created_at_ns
+		FROM eval_runs WHERE eval_run_id = ?`, evalRunID).Scan(
+		&rec.EvalRunID, &rec.SuiteName, &rec.Mode, &rec.ModelsJSON, &rec.SummaryJSON, &rec.CreatedAtNS,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.EvalRunRecord{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.EvalRunRecord{}, fmt.Errorf("get eval_run: %w", err)
+	}
+	return rec, nil
+}
+
+func (s *DB) ListEvalRuns(ctx context.Context, limit int) ([]store.EvalRunRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT eval_run_id, suite_name, mode, models_json, summary_json, created_at_ns
+		FROM eval_runs ORDER BY created_at_ns DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list eval_runs: %w", err)
+	}
+	defer rows.Close()
+	out := make([]store.EvalRunRecord, 0)
+	for rows.Next() {
+		var rec store.EvalRunRecord
+		if err := rows.Scan(&rec.EvalRunID, &rec.SuiteName, &rec.Mode, &rec.ModelsJSON, &rec.SummaryJSON, &rec.CreatedAtNS); err != nil {
+			return nil, fmt.Errorf("scan eval_run: %w", err)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *DB) ListEvalResults(ctx context.Context, evalRunID string) ([]store.EvalResultRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT result_id, eval_run_id, cassette_sha256, model, passed, scores_json, diff_json
+		FROM eval_results WHERE eval_run_id = ? ORDER BY result_id ASC`, evalRunID)
+	if err != nil {
+		return nil, fmt.Errorf("list eval_results: %w", err)
+	}
+	defer rows.Close()
+	out := make([]store.EvalResultRecord, 0)
+	for rows.Next() {
+		var rec store.EvalResultRecord
+		var passed int
+		if err := rows.Scan(&rec.ResultID, &rec.EvalRunID, &rec.CassetteSHA256, &rec.Model, &passed, &rec.ScoresJSON, &rec.DiffJSON); err != nil {
+			return nil, fmt.Errorf("scan eval_result: %w", err)
+		}
+		rec.Passed = passed != 0
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
 func encodeFloat32s(v []float32) []byte {
 	b := make([]byte, len(v)*4)
 	for i, f := range v {

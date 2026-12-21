@@ -11,19 +11,22 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/control"
+	"github.com/ak/aid/backend/internal/eval"
 	"github.com/ak/aid/backend/internal/gateway"
 	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/store/sqlite"
+	"github.com/ak/aid/backend/pkg/aidclient"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: aidd <serve|status|doctor|version> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: aidd <serve|status|doctor|run|eval|version> [flags]")
 		os.Exit(2)
 	}
 
@@ -37,10 +40,14 @@ func main() {
 		err = cmdStatus(args)
 	case "doctor":
 		err = cmdDoctor(args)
+	case "run":
+		err = cmdRun(args)
+	case "eval":
+		err = cmdEval(args)
 	case "version":
 		fmt.Printf("aidd %s\n", control.Version)
 	default:
-		err = fmt.Errorf("unknown subcommand %q (expected serve, status, doctor, or version)", sub)
+		err = fmt.Errorf("unknown subcommand %q (expected serve, status, doctor, run, eval, or version)", sub)
 	}
 
 	if err != nil {
@@ -91,6 +98,13 @@ func defaultArtifactsDir() string {
 	return filepath.Join(defaultDataDir(), "artifacts")
 }
 
+func defaultSuitesDir() string {
+	if v := os.Getenv("AID_SUITES_DIR"); v != "" {
+		return v
+	}
+	return filepath.Join("evals", "suites")
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	socketPath := fs.String("socket", defaultSocketPath(), "Unix domain socket path")
@@ -98,8 +112,10 @@ func cmdServe(args []string) error {
 	configPath := fs.String("config", os.Getenv("AID_CONFIG"), "Optional YAML config path")
 	cassettesDir := fs.String("cassettes-dir", defaultCassettesDir(), "Directory for recorded JSONL cassettes")
 	artifactsDir := fs.String("artifacts-dir", defaultArtifactsDir(), "Directory for ADK artifacts")
+	suitesDir := fs.String("suites-dir", defaultSuitesDir(), "Directory for YAML eval suites")
 	sandboxMode := fs.String("sandbox-mode", "", "Override sandbox mode (strict or policy-only)")
 	proxyListen := fs.String("proxy-listen", "", "Override Plane 1 proxy listen address (empty uses config; 'none' disables)")
+	a2aListen := fs.String("a2a-listen", "", "Optional TCP listen address for ADK v2 A2A server")
 	_ = fs.Bool("daemon", false, "Background spawn hint (managed by launcher)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -170,6 +186,18 @@ func cmdServe(args []string) error {
 		return fmt.Errorf("init runtime: %w", err)
 	}
 
+	evalEng := eval.NewEngine(gw, db, gw.Scanner(), broker, *suitesDir, *cassettesDir)
+
+	var a2aHandler http.Handler
+	wsDir, _ := os.Getwd()
+	a2aBaseURL := "http://127.0.0.1:4001"
+	if *a2aListen != "" {
+		a2aBaseURL = "http://" + *a2aListen
+	}
+	if h, _, aErr := rtMgr.A2AHandler(a2aBaseURL, wsDir, ""); aErr == nil {
+		a2aHandler = h
+	}
+
 	boundProxy := cfg.Server.ProxyListen
 	var proxyLn net.Listener
 	var proxyHTTPSrv *http.Server
@@ -183,6 +211,17 @@ func cmdServe(args []string) error {
 		defer func() { _ = proxyLn.Close() }()
 	}
 
+	var a2aLn net.Listener
+	var a2aHTTPSrv *http.Server
+	if *a2aListen != "" && a2aHandler != nil {
+		a2aLn, err = net.Listen("tcp", *a2aListen)
+		if err != nil {
+			return fmt.Errorf("listen a2a %s: %w", *a2aListen, err)
+		}
+		a2aHTTPSrv = &http.Server{Handler: a2aHandler}
+		defer func() { _ = a2aLn.Close() }()
+	}
+
 	srv := control.NewServer(control.ServerConfig{
 		ProxyListen:   boundProxy,
 		ControlSocket: *socketPath,
@@ -190,10 +229,12 @@ func cmdServe(args []string) error {
 		Broker:        broker,
 		Gateway:       gw,
 		Runtime:       rtMgr,
+		Eval:          evalEng,
+		A2AHandler:    a2aHandler,
 	})
 	ctrlHTTPSrv := &http.Server{Handler: srv.Handler()}
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		if err := ctrlHTTPSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("control server: %w", err)
@@ -206,6 +247,13 @@ func cmdServe(args []string) error {
 			}
 		}()
 	}
+	if a2aHTTPSrv != nil {
+		go func() {
+			if err := a2aHTTPSrv.Serve(a2aLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("a2a server: %w", err)
+			}
+		}()
+	}
 
 	select {
 	case err := <-errCh:
@@ -215,10 +263,16 @@ func cmdServe(args []string) error {
 		if proxyHTTPSrv != nil {
 			_ = proxyHTTPSrv.Shutdown(shutdownCtx)
 		}
+		if a2aHTTPSrv != nil {
+			_ = a2aHTTPSrv.Shutdown(shutdownCtx)
+		}
 		return err
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if a2aHTTPSrv != nil {
+			_ = a2aHTTPSrv.Shutdown(shutdownCtx)
+		}
 		if proxyHTTPSrv != nil {
 			if err := proxyHTTPSrv.Shutdown(shutdownCtx); err != nil {
 				return fmt.Errorf("graceful proxy shutdown: %w", err)
@@ -341,4 +395,119 @@ func cmdDoctor(args []string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(rep)
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	socketPath := fs.String("socket", defaultSocketPath(), "Unix domain socket path")
+	model := fs.String("model", "", "Model alias override")
+	workspace := fs.String("workspace", "", "Workspace root (defaults to cwd)")
+	sessionID := fs.String("session", "", "Existing session ID to continue")
+	jsonOut := fs.Bool("json", false, "Emit JSON result")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if prompt == "" {
+		return errors.New("usage: aidd run [flags] <prompt>")
+	}
+	ws := *workspace
+	if ws == "" {
+		ws, _ = os.Getwd()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	client := aidclient.NewUnixClient(*socketPath)
+	started, err := client.StartRun(ctx, aidclient.StartRunRequest{
+		SessionID:     *sessionID,
+		Prompt:        prompt,
+		WorkspaceRoot: ws,
+		Model:         *model,
+	})
+	if err != nil {
+		return err
+	}
+	for {
+		det, err := client.GetRun(ctx, started.RunID)
+		if err != nil {
+			return err
+		}
+		switch det.Status {
+		case "completed", "failed", "cancelled":
+			if *jsonOut {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(det)
+			}
+			if det.Status == "failed" {
+				return fmt.Errorf("run %s failed: %s", det.RunID, det.Error)
+			}
+			fmt.Println(det.ResponseText)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func cmdEval(args []string) error {
+	if len(args) > 0 && args[0] == "run" {
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
+	socketPath := fs.String("socket", defaultSocketPath(), "Unix domain socket path")
+	suite := fs.String("suite", "tool-repair-v1", "Eval suite name")
+	suitePath := fs.String("suite-path", "", "Optional explicit YAML suite path")
+	mode := fs.String("mode", "replay", "Eval mode (replay or live)")
+	modelsRaw := fs.String("models", "", "Comma-separated model targets for live mode")
+	jsonOut := fs.Bool("json", false, "Emit JSON report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var models []string
+	if strings.TrimSpace(*modelsRaw) != "" {
+		for _, m := range strings.Split(*modelsRaw, ",") {
+			if t := strings.TrimSpace(m); t != "" {
+				models = append(models, t)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	client := aidclient.NewUnixClient(*socketPath)
+	rep, err := client.RunEval(ctx, aidclient.RunEvalRequest{
+		SuiteName: *suite,
+		SuitePath: *suitePath,
+		Mode:      *mode,
+		Models:    models,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	fmt.Printf("Eval %v (suite=%v mode=%v)\n", rep["eval_run_id"], rep["suite_name"], rep["mode"])
+	if rows, ok := rep["summary_rows"].([]any); ok {
+		for _, raw := range rows {
+			if m, ok := raw.(map[string]any); ok {
+				fmt.Printf("  %-24v %v/%v tool=%.1f%% schema=%.0f%% ttft=%.1fms cost=$%.2f\n",
+					m["model"], m["passed"], m["total"],
+					asFloat(m["tool_accuracy"])*100, asFloat(m["schema_validity"])*100,
+					asFloat(m["p50_ttft_ms"]), asFloat(m["total_cost_usd"]),
+				)
+			}
+		}
+	}
+	return nil
+}
+
+func asFloat(v any) float64 {
+	f, _ := v.(float64)
+	return f
 }

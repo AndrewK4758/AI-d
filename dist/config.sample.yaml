@@ -1,0 +1,62 @@
+server:
+  proxy_listen: "127.0.0.1:4000"
+  cassettes_dir: ""
+
+guardrails:
+  secret_mode: "redact"
+  reversible_memory_map: true
+  max_repair_buffer_bytes: 262144
+  tag_lookahead_bytes: 32
+  retry_on_malformed_tool: true
+
+sandbox:
+  mode: "strict"
+  bwrap_path: "/usr/bin/bwrap"
+  allow_network: false
+
+policy:
+  rules:
+    - tool_pattern: "fs_read"
+      tier: "read_only"
+      action: "allow"
+    - tool_pattern: "fs_edit"
+      tier: "workspace_write"
+      action: "ask_user"
+    - tool_pattern: "shell_exec"
+      tier: "exec_shell"
+      action: "ask_user"
+
+mcp_servers: []
+
+lanes:
+  local-gpu:
+    driver: "llamacpp"
+    base_url: "http://127.0.0.1:11434"
+    max_concurrent: 1
+    queue_timeout: "45s"
+    sticky_model_window: "90s"
+    switch_cooldown: "8s"
+    cache_prompt: true
+    slot_affinity: true
+    slot_count: 4
+    circuit_breaker:
+      failure_threshold: 3
+      open_duration: "30s"
+      half_open_max_probes: 1
+    retries:
+      max_attempts: 2
+      backoff_base: "250ms"
+
+routes:
+  - alias: "default-code"
+    match:
+      requires_tools: true
+      max_context_tokens: 32768
+    primary: "local-gpu/qwen3-coder-30b"
+
+budgets:
+  per_session_usd: 2.00
+  daily_usd: 15.00
+  monthly_usd: 120.00
+  per_session_max_tokens: 500000
+  on_exceed: "deny_cloud_allow_local"
