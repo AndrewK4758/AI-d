@@ -1,0 +1,5 @@
+filegroup(
+    name = "cassettes",
+    srcs = glob(["cassettes/*.jsonl"]),
+    visibility = ["//visibility:public"],
+)

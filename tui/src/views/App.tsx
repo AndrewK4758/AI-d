@@ -1,17 +1,35 @@
 import { Box, Text, useApp, useInput } from "ink";
 import React, { useState } from "react";
-import type { HealthResponse, Session } from "../client/uds-client.js";
+import type { HealthResponse, ProxyTrace, ProxyTraceDetail, Session } from "../client/uds-client.js";
+import { ProxyInspector } from "./ProxyInspector.js";
 
 export type ViewTab = "agent" | "proxy" | "eval";
 
 export interface AppProps {
   health: HealthResponse;
   sessions: Session[];
+  traces?: ProxyTrace[];
+  selectedTraceDetail?: ProxyTraceDetail | null;
+  statusMessage?: string;
   socketPath: string;
   initialTab?: ViewTab;
+  onSelectTrace?: (traceId: string) => void;
+  onSaveCassette?: (traceId: string) => void;
+  onReplayTrace?: (trace: ProxyTrace) => void;
 }
 
-export function App({ health, sessions, socketPath, initialTab = "agent" }: AppProps): React.ReactElement {
+export function App({
+  health,
+  sessions,
+  traces = [],
+  selectedTraceDetail = null,
+  statusMessage = "",
+  socketPath,
+  initialTab = "agent",
+  onSelectTrace,
+  onSaveCassette,
+  onReplayTrace,
+}: AppProps): React.ReactElement {
   const [tab, setTab] = useState<ViewTab>(initialTab);
   const { exit } = useApp();
 
@@ -70,17 +88,17 @@ export function App({ health, sessions, socketPath, initialTab = "agent" }: AppP
         )}
 
         {tab === "proxy" && (
-          <Box flexDirection="column">
-            <Text bold color="cyan">
-              Live Proxy Inspector (M1 Placeholder)
-            </Text>
-            <Text color="gray">Configured proxy listen: {health.proxy_listen}</Text>
-            {health.lanes.map((lane) => (
-              <Text key={lane.name}>
-                - {lane.name} ({lane.driver}): {lane.state}
-              </Text>
-            ))}
-          </Box>
+          <ProxyInspector
+            proxyListen={health.proxy_listen}
+            lanes={health.lanes}
+            traces={traces}
+            selectedDetail={selectedTraceDetail}
+            statusMessage={statusMessage}
+            isActive={tab === "proxy"}
+            onSelectTrace={onSelectTrace}
+            onSaveCassette={onSaveCassette}
+            onReplay={onReplayTrace}
+          />
         )}
 
         {tab === "eval" && (

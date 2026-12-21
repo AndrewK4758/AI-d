@@ -90,6 +90,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/traces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Plane 1 proxy traces ordered newest-first */
+        get: operations["listTraces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/traces/{trace_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get full scrubbed detail for a single proxy trace */
+        get: operations["getTrace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cassettes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List recorded JSONL cassettes on disk */
+        get: operations["listCassettes"];
+        put?: never;
+        /** Persist a scrubbed proxy trace as a content-addressed JSONL cassette */
+        post: operations["saveCassette"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cassettes/{cassette_sha256}/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Replay a cassette offline through the repair FSM or live against a target model */
+        post: operations["replayCassette"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -192,6 +261,89 @@ export interface components {
         ErrorResponse: {
             error: string;
             message: string;
+        };
+        ProxyTrace: {
+            trace_id: string;
+            session_id?: string;
+            caller_tag: string;
+            /** @enum {string} */
+            mode: "proxy" | "record" | "replay" | "shadow";
+            ingress_dialect: string;
+            egress_dialect: string;
+            lane: string;
+            model_requested: string;
+            model_served: string;
+            prefix_hash: string;
+            /** @enum {string} */
+            kv_prefix_status: "hit" | "miss" | "partial" | "unknown";
+            /** Format: int64 */
+            status_code: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            cached_tokens: number;
+            /** Format: double */
+            ttft_ms: number;
+            /** Format: double */
+            tokens_per_sec: number;
+            /** Format: double */
+            cost_usd: number;
+            repairs: string[];
+            /** Format: int64 */
+            redaction_count: number;
+            /** Format: int64 */
+            fallback_hops: number;
+            cassette_sha256?: string;
+            /** Format: int64 */
+            created_at_ns: number;
+        };
+        ProxyTraceListResponse: {
+            traces: components["schemas"]["ProxyTrace"][];
+        };
+        ProxyTraceDetail: {
+            trace: components["schemas"]["ProxyTrace"];
+            raw_tool_preview: string;
+            repaired_tool_preview: string;
+            request_preview: string;
+            response_preview: string;
+        };
+        CassetteSummary: {
+            cassette_sha256: string;
+            ingress_dialect: string;
+            egress_dialect: string;
+            lane: string;
+            model_served: string;
+            prefix_hash: string;
+            /** Format: int64 */
+            redaction_count: number;
+            /** Format: int64 */
+            chunk_count: number;
+            recorded_at: string;
+        };
+        CassetteListResponse: {
+            cassettes: components["schemas"]["CassetteSummary"][];
+        };
+        SaveCassetteRequest: {
+            trace_id: string;
+        };
+        ReplayCassetteRequest: {
+            target_model?: string;
+            /** @enum {string} */
+            mode?: "replay" | "live";
+        };
+        ReplayResult: {
+            cassette_sha256: string;
+            /** @enum {string} */
+            mode: "replay" | "live";
+            model_served: string;
+            repairs: string[];
+            thinking: string;
+            tool_calls_json: string;
+            text_preview: string;
+            /** Format: double */
+            duration_ms: number;
         };
     };
     responses: never;
@@ -368,6 +520,177 @@ export interface operations {
             };
             /** @description Approval not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listTraces: {
+        parameters: {
+            query?: {
+                limit?: number;
+                caller_tag?: string;
+                lane?: string;
+                repaired_only?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Proxy traces */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyTraceListResponse"];
+                };
+            };
+            /** @description Internal storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getTrace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Proxy trace detail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyTraceDetail"];
+                };
+            };
+            /** @description Trace not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listCassettes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cassette summaries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CassetteListResponse"];
+                };
+            };
+        };
+    };
+    saveCassette: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveCassetteRequest"];
+            };
+        };
+        responses: {
+            /** @description Cassette saved */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CassetteSummary"];
+                };
+            };
+            /** @description Trace not found or buffer expired */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Failed to save cassette */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    replayCassette: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cassette_sha256: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReplayCassetteRequest"];
+            };
+        };
+        responses: {
+            /** @description Replay outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplayResult"];
+                };
+            };
+            /** @description Cassette not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Replay failed */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

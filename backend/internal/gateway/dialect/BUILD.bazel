@@ -1,0 +1,22 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "dialect",
+    srcs = [
+        "anthropic.go",
+        "openai_chat.go",
+        "passthrough.go",
+    ],
+    importpath = "github.com/ak/aid/backend/internal/gateway/dialect",
+    visibility = ["//backend:__subpackages__"],
+    deps = ["//backend/internal/gateway/ir"],
+)
+
+go_test(
+    name = "dialect_test",
+    srcs = ["dialect_test.go"],
+    deps = [
+        ":dialect",
+        "//backend/internal/gateway/ir",
+    ],
+)

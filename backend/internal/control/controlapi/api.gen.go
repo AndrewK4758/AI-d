@@ -6,6 +6,7 @@
 package controlapi
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -56,28 +57,28 @@ func (e ApprovalDecisionResponseStatus) Valid() bool {
 
 // Defines values for ApprovalRequestCapabilityTier.
 const (
-	Destructive    ApprovalRequestCapabilityTier = "destructive"
-	ExecShell      ApprovalRequestCapabilityTier = "exec_shell"
-	Network        ApprovalRequestCapabilityTier = "network"
-	ReadOnly       ApprovalRequestCapabilityTier = "read_only"
-	Unknown        ApprovalRequestCapabilityTier = "unknown"
-	WorkspaceWrite ApprovalRequestCapabilityTier = "workspace_write"
+	ApprovalRequestCapabilityTierDestructive    ApprovalRequestCapabilityTier = "destructive"
+	ApprovalRequestCapabilityTierExecShell      ApprovalRequestCapabilityTier = "exec_shell"
+	ApprovalRequestCapabilityTierNetwork        ApprovalRequestCapabilityTier = "network"
+	ApprovalRequestCapabilityTierReadOnly       ApprovalRequestCapabilityTier = "read_only"
+	ApprovalRequestCapabilityTierUnknown        ApprovalRequestCapabilityTier = "unknown"
+	ApprovalRequestCapabilityTierWorkspaceWrite ApprovalRequestCapabilityTier = "workspace_write"
 )
 
 // Valid indicates whether the value is a known member of the ApprovalRequestCapabilityTier enum.
 func (e ApprovalRequestCapabilityTier) Valid() bool {
 	switch e {
-	case Destructive:
+	case ApprovalRequestCapabilityTierDestructive:
 		return true
-	case ExecShell:
+	case ApprovalRequestCapabilityTierExecShell:
 		return true
-	case Network:
+	case ApprovalRequestCapabilityTierNetwork:
 		return true
-	case ReadOnly:
+	case ApprovalRequestCapabilityTierReadOnly:
 		return true
-	case Unknown:
+	case ApprovalRequestCapabilityTierUnknown:
 		return true
-	case WorkspaceWrite:
+	case ApprovalRequestCapabilityTierWorkspaceWrite:
 		return true
 	default:
 		return false
@@ -153,6 +154,90 @@ func (e LaneSummaryState) Valid() bool {
 	}
 }
 
+// Defines values for ProxyTraceKvPrefixStatus.
+const (
+	ProxyTraceKvPrefixStatusHit     ProxyTraceKvPrefixStatus = "hit"
+	ProxyTraceKvPrefixStatusMiss    ProxyTraceKvPrefixStatus = "miss"
+	ProxyTraceKvPrefixStatusPartial ProxyTraceKvPrefixStatus = "partial"
+	ProxyTraceKvPrefixStatusUnknown ProxyTraceKvPrefixStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the ProxyTraceKvPrefixStatus enum.
+func (e ProxyTraceKvPrefixStatus) Valid() bool {
+	switch e {
+	case ProxyTraceKvPrefixStatusHit:
+		return true
+	case ProxyTraceKvPrefixStatusMiss:
+		return true
+	case ProxyTraceKvPrefixStatusPartial:
+		return true
+	case ProxyTraceKvPrefixStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ProxyTraceMode.
+const (
+	ProxyTraceModeProxy  ProxyTraceMode = "proxy"
+	ProxyTraceModeRecord ProxyTraceMode = "record"
+	ProxyTraceModeReplay ProxyTraceMode = "replay"
+	ProxyTraceModeShadow ProxyTraceMode = "shadow"
+)
+
+// Valid indicates whether the value is a known member of the ProxyTraceMode enum.
+func (e ProxyTraceMode) Valid() bool {
+	switch e {
+	case ProxyTraceModeProxy:
+		return true
+	case ProxyTraceModeRecord:
+		return true
+	case ProxyTraceModeReplay:
+		return true
+	case ProxyTraceModeShadow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ReplayCassetteRequestMode.
+const (
+	ReplayCassetteRequestModeLive   ReplayCassetteRequestMode = "live"
+	ReplayCassetteRequestModeReplay ReplayCassetteRequestMode = "replay"
+)
+
+// Valid indicates whether the value is a known member of the ReplayCassetteRequestMode enum.
+func (e ReplayCassetteRequestMode) Valid() bool {
+	switch e {
+	case ReplayCassetteRequestModeLive:
+		return true
+	case ReplayCassetteRequestModeReplay:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ReplayResultMode.
+const (
+	ReplayResultModeLive   ReplayResultMode = "live"
+	ReplayResultModeReplay ReplayResultMode = "replay"
+)
+
+// Valid indicates whether the value is a known member of the ReplayResultMode enum.
+func (e ReplayResultMode) Valid() bool {
+	switch e {
+	case ReplayResultModeLive:
+		return true
+	case ReplayResultModeReplay:
+		return true
+	default:
+		return false
+	}
+}
+
 // ApprovalDecisionRequest defines model for ApprovalDecisionRequest.
 type ApprovalDecisionRequest struct {
 	Decision ApprovalDecisionRequestDecision `json:"decision"`
@@ -196,6 +281,24 @@ type ApprovalRequestCapabilityTier string
 
 // ApprovalRequestStatus defines model for ApprovalRequest.Status.
 type ApprovalRequestStatus string
+
+// CassetteListResponse defines model for CassetteListResponse.
+type CassetteListResponse struct {
+	Cassettes []CassetteSummary `json:"cassettes"`
+}
+
+// CassetteSummary defines model for CassetteSummary.
+type CassetteSummary struct {
+	CassetteSha256 string `json:"cassette_sha256"`
+	ChunkCount     int64  `json:"chunk_count"`
+	EgressDialect  string `json:"egress_dialect"`
+	IngressDialect string `json:"ingress_dialect"`
+	Lane           string `json:"lane"`
+	ModelServed    string `json:"model_served"`
+	PrefixHash     string `json:"prefix_hash"`
+	RecordedAt     string `json:"recorded_at"`
+	RedactionCount int64  `json:"redaction_count"`
+}
 
 // CreateSessionRequest defines model for CreateSessionRequest.
 type CreateSessionRequest struct {
@@ -256,6 +359,82 @@ type LaneSummary struct {
 // LaneSummaryState defines model for LaneSummary.State.
 type LaneSummaryState string
 
+// ProxyTrace defines model for ProxyTrace.
+type ProxyTrace struct {
+	CachedTokens   int64                    `json:"cached_tokens"`
+	CallerTag      string                   `json:"caller_tag"`
+	CassetteSha256 *string                  `json:"cassette_sha256,omitempty"`
+	CostUsd        float64                  `json:"cost_usd"`
+	CreatedAtNs    int64                    `json:"created_at_ns"`
+	EgressDialect  string                   `json:"egress_dialect"`
+	FallbackHops   int64                    `json:"fallback_hops"`
+	IngressDialect string                   `json:"ingress_dialect"`
+	InputTokens    int64                    `json:"input_tokens"`
+	KvPrefixStatus ProxyTraceKvPrefixStatus `json:"kv_prefix_status"`
+	Lane           string                   `json:"lane"`
+	Mode           ProxyTraceMode           `json:"mode"`
+	ModelRequested string                   `json:"model_requested"`
+	ModelServed    string                   `json:"model_served"`
+	OutputTokens   int64                    `json:"output_tokens"`
+	PrefixHash     string                   `json:"prefix_hash"`
+	RedactionCount int64                    `json:"redaction_count"`
+	Repairs        []string                 `json:"repairs"`
+	SessionId      *string                  `json:"session_id,omitempty"`
+	StatusCode     int64                    `json:"status_code"`
+	TokensPerSec   float64                  `json:"tokens_per_sec"`
+	TraceId        string                   `json:"trace_id"`
+	TtftMs         float64                  `json:"ttft_ms"`
+}
+
+// ProxyTraceKvPrefixStatus defines model for ProxyTrace.KvPrefixStatus.
+type ProxyTraceKvPrefixStatus string
+
+// ProxyTraceMode defines model for ProxyTrace.Mode.
+type ProxyTraceMode string
+
+// ProxyTraceDetail defines model for ProxyTraceDetail.
+type ProxyTraceDetail struct {
+	RawToolPreview      string     `json:"raw_tool_preview"`
+	RepairedToolPreview string     `json:"repaired_tool_preview"`
+	RequestPreview      string     `json:"request_preview"`
+	ResponsePreview     string     `json:"response_preview"`
+	Trace               ProxyTrace `json:"trace"`
+}
+
+// ProxyTraceListResponse defines model for ProxyTraceListResponse.
+type ProxyTraceListResponse struct {
+	Traces []ProxyTrace `json:"traces"`
+}
+
+// ReplayCassetteRequest defines model for ReplayCassetteRequest.
+type ReplayCassetteRequest struct {
+	Mode        *ReplayCassetteRequestMode `json:"mode,omitempty"`
+	TargetModel *string                    `json:"target_model,omitempty"`
+}
+
+// ReplayCassetteRequestMode defines model for ReplayCassetteRequest.Mode.
+type ReplayCassetteRequestMode string
+
+// ReplayResult defines model for ReplayResult.
+type ReplayResult struct {
+	CassetteSha256 string           `json:"cassette_sha256"`
+	DurationMs     float64          `json:"duration_ms"`
+	Mode           ReplayResultMode `json:"mode"`
+	ModelServed    string           `json:"model_served"`
+	Repairs        []string         `json:"repairs"`
+	TextPreview    string           `json:"text_preview"`
+	Thinking       string           `json:"thinking"`
+	ToolCallsJson  string           `json:"tool_calls_json"`
+}
+
+// ReplayResultMode defines model for ReplayResult.Mode.
+type ReplayResultMode string
+
+// SaveCassetteRequest defines model for SaveCassetteRequest.
+type SaveCassetteRequest struct {
+	TraceId string `json:"trace_id"`
+}
+
 // Session defines model for Session.
 type Session struct {
 	AgentName     string  `json:"agent_name"`
@@ -274,8 +453,22 @@ type SessionListResponse struct {
 	Sessions []Session `json:"sessions"`
 }
 
+// ListTracesParams defines parameters for ListTraces.
+type ListTracesParams struct {
+	Limit        *int64  `form:"limit,omitempty" json:"limit,omitempty"`
+	CallerTag    *string `form:"caller_tag,omitempty" json:"caller_tag,omitempty"`
+	Lane         *string `form:"lane,omitempty" json:"lane,omitempty"`
+	RepairedOnly *bool   `form:"repaired_only,omitempty" json:"repaired_only,omitempty"`
+}
+
 // DecideApprovalJSONRequestBody defines body for DecideApproval for application/json ContentType.
 type DecideApprovalJSONRequestBody = ApprovalDecisionRequest
+
+// SaveCassetteJSONRequestBody defines body for SaveCassette for application/json ContentType.
+type SaveCassetteJSONRequestBody = SaveCassetteRequest
+
+// ReplayCassetteJSONRequestBody defines body for ReplayCassette for application/json ContentType.
+type ReplayCassetteJSONRequestBody = ReplayCassetteRequest
 
 // CreateSessionJSONRequestBody defines body for CreateSession for application/json ContentType.
 type CreateSessionJSONRequestBody = CreateSessionRequest
@@ -291,6 +484,15 @@ type ServerInterface interface {
 	// DecideApproval Submit an operator decision for a pending HITL approval
 	// (POST /v1/approvals/{approval_id})
 	DecideApproval(w http.ResponseWriter, r *http.Request, approvalId string)
+	// ListCassettes List recorded JSONL cassettes on disk
+	// (GET /v1/cassettes)
+	ListCassettes(w http.ResponseWriter, r *http.Request)
+	// SaveCassette Persist a scrubbed proxy trace as a content-addressed JSONL cassette
+	// (POST /v1/cassettes)
+	SaveCassette(w http.ResponseWriter, r *http.Request)
+	// ReplayCassette Replay a cassette offline through the repair FSM or live against a target model
+	// (POST /v1/cassettes/{cassette_sha256}/replay)
+	ReplayCassette(w http.ResponseWriter, r *http.Request, cassetteSha256 string)
 	// ListLanes List configured inference lanes and live health
 	// (GET /v1/lanes)
 	ListLanes(w http.ResponseWriter, r *http.Request)
@@ -300,6 +502,12 @@ type ServerInterface interface {
 	// CreateSession Create a new session
 	// (POST /v1/sessions)
 	CreateSession(w http.ResponseWriter, r *http.Request)
+	// ListTraces List Plane 1 proxy traces ordered newest-first
+	// (GET /v1/traces)
+	ListTraces(w http.ResponseWriter, r *http.Request, params ListTracesParams)
+	// GetTrace Get full scrubbed detail for a single proxy trace
+	// (GET /v1/traces/{trace_id})
+	GetTrace(w http.ResponseWriter, r *http.Request, traceId string)
 }
 
 // ServerInterfaceWrapper converts contexts to parameters.
@@ -365,6 +573,60 @@ func (siw *ServerInterfaceWrapper) DecideApproval(w http.ResponseWriter, r *http
 	handler.ServeHTTP(w, r)
 }
 
+// ListCassettes operation middleware
+func (siw *ServerInterfaceWrapper) ListCassettes(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListCassettes(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// SaveCassette operation middleware
+func (siw *ServerInterfaceWrapper) SaveCassette(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.SaveCassette(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ReplayCassette operation middleware
+func (siw *ServerInterfaceWrapper) ReplayCassette(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "cassette_sha256" -------------
+	var cassetteSha256 string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "cassette_sha256", r.PathValue("cassette_sha256"), &cassetteSha256, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cassette_sha256", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ReplayCassette(w, r, cassetteSha256)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ListLanes operation middleware
 func (siw *ServerInterfaceWrapper) ListLanes(w http.ResponseWriter, r *http.Request) {
 
@@ -398,6 +660,104 @@ func (siw *ServerInterfaceWrapper) CreateSession(w http.ResponseWriter, r *http.
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.CreateSession(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListTraces operation middleware
+func (siw *ServerInterfaceWrapper) ListTraces(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListTracesParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", r.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: "int64"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "limit"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "caller_tag" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "caller_tag", r.URL.Query(), &params.CallerTag, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "caller_tag"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "caller_tag", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "lane" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "lane", r.URL.Query(), &params.Lane, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "lane"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "lane", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "repaired_only" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "repaired_only", r.URL.Query(), &params.RepairedOnly, runtime.BindQueryParameterOptions{Type: "boolean", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "repaired_only"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "repaired_only", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListTraces(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetTrace operation middleware
+func (siw *ServerInterfaceWrapper) GetTrace(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "trace_id" -------------
+	var traceId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "trace_id", r.PathValue("trace_id"), &traceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "trace_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetTrace(w, r, traceId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -533,6 +893,11 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/lanes", wrapper.ListLanes)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/approvals", wrapper.ListApprovals)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/approvals/{approval_id}", wrapper.DecideApproval)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/traces", wrapper.ListTraces)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/traces/{trace_id}", wrapper.GetTrace)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/cassettes", wrapper.ListCassettes)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/cassettes", wrapper.SaveCassette)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/cassettes/{cassette_sha256}/replay", wrapper.ReplayCassette)
 
 	return m
 }

@@ -1,0 +1,29 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "gateway",
+    srcs = ["gateway.go"],
+    importpath = "github.com/ak/aid/backend/internal/gateway",
+    visibility = ["//backend:__subpackages__"],
+    deps = [
+        "//backend/internal/config",
+        "//backend/internal/gateway/cassette",
+        "//backend/internal/gateway/dialect",
+        "//backend/internal/gateway/guard",
+        "//backend/internal/gateway/ir",
+        "//backend/internal/gateway/repair",
+        "//backend/internal/gateway/scheduler",
+        "//backend/internal/store",
+    ],
+)
+
+go_test(
+    name = "gateway_test",
+    srcs = ["gateway_test.go"],
+    deps = [
+        ":gateway",
+        "//backend/internal/config",
+        "//backend/internal/store",
+        "//backend/internal/store/sqlite",
+    ],
+)

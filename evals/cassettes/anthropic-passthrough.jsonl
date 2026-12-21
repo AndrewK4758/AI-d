@@ -1,0 +1,6 @@
+{"type":"header","schema_version":1,"cassette_sha256":"eval_anthropic_passthrough","recorded_at":"2026-12-21T22:02:00Z","ingress_dialect":"anthropic_messages","egress_dialect":"anthropic_messages","lane":"cloud-frontier","model_served":"claude-sonnet","prefix_hash":"eval_prefix_3","redaction_manifest":{"rules_hit":[],"count":0}}
+{"type":"request","body":{"model":"claude-sonnet","stream":true,"max_tokens":512,"system":[{"type":"text","text":"Be exact.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"Ping"}]}}
+{"type":"sse_chunk","seq":0,"delta_ms":210,"raw":"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Checking ping\"}}\n\n"}
+{"type":"sse_chunk","seq":1,"delta_ms":15,"raw":"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\n"}
+{"type":"sse_chunk","seq":2,"delta_ms":8,"raw":"data: {\"type\":\"message_stop\"}\n\n"}
+{"type":"repaired_output","repairs_applied":[],"thinking":"Checking ping","text":"pong"}

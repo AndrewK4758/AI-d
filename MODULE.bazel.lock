@@ -659,6 +659,11 @@
           "version": "v1.10.0"
         },
         {
+          "importpath": "go.yaml.in/yaml/v4",
+          "sha256": "d42a0149da4645f3fc9d08f5b4d4302df9234908c48e622c5aeef16c68edebd5",
+          "version": "v4.0.0"
+        },
+        {
           "importpath": "modernc.org/sqlite",
           "sha256": "5cf7829e7f99853166f87a3d69aa2a2e57828dd8ae98352f00fcbab9bed70ad7",
           "version": "v1.64.0"
@@ -722,11 +727,6 @@
           "importpath": "github.com/theory/jsonpath",
           "sha256": "9720b90caafffb1b961abbafc0a40a7558331e19935399e95fbe45de94e20388",
           "version": "v0.12.3"
-        },
-        {
-          "importpath": "go.yaml.in/yaml/v4",
-          "sha256": "d42a0149da4645f3fc9d08f5b4d4302df9234908c48e622c5aeef16c68edebd5",
-          "version": "v4.0.0"
         },
         {
           "importpath": "golang.org/x/mod",

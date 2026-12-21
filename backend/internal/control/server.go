@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ak/aid/backend/internal/control/controlapi"
+	"github.com/ak/aid/backend/internal/gateway"
 	"github.com/ak/aid/backend/internal/store"
 )
 
@@ -22,6 +23,7 @@ type ServerConfig struct {
 	Version       string
 	Store         store.Store
 	Broker        *EventBroker
+	Gateway       *gateway.Service
 }
 
 type Server struct {
@@ -70,7 +72,7 @@ func (s *Server) GetHealthz(w http.ResponseWriter, r *http.Request) {
 		DbSchemaVersion: schemaVer,
 		ProxyListen:     s.cfg.ProxyListen,
 		ControlSocket:   s.cfg.ControlSocket,
-		Lanes:           defaultLanes(),
+		Lanes:           s.currentLanes(),
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -132,7 +134,7 @@ func (s *Server) CreateSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ListLanes(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, controlapi.LaneListResponse{Lanes: defaultLanes()})
+	writeJSON(w, http.StatusOK, controlapi.LaneListResponse{Lanes: s.currentLanes()})
 }
 
 func (s *Server) ListApprovals(w http.ResponseWriter, _ *http.Request) {
@@ -150,6 +152,165 @@ func (s *Server) DecideApproval(w http.ResponseWriter, r *http.Request, approval
 		return
 	}
 	writeError(w, http.StatusNotFound, "approval_not_found", fmt.Sprintf("approval %q not found (HITL broker lands in M2)", approvalId))
+}
+
+func (s *Server) ListTraces(w http.ResponseWriter, r *http.Request, params controlapi.ListTracesParams) {
+	filter := store.TraceFilter{}
+	if params.Limit != nil {
+		filter.Limit = int(*params.Limit)
+	}
+	if params.CallerTag != nil {
+		filter.CallerTag = *params.CallerTag
+	}
+	if params.Lane != nil {
+		filter.Lane = *params.Lane
+	}
+	if params.RepairedOnly != nil {
+		filter.RepairedOnly = *params.RepairedOnly
+	}
+	recs, err := s.cfg.Store.ListProxyTraces(r.Context(), filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	out := make([]controlapi.ProxyTrace, 0, len(recs))
+	for _, rec := range recs {
+		out = append(out, traceToAPI(rec))
+	}
+	writeJSON(w, http.StatusOK, controlapi.ProxyTraceListResponse{Traces: out})
+}
+
+func (s *Server) GetTrace(w http.ResponseWriter, r *http.Request, traceId string) {
+	if s.cfg.Gateway != nil {
+		detail, err := s.cfg.Gateway.GetTraceDetail(r.Context(), traceId)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "trace_not_found", fmt.Sprintf("trace %q not found", traceId))
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, controlapi.ProxyTraceDetail{
+			Trace:               traceToAPI(detail.Trace),
+			RawToolPreview:      detail.RawToolPreview,
+			RepairedToolPreview: detail.RepairedToolPreview,
+			RequestPreview:      detail.RequestPreview,
+			ResponsePreview:     detail.ResponsePreview,
+		})
+		return
+	}
+	rec, err := s.cfg.Store.GetProxyTrace(r.Context(), traceId)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "trace_not_found", fmt.Sprintf("trace %q not found", traceId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, controlapi.ProxyTraceDetail{Trace: traceToAPI(rec)})
+}
+
+func (s *Server) ListCassettes(w http.ResponseWriter, _ *http.Request) {
+	if s.cfg.Gateway == nil {
+		writeJSON(w, http.StatusOK, controlapi.CassetteListResponse{Cassettes: []controlapi.CassetteSummary{}})
+		return
+	}
+	list, err := s.cfg.Gateway.ListCassettes()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "cassette_error", err.Error())
+		return
+	}
+	out := make([]controlapi.CassetteSummary, 0, len(list))
+	for _, c := range list {
+		out = append(out, controlapi.CassetteSummary{
+			CassetteSha256: c.CassetteSHA256,
+			IngressDialect: c.IngressDialect,
+			EgressDialect:  c.EgressDialect,
+			Lane:           c.Lane,
+			ModelServed:    c.ModelServed,
+			PrefixHash:     c.PrefixHash,
+			RedactionCount: c.RedactionCount,
+			ChunkCount:     c.ChunkCount,
+			RecordedAt:     c.RecordedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, controlapi.CassetteListResponse{Cassettes: out})
+}
+
+func (s *Server) SaveCassette(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Gateway == nil {
+		writeError(w, http.StatusNotFound, "gateway_unavailable", "Plane 1 gateway is not attached")
+		return
+	}
+	var req controlapi.SaveCassetteRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	sum, err := s.cfg.Gateway.SaveCassetteFromTrace(r.Context(), req.TraceId)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "trace_not_found", fmt.Sprintf("trace %q not found or buffer expired", req.TraceId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "cassette_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, controlapi.CassetteSummary{
+		CassetteSha256: sum.CassetteSHA256,
+		IngressDialect: sum.IngressDialect,
+		EgressDialect:  sum.EgressDialect,
+		Lane:           sum.Lane,
+		ModelServed:    sum.ModelServed,
+		PrefixHash:     sum.PrefixHash,
+		RedactionCount: sum.RedactionCount,
+		ChunkCount:     sum.ChunkCount,
+		RecordedAt:     sum.RecordedAt,
+	})
+}
+
+func (s *Server) ReplayCassette(w http.ResponseWriter, r *http.Request, cassetteSha256 string) {
+	if s.cfg.Gateway == nil {
+		writeError(w, http.StatusNotFound, "gateway_unavailable", "Plane 1 gateway is not attached")
+		return
+	}
+	var req controlapi.ReplayCassetteRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	targetModel := ""
+	if req.TargetModel != nil {
+		targetModel = *req.TargetModel
+	}
+	mode := "replay"
+	if req.Mode != nil {
+		mode = string(*req.Mode)
+	}
+	out, err := s.cfg.Gateway.ReplayCassette(r.Context(), cassetteSha256, targetModel, mode)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "cassette_not_found", fmt.Sprintf("cassette %q not found", cassetteSha256))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "replay_error", err.Error())
+		return
+	}
+	repairs := out.Repairs
+	if repairs == nil {
+		repairs = []string{}
+	}
+	writeJSON(w, http.StatusOK, controlapi.ReplayResult{
+		CassetteSha256: out.CassetteSHA256,
+		Mode:           controlapi.ReplayResultMode(out.Mode),
+		ModelServed:    out.ModelServed,
+		Repairs:        repairs,
+		Thinking:       out.Thinking,
+		ToolCallsJson:  out.ToolCallsJSON,
+		TextPreview:    out.TextPreview,
+		DurationMs:     out.DurationMS,
+	})
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
@@ -209,12 +370,87 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) currentLanes() []controlapi.LaneSummary {
+	if s.cfg.Gateway == nil {
+		return defaultLanes()
+	}
+	snap := s.cfg.Gateway.LanesSnapshot()
+	out := make([]controlapi.LaneSummary, 0, len(snap))
+	for _, ls := range snap {
+		var am *string
+		if ls.ActiveModel != "" {
+			v := ls.ActiveModel
+			am = &v
+		}
+		out = append(out, controlapi.LaneSummary{
+			Name:           ls.Name,
+			Driver:         ls.Driver,
+			State:          controlapi.LaneSummaryState(ls.State),
+			ActiveModel:    am,
+			ActiveRequests: ls.ActiveRequests,
+			QueuedRequests: ls.QueuedRequests,
+		})
+	}
+	return out
+}
+
 func defaultLanes() []controlapi.LaneSummary {
 	return []controlapi.LaneSummary{
 		{Name: "local-gpu", Driver: "llamacpp", State: controlapi.Unconfigured},
 		{Name: "lan-gpu", Driver: "llamacpp", State: controlapi.Unconfigured},
 		{Name: "cloud-fast", Driver: "gemini", State: controlapi.Unconfigured},
 		{Name: "cloud-frontier", Driver: "anthropic", State: controlapi.Unconfigured},
+	}
+}
+
+func traceToAPI(rec store.ProxyTraceRecord) controlapi.ProxyTrace {
+	var repairs []string
+	_ = json.Unmarshal([]byte(rec.RepairsJSON), &repairs)
+	if repairs == nil {
+		repairs = []string{}
+	}
+	var sesPtr *string
+	if rec.SessionID != "" {
+		v := rec.SessionID
+		sesPtr = &v
+	}
+	var cassPtr *string
+	if rec.CassetteSHA256 != "" {
+		v := rec.CassetteSHA256
+		cassPtr = &v
+	}
+	mode := controlapi.ProxyTraceMode(rec.Mode)
+	if !mode.Valid() {
+		mode = controlapi.ProxyTraceModeProxy
+	}
+	kv := controlapi.ProxyTraceKvPrefixStatus(rec.KVPrefixStatus)
+	if !kv.Valid() {
+		kv = controlapi.ProxyTraceKvPrefixStatusUnknown
+	}
+	return controlapi.ProxyTrace{
+		TraceId:        rec.TraceID,
+		SessionId:      sesPtr,
+		CallerTag:      rec.CallerTag,
+		Mode:           mode,
+		IngressDialect: rec.IngressDialect,
+		EgressDialect:  rec.EgressDialect,
+		Lane:           rec.Lane,
+		ModelRequested: rec.ModelRequested,
+		ModelServed:    rec.ModelServed,
+		PrefixHash:     rec.PrefixHash,
+		KvPrefixStatus: kv,
+		StatusCode:     rec.StatusCode,
+		InputTokens:    rec.InputTokens,
+		OutputTokens:   rec.OutputTokens,
+		CachedTokens:   rec.CachedTokens,
+		TtftMs:         rec.TTFTMS,
+		TokensPerSec:   rec.TokensPerSec,
+		CostUsd:        rec.CostUSD,
+		Repairs:        repairs,
+		RedactionCount: rec.RedactionCount,
+		FallbackHops:   rec.FallbackHops,
+		CassetteSha256: cassPtr,
+		CreatedAtNs:    rec.CreatedAtNS,
 	}
 }
 

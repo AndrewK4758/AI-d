@@ -122,6 +122,142 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /v1/traces:
+    get:
+      operationId: listTraces
+      summary: List Plane 1 proxy traces ordered newest-first
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+        - name: caller_tag
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: lane
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: repaired_only
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Proxy traces
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyTraceListResponse"
+        "500":
+          description: Internal storage error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/traces/{trace_id}:
+    get:
+      operationId: getTrace
+      summary: Get full scrubbed detail for a single proxy trace
+      parameters:
+        - name: trace_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Proxy trace detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyTraceDetail"
+        "404":
+          description: Trace not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/cassettes:
+    get:
+      operationId: listCassettes
+      summary: List recorded JSONL cassettes on disk
+      responses:
+        "200":
+          description: Cassette summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CassetteListResponse"
+    post:
+      operationId: saveCassette
+      summary: Persist a scrubbed proxy trace as a content-addressed JSONL cassette
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveCassetteRequest"
+      responses:
+        "201":
+          description: Cassette saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CassetteSummary"
+        "404":
+          description: Trace not found or buffer expired
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Failed to save cassette
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/cassettes/{cassette_sha256}/replay:
+    post:
+      operationId: replayCassette
+      summary: Replay a cassette offline through the repair FSM or live against a target model
+      parameters:
+        - name: cassette_sha256
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplayCassetteRequest"
+      responses:
+        "200":
+          description: Replay outcome
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReplayResult"
+        "404":
+          description: Cassette not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Replay failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
 components:
   schemas:
@@ -385,3 +521,221 @@ components:
           type: string
         message:
           type: string
+
+    ProxyTrace:
+      type: object
+      additionalProperties: false
+      required:
+        - trace_id
+        - caller_tag
+        - mode
+        - ingress_dialect
+        - egress_dialect
+        - lane
+        - model_requested
+        - model_served
+        - prefix_hash
+        - kv_prefix_status
+        - status_code
+        - input_tokens
+        - output_tokens
+        - cached_tokens
+        - ttft_ms
+        - tokens_per_sec
+        - cost_usd
+        - repairs
+        - redaction_count
+        - fallback_hops
+        - created_at_ns
+      properties:
+        trace_id:
+          type: string
+        session_id:
+          type: string
+        caller_tag:
+          type: string
+        mode:
+          type: string
+          enum: ["proxy", "record", "replay", "shadow"]
+        ingress_dialect:
+          type: string
+        egress_dialect:
+          type: string
+        lane:
+          type: string
+        model_requested:
+          type: string
+        model_served:
+          type: string
+        prefix_hash:
+          type: string
+        kv_prefix_status:
+          type: string
+          enum: ["hit", "miss", "partial", "unknown"]
+        status_code:
+          type: integer
+          format: int64
+        input_tokens:
+          type: integer
+          format: int64
+        output_tokens:
+          type: integer
+          format: int64
+        cached_tokens:
+          type: integer
+          format: int64
+        ttft_ms:
+          type: number
+          format: double
+        tokens_per_sec:
+          type: number
+          format: double
+        cost_usd:
+          type: number
+          format: double
+        repairs:
+          type: array
+          items:
+            type: string
+        redaction_count:
+          type: integer
+          format: int64
+        fallback_hops:
+          type: integer
+          format: int64
+        cassette_sha256:
+          type: string
+        created_at_ns:
+          type: integer
+          format: int64
+
+    ProxyTraceListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - traces
+      properties:
+        traces:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProxyTrace"
+
+    ProxyTraceDetail:
+      type: object
+      additionalProperties: false
+      required:
+        - trace
+        - raw_tool_preview
+        - repaired_tool_preview
+        - request_preview
+        - response_preview
+      properties:
+        trace:
+          $ref: "#/components/schemas/ProxyTrace"
+        raw_tool_preview:
+          type: string
+        repaired_tool_preview:
+          type: string
+        request_preview:
+          type: string
+        response_preview:
+          type: string
+
+    CassetteSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - cassette_sha256
+        - ingress_dialect
+        - egress_dialect
+        - lane
+        - model_served
+        - prefix_hash
+        - redaction_count
+        - chunk_count
+        - recorded_at
+      properties:
+        cassette_sha256:
+          type: string
+        ingress_dialect:
+          type: string
+        egress_dialect:
+          type: string
+        lane:
+          type: string
+        model_served:
+          type: string
+        prefix_hash:
+          type: string
+        redaction_count:
+          type: integer
+          format: int64
+        chunk_count:
+          type: integer
+          format: int64
+        recorded_at:
+          type: string
+
+    CassetteListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - cassettes
+      properties:
+        cassettes:
+          type: array
+          items:
+            $ref: "#/components/schemas/CassetteSummary"
+
+    SaveCassetteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - trace_id
+      properties:
+        trace_id:
+          type: string
+
+    ReplayCassetteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        target_model:
+          type: string
+        mode:
+          type: string
+          enum: ["replay", "live"]
+
+    ReplayResult:
+      type: object
+      additionalProperties: false
+      required:
+        - cassette_sha256
+        - mode
+        - model_served
+        - repairs
+        - thinking
+        - tool_calls_json
+        - text_preview
+        - duration_ms
+      properties:
+        cassette_sha256:
+          type: string
+        mode:
+          type: string
+          enum: ["replay", "live"]
+        model_served:
+          type: string
+        repairs:
+          type: array
+          items:
+            type: string
+        thinking:
+          type: string
+        tool_calls_json:
+          type: string
+        text_preview:
+          type: string
+        duration_ms:
+          type: number
+          format: double

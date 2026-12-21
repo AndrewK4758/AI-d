@@ -86,6 +86,11 @@ func (b *EventBroker) Publish(topic, traceID, sessionID, runID string, payload m
 	return ev
 }
 
+// PublishEvent implements gateway.EventPublisher without creating a package cycle.
+func (b *EventBroker) PublishEvent(topic, traceID, sessionID, runID string, payload map[string]any) {
+	b.Publish(topic, traceID, sessionID, runID, payload)
+}
+
 // Subscribe replays buffered events with Seq > afterSeq, then streams live events
 // until ctx is cancelled.
 func (b *EventBroker) Subscribe(ctx context.Context, afterSeq uint64, topics map[string]bool) <-chan Event {

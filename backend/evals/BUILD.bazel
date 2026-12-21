@@ -1,0 +1,13 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "evals_test",
+    srcs = ["replay_test.go"],
+    data = ["//evals:cassettes"],
+    deps = [
+        "//backend/internal/gateway/cassette",
+        "//backend/internal/gateway/dialect",
+        "//backend/internal/gateway/ir",
+        "//backend/internal/gateway/repair",
+    ],
+)

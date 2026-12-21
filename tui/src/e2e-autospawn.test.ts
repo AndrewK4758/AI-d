@@ -5,7 +5,9 @@ import { after, describe, it } from "node:test";
 import {
   createSession,
   ensureDaemon,
+  listCassettes,
   listSessions,
+  listTraces,
   resolveDaemonBin,
 } from "./client/uds-client.js";
 
@@ -29,18 +31,27 @@ describe("aidd auto-spawn end-to-end over UDS", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("auto-spawns static Go aidd, persists sessions in SQLite WAL, and cleans socket on SIGTERM", async () => {
+  it("auto-spawns static Go aidd with ephemeral proxy port, persists sessions, exposes traces/cassettes, and cleans socket on SIGTERM", async () => {
     const daemonBin = resolveDaemonBin();
     assert.ok(fs.existsSync(daemonBin), `Expected aidd binary at ${daemonBin}`);
 
     const socketPath = path.join(tmpDir, "daemon.sock");
     const dbPath = path.join(tmpDir, "state.db");
+    const cassettesDir = path.join(tmpDir, "cassettes");
 
-    const health = await ensureDaemon({ socketPath, dbPath, daemonBin, timeoutMs: 8000 });
+    const health = await ensureDaemon({
+      socketPath,
+      dbPath,
+      daemonBin,
+      proxyListen: "127.0.0.1:0",
+      cassettesDir,
+      timeoutMs: 8000,
+    });
     daemonPid = Number(health.pid);
 
     assert.equal(health.status, "ok");
     assert.equal(health.db_schema_version, 1);
+    assert.match(health.proxy_listen, /^127\.0\.0\.1:\d+$/);
     assert.ok(daemonPid > 0);
 
     const sockMode = fs.statSync(socketPath).mode & 0o777;
@@ -57,6 +68,11 @@ describe("aidd auto-spawn end-to-end over UDS", () => {
     assert.equal(sessions.length, 1);
     assert.equal(sessions[0]?.session_id, created.session_id);
     assert.equal(sessions[0]?.title, "E2E Auto-Spawn Session");
+
+    const traces = await listTraces(socketPath);
+    assert.deepEqual(traces, []);
+    const cassettes = await listCassettes(socketPath);
+    assert.deepEqual(cassettes, []);
 
     process.kill(daemonPid, "SIGTERM");
     const deadline = Date.now() + 5000;

@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "guard",
+    srcs = ["guard.go"],
+    importpath = "github.com/ak/aid/backend/internal/gateway/guard",
+    visibility = ["//backend:__subpackages__"],
+)
+
+go_test(
+    name = "guard_test",
+    srcs = ["guard_test.go"],
+    deps = [":guard"],
+)

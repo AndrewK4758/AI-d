@@ -1,0 +1,17 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "ir",
+    srcs = [
+        "prefix.go",
+        "types.go",
+    ],
+    importpath = "github.com/ak/aid/backend/internal/gateway/ir",
+    visibility = ["//backend:__subpackages__"],
+)
+
+go_test(
+    name = "ir_test",
+    srcs = ["prefix_test.go"],
+    deps = [":ir"],
+)
