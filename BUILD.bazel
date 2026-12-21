@@ -24,6 +24,12 @@ npm_link_all_packages(name = "node_modules")
 gazelle(name = "gazelle")
 
 alias(
+    name = "aid",
+    actual = "//tui:aid_tui",
+    visibility = ["//visibility:public"],
+)
+
+alias(
     name = "daemon",
     actual = "//backend/cmd/aidd",
     visibility = ["//visibility:public"],
