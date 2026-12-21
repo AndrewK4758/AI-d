@@ -35,12 +35,99 @@ export type EvalRunSummary = components["schemas"]["EvalRunSummary"];
 export type EvalRunListResponse = components["schemas"]["EvalRunListResponse"];
 export type EvalRunDetail = components["schemas"]["EvalRunDetail"];
 
+export interface ProxyModelInfo {
+  id: string;
+  loaded: boolean;
+  contextWindow?: number;
+  vision?: boolean;
+  tools?: boolean;
+  embedding?: boolean;
+}
+
+export function listProxyModels(proxyListen: string, timeoutMs = 1500): Promise<ProxyModelInfo[]> {
+  return new Promise((resolve) => {
+    const trimmed = proxyListen.trim();
+    if (!trimmed) {
+      resolve([]);
+      return;
+    }
+    const url = trimmed.startsWith("http://") || trimmed.startsWith("https://")
+      ? `${trimmed.replace(/\/+$/, "")}/v1/models`
+      : `http://${trimmed}/v1/models`;
+    let settled = false;
+    const done = (models: ProxyModelInfo[]) => {
+      if (!settled) {
+        settled = true;
+        resolve(models);
+      }
+    };
+    let req: http.ClientRequest;
+    try {
+      req = http.get(url, { timeout: timeoutMs }, (res) => {
+        if ((res.statusCode ?? 0) !== 200) {
+          res.resume();
+          done([]);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+              data?: Array<{
+                id?: string;
+                context_window?: number;
+                context_length?: number;
+                capabilities?: { vision?: boolean; function_calling?: boolean };
+                meta?: { llamaswap?: { n_ctx?: number } };
+                status?: { value?: string };
+              }>;
+            };
+            const list: ProxyModelInfo[] = (parsed.data ?? [])
+              .filter((item): item is typeof item & { id: string } => typeof item?.id === "string" && item.id.length > 0)
+              .map((item) => {
+                const ctx = item.context_window ?? item.context_length ?? item.meta?.llamaswap?.n_ctx;
+                return {
+                  id: item.id,
+                  loaded: item.status?.value === "loaded",
+                  contextWindow: typeof ctx === "number" && ctx > 0 ? ctx : undefined,
+                  vision: Boolean(item.capabilities?.vision),
+                  tools: Boolean(item.capabilities?.function_calling),
+                  embedding: item.id.toLowerCase().includes("embed"),
+                };
+              });
+            list.sort((a, b) => {
+              const rank = (m: ProxyModelInfo) => (m.embedding ? 2 : m.loaded ? 0 : 1);
+              const d = rank(a) - rank(b);
+              return d !== 0 ? d : a.id.localeCompare(b.id);
+            });
+            done(list);
+          } catch {
+            done([]);
+          }
+        });
+        res.on("error", () => done([]));
+      });
+    } catch {
+      done([]);
+      return;
+    }
+    req.on("timeout", () => {
+      req.destroy();
+      done([]);
+    });
+    req.on("error", () => done([]));
+  });
+}
+
 export interface EnsureDaemonOptions {
   socketPath: string;
   dbPath: string;
   daemonBin: string;
   proxyListen?: string;
   cassettesDir?: string;
+  suitesDir?: string;
+  configPath?: string;
   timeoutMs?: number;
 }
 
@@ -425,8 +512,10 @@ export async function ensureDaemon(options: EnsureDaemonOptions): Promise<Health
     socketPath,
     dbPath,
     daemonBin,
-    proxyListen = "127.0.0.1:4000",
+    proxyListen,
     cassettesDir,
+    suitesDir,
+    configPath,
     timeoutMs = 5000,
   } = options;
 
@@ -480,9 +569,18 @@ export async function ensureDaemon(options: EnsureDaemonOptions): Promise<Health
     // Daemon not reachable; spawn detached and wait for readiness.
   }
 
-  const args = ["serve", "--daemon", "--socket", socketPath, "--db", dbPath, "--proxy-listen", proxyListen];
+  const args = ["serve", "--daemon", "--socket", socketPath, "--db", dbPath];
+  if (proxyListen) {
+    args.push("--proxy-listen", proxyListen);
+  }
   if (cassettesDir) {
     args.push("--cassettes-dir", cassettesDir);
+  }
+  if (suitesDir) {
+    args.push("--suites-dir", suitesDir);
+  }
+  if (configPath) {
+    args.push("--config", configPath);
   }
   const child = spawn(daemonBin, args, {
     detached: true,
