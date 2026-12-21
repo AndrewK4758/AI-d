@@ -18,6 +18,7 @@ const (
 	StateToolXML
 	StateToolFencedJSON
 	StateToolBareJSON
+	StateToolGemma4
 )
 
 type Options struct {
@@ -184,6 +185,21 @@ func (f *FSM) Feed(chunk string) []ir.StreamEvent {
 				f.state = StateText
 				events = append(events, f.resolveToolBlock(raw, raw, "bare_json_tool")...)
 			}
+
+		case StateToolGemma4:
+			f.buf = append(f.buf, data[i])
+			i++
+			if len(f.buf) > f.maxBuf {
+				events = append(events, f.handleOverflow()...)
+				continue
+			}
+			if bytes.HasSuffix(f.buf, []byte("<tool_call|>")) {
+				raw := string(f.buf)
+				inner := strings.TrimSpace(strings.TrimSuffix(raw, "<tool_call|>"))
+				f.buf = f.buf[:0]
+				f.state = StateText
+				events = append(events, f.resolveGemma4ToolBlock("<|tool_call>"+raw, inner)...)
+			}
 		}
 	}
 	return events
@@ -218,6 +234,11 @@ func (f *FSM) Flush() []ir.StreamEvent {
 			raw := string(f.buf)
 			events = append(events, f.resolveToolBlock(raw, strings.TrimSpace(raw), "bare_json_tool")...)
 		}
+	case StateToolGemma4:
+		if len(f.buf) > 0 {
+			raw := string(f.buf)
+			events = append(events, f.resolveGemma4ToolBlock("<|tool_call>"+raw, strings.TrimSpace(raw))...)
+		}
 	}
 	f.buf = f.buf[:0]
 	f.thinkTail = f.thinkTail[:0]
@@ -239,6 +260,8 @@ func (f *FSM) handleOverflow() []ir.StreamEvent {
 		prefix = "<tool_call>"
 	case StateToolFencedJSON:
 		prefix = "```json"
+	case StateToolGemma4:
+		prefix = "<|tool_call>"
 	}
 	raw := prefix + string(f.buf)
 	f.buf = f.buf[:0]
@@ -265,7 +288,10 @@ type tagCandidate struct {
 var tagCandidates = []tagCandidate{
 	{opener: "<think>", state: StateThinking, closer: "</think>"},
 	{opener: "<reasoning>", state: StateThinking, closer: "</reasoning>"},
+	{opener: "<|channel>thought\n", state: StateThinking, closer: "<channel|>"},
+	{opener: "<|channel>thought\r\n", state: StateThinking, closer: "<channel|>"},
 	{opener: "<tool_call>", state: StateToolXML, closer: "</tool_call>", tools: true},
+	{opener: "<|tool_call>", state: StateToolGemma4, closer: "<tool_call|>", tools: true},
 	{opener: "```json\n", state: StateToolFencedJSON, closer: "```", tools: true},
 	{opener: "```json\r\n", state: StateToolFencedJSON, closer: "```", tools: true},
 	{opener: "```\n{", state: StateToolFencedJSON, closer: "```", tools: true},
@@ -309,6 +335,9 @@ func (f *FSM) evalMaybeTag() []ir.StreamEvent {
 			f.closeTag = cand.closer
 			if cand.state == StateThinking {
 				f.addRepair("reasoning_tag_split")
+				if cand.closer == "<channel|>" {
+					f.addRepair("gemma4_channel_thought")
+				}
 				f.thinkTail = f.thinkTail[:0]
 			} else if cand.opener == "```\n{" {
 				f.buf = append(f.buf, '{')

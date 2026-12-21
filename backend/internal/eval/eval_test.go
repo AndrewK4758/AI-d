@@ -53,12 +53,12 @@ func TestReplaySuiteToolRepairV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunSuite replay: %v", err)
 	}
-	if len(report.SummaryRows) != 1 || report.SummaryRows[0].Total != 4 || report.SummaryRows[0].Passed != 4 {
-		t.Fatalf("expected 4/4 replay pass, got summary=%+v results=%+v", report.SummaryRows, report.Results)
+	if len(report.SummaryRows) != 1 || report.SummaryRows[0].Total != 5 || report.SummaryRows[0].Passed != 5 {
+		t.Fatalf("expected 5/5 replay pass, got summary=%+v results=%+v", report.SummaryRows, report.Results)
 	}
 
 	got, err := eng.GetRun(ctx, report.EvalRunID)
-	if err != nil || len(got.Results) != 4 {
+	if err != nil || len(got.Results) != 5 {
 		t.Fatalf("GetRun persisted mismatch: %+v err=%v", got, err)
 	}
 }
@@ -135,7 +135,7 @@ func TestAllSixGradersAndLiveMatrix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunSuite live matrix: %v", err)
 	}
-	if len(report.SummaryRows) != 2 || len(report.Results) != 8 {
-		t.Fatalf("expected 2 models x 4 cassettes = 8 results, got summaries=%d results=%d", len(report.SummaryRows), len(report.Results))
+	if len(report.SummaryRows) != 2 || len(report.Results) != 10 {
+		t.Fatalf("expected 2 models x 5 cassettes = 10 results, got summaries=%d results=%d", len(report.SummaryRows), len(report.Results))
 	}
 }

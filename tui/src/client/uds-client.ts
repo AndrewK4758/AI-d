@@ -118,6 +118,11 @@ function unixRequest<T>(
             const parsed = JSON.parse(text) as T;
             resolve({ status: res.statusCode ?? 0, data: parsed });
           } catch (err) {
+            if ((res.statusCode ?? 0) >= 400) {
+              const detail = text.trim();
+              reject(new Error(`HTTP ${res.statusCode} from ${method} ${reqPath}${detail ? `: ${detail}` : ""}`));
+              return;
+            }
             reject(new Error(`Invalid JSON from ${method} ${reqPath} (status ${res.statusCode}): ${String(err)}`));
           }
         });
@@ -426,7 +431,51 @@ export async function ensureDaemon(options: EnsureDaemonOptions): Promise<Health
   } = options;
 
   try {
-    return await fetchHealth(socketPath);
+    const health = await fetchHealth(socketPath);
+    let restart = false;
+    try {
+      const st = fs.statSync(daemonBin);
+      const startedAtMs = Date.now() - Number(health.uptime_ms);
+      const pid = Number(health.pid);
+      if (Number.isFinite(startedAtMs) && Number.isFinite(pid) && pid > 0 && st.mtimeMs > startedAtMs + 1000) {
+        let isAidd = true;
+        try {
+          const comm = fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+          if (!comm.startsWith("aidd")) {
+            isAidd = false;
+          }
+        } catch {
+          // /proc/<pid>/comm unreadable (non-Linux or already exited).
+        }
+        if (isAidd) {
+          restart = true;
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            // Daemon already exited.
+          }
+          const stopDeadline = Date.now() + 2000;
+          while (Date.now() < stopDeadline) {
+            let alive = false;
+            try {
+              process.kill(pid, 0);
+              alive = true;
+            } catch {
+              alive = false;
+            }
+            if (!alive && !fs.existsSync(socketPath)) {
+              break;
+            }
+            await sleep(15);
+          }
+        }
+      }
+    } catch {
+      // Unable to stat daemonBin; keep using the healthy running daemon.
+    }
+    if (!restart) {
+      return health;
+    }
   } catch {
     // Daemon not reachable; spawn detached and wait for readiness.
   }
