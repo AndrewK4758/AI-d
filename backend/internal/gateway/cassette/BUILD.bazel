@@ -1,0 +1,18 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "cassette",
+    srcs = ["cassette.go"],
+    importpath = "github.com/ak/aid/backend/internal/gateway/cassette",
+    visibility = ["//backend:__subpackages__"],
+    deps = ["//backend/internal/gateway/guard"],
+)
+
+go_test(
+    name = "cassette_test",
+    srcs = ["cassette_test.go"],
+    deps = [
+        ":cassette",
+        "//backend/internal/gateway/guard",
+    ],
+)

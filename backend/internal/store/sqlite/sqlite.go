@@ -244,6 +244,137 @@ func (s *DB) CreateSession(ctx context.Context, params store.CreateSessionParams
 	return rec, nil
 }
 
+func (s *DB) RecordProxyTrace(ctx context.Context, rec store.ProxyTraceRecord) error {
+	if strings.TrimSpace(rec.TraceID) == "" {
+		return errors.New("trace_id is required")
+	}
+	if rec.RepairsJSON == "" {
+		rec.RepairsJSON = "[]"
+	}
+	if rec.CreatedAtNS == 0 {
+		rec.CreatedAtNS = time.Now().UnixNano()
+	}
+	var sessionVal any
+	if rec.SessionID != "" {
+		sessionVal = rec.SessionID
+	}
+	var cassetteVal any
+	if rec.CassetteSHA256 != "" {
+		cassetteVal = rec.CassetteSHA256
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO proxy_traces (
+			trace_id, session_id, caller_tag, mode, ingress_dialect, egress_dialect,
+			lane, model_requested, model_served, prefix_hash, kv_prefix_status, status_code,
+			input_tokens, output_tokens, cached_tokens, ttft_ms, tokens_per_sec, cost_usd,
+			repairs_json, redaction_count, fallback_hops, cassette_sha256, created_at_ns
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.TraceID, sessionVal, rec.CallerTag, rec.Mode, rec.IngressDialect, rec.EgressDialect,
+		rec.Lane, rec.ModelRequested, rec.ModelServed, rec.PrefixHash, rec.KVPrefixStatus, rec.StatusCode,
+		rec.InputTokens, rec.OutputTokens, rec.CachedTokens, rec.TTFTMS, rec.TokensPerSec, rec.CostUSD,
+		rec.RepairsJSON, rec.RedactionCount, rec.FallbackHops, cassetteVal, rec.CreatedAtNS,
+	); err != nil {
+		return fmt.Errorf("insert proxy_trace: %w", err)
+	}
+	return nil
+}
+
+func (s *DB) ListProxyTraces(ctx context.Context, filter store.TraceFilter) ([]store.ProxyTraceRecord, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var clauses []string
+	var args []any
+	if filter.CallerTag != "" {
+		clauses = append(clauses, "caller_tag = ?")
+		args = append(args, filter.CallerTag)
+	}
+	if filter.Lane != "" {
+		clauses = append(clauses, "lane = ?")
+		args = append(args, filter.Lane)
+	}
+	if filter.RepairedOnly {
+		clauses = append(clauses, "repairs_json != '[]'")
+	}
+	query := `
+		SELECT trace_id, COALESCE(session_id, ''), caller_tag, mode, ingress_dialect, egress_dialect,
+		       lane, model_requested, model_served, prefix_hash, kv_prefix_status, status_code,
+		       input_tokens, output_tokens, cached_tokens, ttft_ms, tokens_per_sec, cost_usd,
+		       repairs_json, redaction_count, fallback_hops, COALESCE(cassette_sha256, ''), created_at_ns
+		FROM proxy_traces`
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY created_at_ns DESC, trace_id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list proxy_traces: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]store.ProxyTraceRecord, 0)
+	for rows.Next() {
+		rec, err := scanProxyTrace(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate proxy_traces: %w", err)
+	}
+	return out, nil
+}
+
+func (s *DB) GetProxyTrace(ctx context.Context, traceID string) (store.ProxyTraceRecord, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT trace_id, COALESCE(session_id, ''), caller_tag, mode, ingress_dialect, egress_dialect,
+		       lane, model_requested, model_served, prefix_hash, kv_prefix_status, status_code,
+		       input_tokens, output_tokens, cached_tokens, ttft_ms, tokens_per_sec, cost_usd,
+		       repairs_json, redaction_count, fallback_hops, COALESCE(cassette_sha256, ''), created_at_ns
+		FROM proxy_traces WHERE trace_id = ?`, traceID)
+	rec, err := scanProxyTrace(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ProxyTraceRecord{}, store.ErrNotFound
+	}
+	return rec, err
+}
+
+func (s *DB) UpdateTraceCassette(ctx context.Context, traceID, sha256 string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE proxy_traces SET cassette_sha256 = ? WHERE trace_id = ?`, sha256, traceID)
+	if err != nil {
+		return fmt.Errorf("update trace cassette: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanProxyTrace(sc rowScanner) (store.ProxyTraceRecord, error) {
+	var rec store.ProxyTraceRecord
+	if err := sc.Scan(
+		&rec.TraceID, &rec.SessionID, &rec.CallerTag, &rec.Mode, &rec.IngressDialect, &rec.EgressDialect,
+		&rec.Lane, &rec.ModelRequested, &rec.ModelServed, &rec.PrefixHash, &rec.KVPrefixStatus, &rec.StatusCode,
+		&rec.InputTokens, &rec.OutputTokens, &rec.CachedTokens, &rec.TTFTMS, &rec.TokensPerSec, &rec.CostUSD,
+		&rec.RepairsJSON, &rec.RedactionCount, &rec.FallbackHops, &rec.CassetteSHA256, &rec.CreatedAtNS,
+	); err != nil {
+		return store.ProxyTraceRecord{}, err
+	}
+	return rec, nil
+}
+
 func newID(prefix string) (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {

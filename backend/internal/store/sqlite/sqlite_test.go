@@ -160,3 +160,72 @@ func TestSessionsCRUDTable(t *testing.T) {
 		t.Fatalf("Title = %q, want First session", list[0].Title)
 	}
 }
+
+func TestProxyTracesPersistenceAndFilters(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "traces.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer db.Close()
+
+	t1 := store.ProxyTraceRecord{
+		TraceID:        "tr_1",
+		CallerTag:      "claude-code",
+		Mode:           "proxy",
+		IngressDialect: "anthropic_messages",
+		EgressDialect:  "anthropic_messages",
+		Lane:           "cloud-frontier",
+		ModelRequested: "claude-sonnet",
+		ModelServed:    "claude-sonnet",
+		PrefixHash:     "aaaa",
+		KVPrefixStatus: "hit",
+		StatusCode:     200,
+		RepairsJSON:    "[]",
+		CreatedAtNS:    100,
+	}
+	t2 := store.ProxyTraceRecord{
+		TraceID:        "tr_2",
+		CallerTag:      "opencode",
+		Mode:           "record",
+		IngressDialect: "openai_chat",
+		EgressDialect:  "openai_chat",
+		Lane:           "local-gpu",
+		ModelRequested: "qwen3",
+		ModelServed:    "qwen3",
+		PrefixHash:     "bbbb",
+		KVPrefixStatus: "partial",
+		StatusCode:     200,
+		RepairsJSON:    `["xml_tool_call"]`,
+		RedactionCount: 1,
+		FallbackHops:   1,
+		CreatedAtNS:    200,
+	}
+	if err := db.RecordProxyTrace(ctx, t1); err != nil {
+		t.Fatalf("RecordProxyTrace(t1): %v", err)
+	}
+	if err := db.RecordProxyTrace(ctx, t2); err != nil {
+		t.Fatalf("RecordProxyTrace(t2): %v", err)
+	}
+
+	all, err := db.ListProxyTraces(ctx, store.TraceFilter{})
+	if err != nil || len(all) != 2 || all[0].TraceID != "tr_2" {
+		t.Fatalf("ListProxyTraces all = %+v, err=%v", all, err)
+	}
+
+	repaired, err := db.ListProxyTraces(ctx, store.TraceFilter{RepairedOnly: true, Lane: "local-gpu"})
+	if err != nil || len(repaired) != 1 || repaired[0].TraceID != "tr_2" {
+		t.Fatalf("ListProxyTraces repaired = %+v, err=%v", repaired, err)
+	}
+
+	if err := db.UpdateTraceCassette(ctx, "tr_2", "sha_xyz"); err != nil {
+		t.Fatalf("UpdateTraceCassette: %v", err)
+	}
+	got, err := db.GetProxyTrace(ctx, "tr_2")
+	if err != nil || got.CassetteSHA256 != "sha_xyz" {
+		t.Fatalf("GetProxyTrace(tr_2) = %+v, err=%v", got, err)
+	}
+	if _, err := db.GetProxyTrace(ctx, "missing"); err != store.ErrNotFound {
+		t.Fatalf("GetProxyTrace(missing) err = %v, want ErrNotFound", err)
+	}
+}

@@ -1,0 +1,18 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "repair",
+    srcs = ["fsm.go"],
+    importpath = "github.com/ak/aid/backend/internal/gateway/repair",
+    visibility = ["//backend:__subpackages__"],
+    deps = ["//backend/internal/gateway/ir"],
+)
+
+go_test(
+    name = "repair_test",
+    srcs = ["repair_test.go"],
+    deps = [
+        ":repair",
+        "//backend/internal/gateway/ir",
+    ],
+)

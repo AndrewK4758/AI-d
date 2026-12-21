@@ -14,7 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/control"
+	"github.com/ak/aid/backend/internal/gateway"
 	"github.com/ak/aid/backend/internal/store/sqlite"
 )
 
@@ -56,28 +58,53 @@ func defaultSocketPath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("aid-%d", os.Getuid()), "daemon.sock")
 }
 
+func defaultDataDir() string {
+	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
+		return filepath.Join(xdg, "aid")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), fmt.Sprintf("aid-%d", os.Getuid()))
+	}
+	return filepath.Join(home, ".local", "share", "aid")
+}
+
 func defaultDBPath() string {
 	if v := os.Getenv("AID_DB"); v != "" {
 		return v
 	}
-	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
-		return filepath.Join(xdg, "aid", "state.db")
+	return filepath.Join(defaultDataDir(), "state.db")
+}
+
+func defaultCassettesDir() string {
+	if v := os.Getenv("AID_CASSETTES_DIR"); v != "" {
+		return v
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return filepath.Join(os.TempDir(), fmt.Sprintf("aid-%d", os.Getuid()), "state.db")
-	}
-	return filepath.Join(home, ".local", "share", "aid", "state.db")
+	return filepath.Join(defaultDataDir(), "cassettes")
 }
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	socketPath := fs.String("socket", defaultSocketPath(), "Unix domain socket path")
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
-	proxyListen := fs.String("proxy-listen", "127.0.0.1:4000", "Configured Plane 1 proxy listen address")
+	configPath := fs.String("config", os.Getenv("AID_CONFIG"), "Optional YAML config path")
+	cassettesDir := fs.String("cassettes-dir", defaultCassettesDir(), "Directory for recorded JSONL cassettes")
+	proxyListen := fs.String("proxy-listen", "", "Override Plane 1 proxy listen address (empty uses config; 'none' disables)")
 	_ = fs.Bool("daemon", false, "Background spawn hint (managed by launcher)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	if *proxyListen != "" {
+		if *proxyListen == "none" {
+			cfg.Server.ProxyListen = ""
+		} else {
+			cfg.Server.ProxyListen = *proxyListen
+		}
 	}
 
 	lockPath := filepath.Join(filepath.Dir(*socketPath), "daemon.lock")
@@ -105,30 +132,72 @@ func cmdServe(args []string) error {
 		_ = os.Remove(*socketPath)
 	}()
 
+	broker := control.NewEventBroker(1024)
+	gw, err := gateway.New(gateway.Options{
+		Config:       cfg,
+		Store:        db,
+		Publisher:    broker,
+		CassettesDir: *cassettesDir,
+	})
+	if err != nil {
+		return fmt.Errorf("init gateway: %w", err)
+	}
+
+	boundProxy := cfg.Server.ProxyListen
+	var proxyLn net.Listener
+	var proxyHTTPSrv *http.Server
+	if cfg.Server.ProxyListen != "" {
+		proxyLn, err = net.Listen("tcp", cfg.Server.ProxyListen)
+		if err != nil {
+			return fmt.Errorf("listen proxy %s: %w", cfg.Server.ProxyListen, err)
+		}
+		boundProxy = proxyLn.Addr().String()
+		proxyHTTPSrv = &http.Server{Handler: gw.ProxyHandler()}
+		defer func() { _ = proxyLn.Close() }()
+	}
+
 	srv := control.NewServer(control.ServerConfig{
-		ProxyListen:   *proxyListen,
+		ProxyListen:   boundProxy,
 		ControlSocket: *socketPath,
 		Store:         db,
-		Broker:        control.NewEventBroker(1024),
+		Broker:        broker,
+		Gateway:       gw,
 	})
-	httpSrv := &http.Server{Handler: srv.Handler()}
+	ctrlHTTPSrv := &http.Server{Handler: srv.Handler()}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
-		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		if err := ctrlHTTPSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("control server: %w", err)
 		}
-		close(errCh)
 	}()
+	if proxyHTTPSrv != nil {
+		go func() {
+			if err := proxyHTTPSrv.Serve(proxyLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("proxy server: %w", err)
+			}
+		}()
+	}
 
 	select {
 	case err := <-errCh:
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = ctrlHTTPSrv.Shutdown(shutdownCtx)
+		if proxyHTTPSrv != nil {
+			_ = proxyHTTPSrv.Shutdown(shutdownCtx)
+		}
 		return err
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("graceful shutdown: %w", err)
+		if proxyHTTPSrv != nil {
+			if err := proxyHTTPSrv.Shutdown(shutdownCtx); err != nil {
+				return fmt.Errorf("graceful proxy shutdown: %w", err)
+			}
+		}
+		if err := ctrlHTTPSrv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("graceful control shutdown: %w", err)
 		}
 		return nil
 	}
@@ -174,17 +243,17 @@ func cmdStatus(args []string) error {
 }
 
 type doctorReport struct {
-	Version         string         `json:"version"`
-	ControlSocket   string         `json:"control_socket"`
-	DBPath          string         `json:"db_path"`
-	BwrapAvailable  bool           `json:"bwrap_available"`
-	BwrapPath       string         `json:"bwrap_path,omitempty"`
-	DockerAvailable bool           `json:"docker_available"`
-	DockerPath      string         `json:"docker_path,omitempty"`
-	SQLiteOK        bool           `json:"sqlite_ok"`
-	SQLiteVersion   int64          `json:"sqlite_schema_version"`
-	SQLiteError     string         `json:"sqlite_error,omitempty"`
-	DaemonReachable bool           `json:"daemon_reachable"`
+	Version         string          `json:"version"`
+	ControlSocket   string          `json:"control_socket"`
+	DBPath          string          `json:"db_path"`
+	BwrapAvailable  bool            `json:"bwrap_available"`
+	BwrapPath       string          `json:"bwrap_path,omitempty"`
+	DockerAvailable bool            `json:"docker_available"`
+	DockerPath      string          `json:"docker_path,omitempty"`
+	SQLiteOK        bool            `json:"sqlite_ok"`
+	SQLiteVersion   int64           `json:"sqlite_schema_version"`
+	SQLiteError     string          `json:"sqlite_error,omitempty"`
+	DaemonReachable bool            `json:"daemon_reachable"`
 	DaemonHealth    json.RawMessage `json:"daemon_health,omitempty"`
 }
 

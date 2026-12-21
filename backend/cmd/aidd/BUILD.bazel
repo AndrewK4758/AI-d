@@ -6,7 +6,9 @@ go_library(
     importpath = "github.com/ak/aid/backend/cmd/aidd",
     visibility = ["//visibility:private"],
     deps = [
+        "//backend/internal/config",
         "//backend/internal/control",
+        "//backend/internal/gateway",
         "//backend/internal/store/sqlite",
     ],
 )

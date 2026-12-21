@@ -9,12 +9,20 @@ export type HealthResponse = components["schemas"]["HealthResponse"];
 export type Session = components["schemas"]["Session"];
 export type CreateSessionRequest = components["schemas"]["CreateSessionRequest"];
 export type SessionListResponse = components["schemas"]["SessionListResponse"];
+export type ProxyTrace = components["schemas"]["ProxyTrace"];
+export type ProxyTraceListResponse = components["schemas"]["ProxyTraceListResponse"];
+export type ProxyTraceDetail = components["schemas"]["ProxyTraceDetail"];
+export type CassetteSummary = components["schemas"]["CassetteSummary"];
+export type CassetteListResponse = components["schemas"]["CassetteListResponse"];
+export type ReplayResult = components["schemas"]["ReplayResult"];
+export type EventEnvelope = components["schemas"]["EventEnvelope"];
 
 export interface EnsureDaemonOptions {
   socketPath: string;
   dbPath: string;
   daemonBin: string;
   proxyListen?: string;
+  cassettesDir?: string;
   timeoutMs?: number;
 }
 
@@ -133,12 +141,132 @@ export async function createSession(
   return data;
 }
 
+export async function listTraces(socketPath: string, limit = 100): Promise<ProxyTrace[]> {
+  const { status, data } = await unixRequest<ProxyTraceListResponse>(
+    socketPath,
+    "GET",
+    `/v1/traces?limit=${encodeURIComponent(String(limit))}`,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/traces returned HTTP ${status}`);
+  }
+  return data.traces;
+}
+
+export async function getTrace(socketPath: string, traceId: string): Promise<ProxyTraceDetail> {
+  const { status, data } = await unixRequest<ProxyTraceDetail>(
+    socketPath,
+    "GET",
+    `/v1/traces/${encodeURIComponent(traceId)}`,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/traces/${traceId} returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function listCassettes(socketPath: string): Promise<CassetteSummary[]> {
+  const { status, data } = await unixRequest<CassetteListResponse>(socketPath, "GET", "/v1/cassettes");
+  if (status !== 200) {
+    throw new Error(`GET /v1/cassettes returned HTTP ${status}`);
+  }
+  return data.cassettes;
+}
+
+export async function saveCassette(socketPath: string, traceId: string): Promise<CassetteSummary> {
+  const { status, data } = await unixRequest<CassetteSummary>(socketPath, "POST", "/v1/cassettes", {
+    trace_id: traceId,
+  });
+  if (status !== 201) {
+    throw new Error(`POST /v1/cassettes returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function replayCassette(
+  socketPath: string,
+  cassetteSha: string,
+  mode: "replay" | "live" = "replay",
+  targetModel?: string,
+): Promise<ReplayResult> {
+  const { status, data } = await unixRequest<ReplayResult>(
+    socketPath,
+    "POST",
+    `/v1/cassettes/${encodeURIComponent(cassetteSha)}/replay`,
+    { mode, target_model: targetModel },
+    10000,
+  );
+  if (status !== 200) {
+    throw new Error(`POST /v1/cassettes/${cassetteSha}/replay returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export function subscribeEvents(
+  socketPath: string,
+  afterSeq: number,
+  onEvent: (ev: EventEnvelope) => void,
+  topics?: string[],
+): () => void {
+  const qs = new URLSearchParams({ after_seq: String(afterSeq) });
+  if (topics && topics.length > 0) {
+    qs.set("topics", topics.join(","));
+  }
+  let closed = false;
+  const req = http.request(
+    {
+      socketPath,
+      method: "GET",
+      path: `/v1/events?${qs.toString()}`,
+      headers: { Accept: "text/event-stream" },
+    },
+    (res) => {
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => {
+        if (closed) return;
+        buf += chunk;
+        let idx = buf.indexOf("\n\n");
+        while (idx !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("data: ")) {
+              try {
+                onEvent(JSON.parse(line.slice(6)) as EventEnvelope);
+              } catch {
+                // Ignore malformed partial frame.
+              }
+            }
+          }
+          idx = buf.indexOf("\n\n");
+        }
+      });
+    },
+  );
+  req.on("error", () => {
+    // Caller may detach or daemon may restart; ignore quiet errors on abort.
+  });
+  req.end();
+  return () => {
+    closed = true;
+    req.destroy();
+  };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export async function ensureDaemon(options: EnsureDaemonOptions): Promise<HealthResponse> {
-  const { socketPath, dbPath, daemonBin, proxyListen = "127.0.0.1:4000", timeoutMs = 5000 } = options;
+  const {
+    socketPath,
+    dbPath,
+    daemonBin,
+    proxyListen = "127.0.0.1:4000",
+    cassettesDir,
+    timeoutMs = 5000,
+  } = options;
 
   try {
     return await fetchHealth(socketPath);
@@ -146,14 +274,14 @@ export async function ensureDaemon(options: EnsureDaemonOptions): Promise<Health
     // Daemon not reachable; spawn detached and wait for readiness.
   }
 
-  const child = spawn(
-    daemonBin,
-    ["serve", "--daemon", "--socket", socketPath, "--db", dbPath, "--proxy-listen", proxyListen],
-    {
-      detached: true,
-      stdio: "ignore",
-    },
-  );
+  const args = ["serve", "--daemon", "--socket", socketPath, "--db", dbPath, "--proxy-listen", proxyListen];
+  if (cassettesDir) {
+    args.push("--cassettes-dir", cassettesDir);
+  }
+  const child = spawn(daemonBin, args, {
+    detached: true,
+    stdio: "ignore",
+  });
   child.unref();
 
   const deadline = Date.now() + timeoutMs;

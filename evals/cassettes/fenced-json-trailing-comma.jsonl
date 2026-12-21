@@ -1,0 +1,5 @@
+{"type":"header","schema_version":1,"cassette_sha256":"eval_fenced_json_comma","recorded_at":"2026-12-21T22:01:00Z","ingress_dialect":"openai_chat","egress_dialect":"openai_chat","lane":"local-gpu","model_served":"qwen3-coder-30b","prefix_hash":"eval_prefix_2","redaction_manifest":{"rules_hit":[],"count":0}}
+{"type":"request","body":{"model":"qwen3-coder-30b","stream":true,"tools":[{"type":"function","function":{"name":"fs.read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"messages":[{"role":"user","content":"Read config.go"}]}}
+{"type":"sse_chunk","seq":0,"delta_ms":95,"raw":"data: {\"choices\":[{\"delta\":{\"content\":\"```json\\n{\\\"name\\\":\\\"fs.read\\\",\\\"args\\\":{\\\"path\\\":\\\"config.go\\\",}}\\n```\"}}]}\n\n"}
+{"type":"sse_chunk","seq":1,"delta_ms":10,"raw":"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"}
+{"type":"repaired_output","repairs_applied":["fenced_json_tool","trailing_comma_quotes"],"tool_calls":[{"id":"call_0","name":"fs.read","arguments":{"path":"config.go"}}]}
