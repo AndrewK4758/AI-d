@@ -12,6 +12,7 @@ import (
 
 	"github.com/ak/aid/backend/internal/control/controlapi"
 	"github.com/ak/aid/backend/internal/gateway"
+	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/store"
 )
 
@@ -24,6 +25,7 @@ type ServerConfig struct {
 	Store         store.Store
 	Broker        *EventBroker
 	Gateway       *gateway.Service
+	Runtime       *runtime.Manager
 }
 
 type Server struct {
@@ -138,7 +140,37 @@ func (s *Server) ListLanes(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) ListApprovals(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, controlapi.ApprovalListResponse{Approvals: []controlapi.ApprovalRequest{}})
+	if s.cfg.Runtime == nil {
+		writeJSON(w, http.StatusOK, controlapi.ApprovalListResponse{Approvals: []controlapi.ApprovalRequest{}})
+		return
+	}
+	pending := s.cfg.Runtime.ListPendingApprovals()
+	out := make([]controlapi.ApprovalRequest, 0, len(pending))
+	for _, p := range pending {
+		var diffPtr *string
+		if p.DiffPreview != "" {
+			v := p.DiffPreview
+			diffPtr = &v
+		}
+		var expPtr *int64
+		if p.ExpiresAtNS > 0 {
+			v := p.ExpiresAtNS
+			expPtr = &v
+		}
+		out = append(out, controlapi.ApprovalRequest{
+			ApprovalId:     p.ApprovalID,
+			SessionId:      p.SessionID,
+			ToolName:       p.ToolName,
+			CapabilityTier: controlapi.ApprovalRequestCapabilityTier(p.CapabilityTier),
+			ArgsSummary:    p.ArgsSummary,
+			DiffPreview:    diffPtr,
+			SandboxProfile: p.SandboxProfile,
+			Status:         controlapi.ApprovalRequestStatus(p.Status),
+			CreatedAtNs:    p.CreatedAtNS,
+			ExpiresAtNs:    expPtr,
+		})
+	}
+	writeJSON(w, http.StatusOK, controlapi.ApprovalListResponse{Approvals: out})
 }
 
 func (s *Server) DecideApproval(w http.ResponseWriter, r *http.Request, approvalId string) {
@@ -151,7 +183,88 @@ func (s *Server) DecideApproval(w http.ResponseWriter, r *http.Request, approval
 		writeError(w, http.StatusBadRequest, "invalid_decision", "decision must be approve_once, approve_session, or deny")
 		return
 	}
-	writeError(w, http.StatusNotFound, "approval_not_found", fmt.Sprintf("approval %q not found (HITL broker lands in M2)", approvalId))
+	if s.cfg.Runtime == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable", "Plane 2 runtime is not attached")
+		return
+	}
+	reason := derefStr(req.Reason)
+	res, err := s.cfg.Runtime.DecideApproval(r.Context(), approvalId, string(req.Decision), reason, "tui")
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "approval_not_found", fmt.Sprintf("approval %q not found", approvalId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_decision", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, controlapi.ApprovalDecisionResponse{
+		ApprovalId:  res.ApprovalID,
+		Status:      controlapi.ApprovalDecisionResponseStatus(res.Decision),
+		DecidedAtNs: res.DecidedAtNS,
+	})
+}
+
+func (s *Server) StartRun(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable", "Plane 2 runtime is not attached")
+		return
+	}
+	var req controlapi.StartRunRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "prompt is required")
+		return
+	}
+	rec, err := s.cfg.Runtime.StartRun(r.Context(), runtime.StartRunParams{
+		SessionID:     derefStr(req.SessionId),
+		AgentName:     derefStr(req.AgentName),
+		Prompt:        req.Prompt,
+		WorkspaceRoot: derefStr(req.WorkspaceRoot),
+		Model:         derefStr(req.Model),
+		PolicyProfile: derefStr(req.PolicyProfile),
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "runtime_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, runSummaryToAPI(rec))
+}
+
+func (s *Server) GetRun(w http.ResponseWriter, _ *http.Request, runId string) {
+	if s.cfg.Runtime == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable", "Plane 2 runtime is not attached")
+		return
+	}
+	rec, err := s.cfg.Runtime.GetRun(runId)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "run_not_found", fmt.Sprintf("run %q not found", runId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "runtime_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, runDetailToAPI(rec))
+}
+
+func (s *Server) CancelRun(w http.ResponseWriter, _ *http.Request, runId string) {
+	if s.cfg.Runtime == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable", "Plane 2 runtime is not attached")
+		return
+	}
+	rec, err := s.cfg.Runtime.CancelRun(runId)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "run_not_found", fmt.Sprintf("run %q not found", runId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "runtime_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, runSummaryToAPI(rec))
 }
 
 func (s *Server) ListTraces(w http.ResponseWriter, r *http.Request, params controlapi.ListTracesParams) {
@@ -465,6 +578,54 @@ func sessionToAPI(rec store.SessionRecord) controlapi.Session {
 		StateJson:     rec.StateJSON,
 		CreatedAtNs:   rec.CreatedAtNS,
 		UpdatedAtNs:   rec.UpdatedAtNS,
+	}
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func runSummaryToAPI(rec runtime.RunRecord) controlapi.RunSummary {
+	var finished *int64
+	if rec.FinishedAtNS > 0 {
+		v := rec.FinishedAtNS
+		finished = &v
+	}
+	return controlapi.RunSummary{
+		RunId:        rec.RunID,
+		SessionId:    rec.SessionID,
+		Status:       controlapi.RunSummaryStatus(rec.Status),
+		Model:        rec.Model,
+		CreatedAtNs:  rec.CreatedAtNS,
+		FinishedAtNs: finished,
+	}
+}
+
+func runDetailToAPI(rec runtime.RunRecord) controlapi.RunDetail {
+	var finished *int64
+	if rec.FinishedAtNS > 0 {
+		v := rec.FinishedAtNS
+		finished = &v
+	}
+	var errPtr *string
+	if rec.Error != "" {
+		v := rec.Error
+		errPtr = &v
+	}
+	return controlapi.RunDetail{
+		RunId:        rec.RunID,
+		SessionId:    rec.SessionID,
+		Status:       controlapi.RunDetailStatus(rec.Status),
+		Model:        rec.Model,
+		Prompt:       rec.Prompt,
+		ResponseText: rec.ResponseText,
+		ThinkingText: rec.ThinkingText,
+		Error:        errPtr,
+		CreatedAtNs:  rec.CreatedAtNS,
+		FinishedAtNs: finished,
 	}
 }
 

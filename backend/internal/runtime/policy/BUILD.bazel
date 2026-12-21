@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "policy",
+    srcs = [
+        "broker.go",
+        "policy.go",
+    ],
+    importpath = "github.com/ak/aid/backend/internal/runtime/policy",
+    visibility = ["//backend:__subpackages__"],
+    deps = [
+        "//backend/internal/config",
+        "//backend/internal/gateway/guard",
+        "//backend/internal/store",
+        "@org_golang_google_adk_v2//agent",
+        "@org_golang_google_adk_v2//plugin",
+        "@org_golang_google_adk_v2//tool",
+    ],
+)
+
+go_test(
+    name = "policy_test",
+    srcs = ["policy_test.go"],
+    deps = [
+        ":policy",
+        "//backend/internal/config",
+        "//backend/internal/gateway/guard",
+        "//backend/internal/store",
+        "//backend/internal/store/sqlite",
+    ],
+)

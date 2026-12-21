@@ -196,4 +196,31 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if live.Seq != 2 || live.Topic != "lane.state_changed" {
 		t.Fatalf("unexpected live event: %+v", live)
 	}
+
+	// 5. GET /v1/approvals returns empty slice when runtime is unattached
+	aprResp, err := client.Get("http://unix/v1/approvals")
+	if err != nil {
+		t.Fatalf("GET /v1/approvals: %v", err)
+	}
+	defer aprResp.Body.Close()
+	if aprResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/approvals status = %d, want 200", aprResp.StatusCode)
+	}
+	var aprList controlapi.ApprovalListResponse
+	if err := json.NewDecoder(aprResp.Body).Decode(&aprList); err != nil {
+		t.Fatalf("decode approvals: %v", err)
+	}
+	if len(aprList.Approvals) != 0 {
+		t.Fatalf("expected 0 approvals, got %d", len(aprList.Approvals))
+	}
+
+	// 6. GET /v1/runs/missing returns 503 when runtime is unattached
+	runResp, err := client.Get("http://unix/v1/runs/missing")
+	if err != nil {
+		t.Fatalf("GET /v1/runs/missing: %v", err)
+	}
+	defer runResp.Body.Close()
+	if runResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /v1/runs/missing status = %d, want 503", runResp.StatusCode)
+	}
 }

@@ -9,6 +9,7 @@ go_library(
         "//backend/internal/config",
         "//backend/internal/control",
         "//backend/internal/gateway",
+        "//backend/internal/runtime",
         "//backend/internal/store/sqlite",
     ],
 )

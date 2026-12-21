@@ -17,6 +17,7 @@ import (
 	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/control"
 	"github.com/ak/aid/backend/internal/gateway"
+	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/store/sqlite"
 )
 
@@ -83,12 +84,21 @@ func defaultCassettesDir() string {
 	return filepath.Join(defaultDataDir(), "cassettes")
 }
 
+func defaultArtifactsDir() string {
+	if v := os.Getenv("AID_ARTIFACTS_DIR"); v != "" {
+		return v
+	}
+	return filepath.Join(defaultDataDir(), "artifacts")
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	socketPath := fs.String("socket", defaultSocketPath(), "Unix domain socket path")
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
 	configPath := fs.String("config", os.Getenv("AID_CONFIG"), "Optional YAML config path")
 	cassettesDir := fs.String("cassettes-dir", defaultCassettesDir(), "Directory for recorded JSONL cassettes")
+	artifactsDir := fs.String("artifacts-dir", defaultArtifactsDir(), "Directory for ADK artifacts")
+	sandboxMode := fs.String("sandbox-mode", "", "Override sandbox mode (strict or policy-only)")
 	proxyListen := fs.String("proxy-listen", "", "Override Plane 1 proxy listen address (empty uses config; 'none' disables)")
 	_ = fs.Bool("daemon", false, "Background spawn hint (managed by launcher)")
 	if err := fs.Parse(args); err != nil {
@@ -98,6 +108,12 @@ func cmdServe(args []string) error {
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
+	}
+	if *sandboxMode != "" {
+		cfg.Sandbox.Mode = *sandboxMode
+		if err := config.Validate(cfg); err != nil {
+			return err
+		}
 	}
 	if *proxyListen != "" {
 		if *proxyListen == "none" {
@@ -143,6 +159,17 @@ func cmdServe(args []string) error {
 		return fmt.Errorf("init gateway: %w", err)
 	}
 
+	rtMgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		Gateway:      gw,
+		Publisher:    broker,
+		ArtifactsDir: *artifactsDir,
+	})
+	if err != nil {
+		return fmt.Errorf("init runtime: %w", err)
+	}
+
 	boundProxy := cfg.Server.ProxyListen
 	var proxyLn net.Listener
 	var proxyHTTPSrv *http.Server
@@ -162,6 +189,7 @@ func cmdServe(args []string) error {
 		Store:         db,
 		Broker:        broker,
 		Gateway:       gw,
+		Runtime:       rtMgr,
 	})
 	ctrlHTTPSrv := &http.Server{Handler: srv.Handler()}
 

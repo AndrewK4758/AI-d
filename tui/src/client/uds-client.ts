@@ -16,6 +16,13 @@ export type CassetteSummary = components["schemas"]["CassetteSummary"];
 export type CassetteListResponse = components["schemas"]["CassetteListResponse"];
 export type ReplayResult = components["schemas"]["ReplayResult"];
 export type EventEnvelope = components["schemas"]["EventEnvelope"];
+export type ApprovalRequest = components["schemas"]["ApprovalRequest"];
+export type ApprovalListResponse = components["schemas"]["ApprovalListResponse"];
+export type ApprovalDecisionRequest = components["schemas"]["ApprovalDecisionRequest"];
+export type ApprovalDecisionResponse = components["schemas"]["ApprovalDecisionResponse"];
+export type StartRunRequest = components["schemas"]["StartRunRequest"];
+export type RunSummary = components["schemas"]["RunSummary"];
+export type RunDetail = components["schemas"]["RunDetail"];
 
 export interface EnsureDaemonOptions {
   socketPath: string;
@@ -198,6 +205,68 @@ export async function replayCassette(
   );
   if (status !== 200) {
     throw new Error(`POST /v1/cassettes/${cassetteSha}/replay returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function startRun(
+  socketPath: string,
+  body: StartRunRequest,
+): Promise<RunSummary> {
+  const { status, data } = await unixRequest<RunSummary>(socketPath, "POST", "/v1/runs", body, 10000);
+  if (status !== 201) {
+    throw new Error(`POST /v1/runs returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function getRun(socketPath: string, runId: string): Promise<RunDetail> {
+  const { status, data } = await unixRequest<RunDetail>(
+    socketPath,
+    "GET",
+    `/v1/runs/${encodeURIComponent(runId)}`,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/runs/${runId} returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function cancelRun(socketPath: string, runId: string): Promise<RunSummary> {
+  const { status, data } = await unixRequest<RunSummary>(
+    socketPath,
+    "POST",
+    `/v1/runs/${encodeURIComponent(runId)}/cancel`,
+  );
+  if (status !== 200) {
+    throw new Error(`POST /v1/runs/${runId}/cancel returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function listApprovals(socketPath: string): Promise<ApprovalRequest[]> {
+  const { status, data } = await unixRequest<ApprovalListResponse>(socketPath, "GET", "/v1/approvals");
+  if (status !== 200) {
+    throw new Error(`GET /v1/approvals returned HTTP ${status}`);
+  }
+  return data.approvals;
+}
+
+export async function decideApproval(
+  socketPath: string,
+  approvalId: string,
+  decision: "approve_once" | "approve_session" | "deny",
+  reason?: string,
+): Promise<ApprovalDecisionResponse> {
+  const body: ApprovalDecisionRequest = reason ? { decision, reason } : { decision };
+  const { status, data } = await unixRequest<ApprovalDecisionResponse>(
+    socketPath,
+    "POST",
+    `/v1/approvals/${encodeURIComponent(approvalId)}`,
+    body,
+  );
+  if (status !== 200) {
+    throw new Error(`POST /v1/approvals/${approvalId} returned HTTP ${status}`);
   }
   return data;
 }

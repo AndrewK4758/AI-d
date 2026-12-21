@@ -258,6 +258,81 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /v1/runs:
+    post:
+      operationId: startRun
+      summary: Start a managed Plane 2 ADK v2 agent run
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartRunRequest"
+      responses:
+        "201":
+          description: Run started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunSummary"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Runtime error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/runs/{run_id}:
+    get:
+      operationId: getRun
+      summary: Get current state and accumulated output for a managed run
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Run detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunDetail"
+        "404":
+          description: Run not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/runs/{run_id}/cancel:
+    post:
+      operationId: cancelRun
+      summary: Cancel an active managed run
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Run cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunSummary"
+        "404":
+          description: Run not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
 components:
   schemas:
@@ -739,3 +814,85 @@ components:
         duration_ms:
           type: number
           format: double
+
+    StartRunRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - prompt
+      properties:
+        session_id:
+          type: string
+        agent_name:
+          type: string
+        prompt:
+          type: string
+        workspace_root:
+          type: string
+        model:
+          type: string
+        policy_profile:
+          type: string
+
+    RunSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - run_id
+        - session_id
+        - status
+        - model
+        - created_at_ns
+      properties:
+        run_id:
+          type: string
+        session_id:
+          type: string
+        status:
+          type: string
+          enum: ["running", "waiting_approval", "completed", "failed", "cancelled"]
+        model:
+          type: string
+        created_at_ns:
+          type: integer
+          format: int64
+        finished_at_ns:
+          type: integer
+          format: int64
+
+    RunDetail:
+      type: object
+      additionalProperties: false
+      required:
+        - run_id
+        - session_id
+        - status
+        - model
+        - prompt
+        - response_text
+        - thinking_text
+        - created_at_ns
+      properties:
+        run_id:
+          type: string
+        session_id:
+          type: string
+        status:
+          type: string
+          enum: ["running", "waiting_approval", "completed", "failed", "cancelled"]
+        model:
+          type: string
+        prompt:
+          type: string
+        response_text:
+          type: string
+        thinking_text:
+          type: string
+        error:
+          type: string
+        created_at_ns:
+          type: integer
+          format: int64
+        finished_at_ns:
+          type: integer
+          format: int64

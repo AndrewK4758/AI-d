@@ -229,3 +229,85 @@ func TestProxyTracesPersistenceAndFilters(t *testing.T) {
 		t.Fatalf("GetProxyTrace(missing) err = %v, want ErrNotFound", err)
 	}
 }
+
+func TestADKEventsArtifactsAndApprovalsAudit(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "adk.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer db.Close()
+
+	ses, err := db.CreateSession(ctx, store.CreateSessionParams{
+		SessionID:     "ses_fixed",
+		AgentName:     "aid",
+		WorkspaceRoot: "/tmp/ws",
+	})
+	if err != nil || ses.SessionID != "ses_fixed" {
+		t.Fatalf("CreateSession fixed id: ses=%+v err=%v", ses, err)
+	}
+	if err := db.UpdateSessionState(ctx, ses.SessionID, `{"k":"v"}`); err != nil {
+		t.Fatalf("UpdateSessionState: %v", err)
+	}
+	gotSes, err := db.GetSession(ctx, ses.SessionID)
+	if err != nil || gotSes.StateJSON != `{"k":"v"}` {
+		t.Fatalf("GetSession: got=%+v err=%v", gotSes, err)
+	}
+
+	evID, err := db.AppendADKEvent(ctx, store.ADKEventRecord{
+		SessionID:    ses.SessionID,
+		InvocationID: "inv_1",
+		Author:       "user",
+		Kind:         "user",
+		PayloadJSON:  `{"id":"e1"}`,
+	})
+	if err != nil || evID <= 0 {
+		t.Fatalf("AppendADKEvent: id=%d err=%v", evID, err)
+	}
+	evs, err := db.ListADKEvents(ctx, ses.SessionID)
+	if err != nil || len(evs) != 1 || evs[0].PayloadJSON != `{"id":"e1"}` {
+		t.Fatalf("ListADKEvents: evs=%+v err=%v", evs, err)
+	}
+
+	if err := db.RecordArtifact(ctx, store.ArtifactRecord{
+		ArtifactID:  "art_1",
+		SessionID:   ses.SessionID,
+		SHA256:      "abc",
+		MimeType:    "text/plain",
+		ByteSize:    5,
+		StoragePath: "/tmp/art/abc",
+		SummaryText: "hello",
+	}); err != nil {
+		t.Fatalf("RecordArtifact: %v", err)
+	}
+	art, err := db.GetArtifact(ctx, "art_1")
+	if err != nil || art.SHA256 != "abc" {
+		t.Fatalf("GetArtifact: art=%+v err=%v", art, err)
+	}
+
+	if err := db.InsertApprovalAudit(ctx, store.ApprovalAuditRecord{
+		ApprovalID:     "apr_1",
+		SessionID:      ses.SessionID,
+		ToolName:       "fs.edit",
+		CapabilityTier: "workspace_write",
+		ArgsSummary:    "main.go",
+		Decision:       "pending",
+		DecidedBy:      "pending",
+	}); err != nil {
+		t.Fatalf("InsertApprovalAudit: %v", err)
+	}
+	if err := db.UpdateApprovalAudit(ctx, "apr_1", "approve_once", "tui", "ok", 999); err != nil {
+		t.Fatalf("UpdateApprovalAudit: %v", err)
+	}
+	audits, err := db.ListApprovalsAudit(ctx, ses.SessionID)
+	if err != nil || len(audits) != 1 || audits[0].Decision != "approve_once" || audits[0].DecidedAtNS != 999 {
+		t.Fatalf("ListApprovalsAudit: audits=%+v err=%v", audits, err)
+	}
+
+	if err := db.DeleteSession(ctx, ses.SessionID); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, err := db.GetSession(ctx, ses.SessionID); err != store.ErrNotFound {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}

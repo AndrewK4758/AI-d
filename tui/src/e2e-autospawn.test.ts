@@ -5,6 +5,7 @@ import { after, describe, it } from "node:test";
 import {
   createSession,
   ensureDaemon,
+  listApprovals,
   listCassettes,
   listSessions,
   listTraces,
@@ -73,6 +74,8 @@ describe("aidd auto-spawn end-to-end over UDS", () => {
     assert.deepEqual(traces, []);
     const cassettes = await listCassettes(socketPath);
     assert.deepEqual(cassettes, []);
+    const approvals = await listApprovals(socketPath);
+    assert.deepEqual(approvals, []);
 
     process.kill(daemonPid, "SIGTERM");
     const deadline = Date.now() + 5000;

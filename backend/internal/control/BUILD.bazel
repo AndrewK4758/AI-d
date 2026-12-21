@@ -12,6 +12,7 @@ go_library(
     deps = [
         "//backend/internal/control/controlapi",
         "//backend/internal/gateway",
+        "//backend/internal/runtime",
         "//backend/internal/store",
     ],
 )

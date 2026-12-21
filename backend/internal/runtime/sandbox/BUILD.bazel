@@ -1,0 +1,23 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# gazelle:exclude bwrap_live_test.go
+
+go_library(
+    name = "sandbox",
+    srcs = ["sandbox.go"],
+    importpath = "github.com/ak/aid/backend/internal/runtime/sandbox",
+    visibility = ["//backend:__subpackages__"],
+)
+
+go_test(
+    name = "sandbox_test",
+    srcs = ["sandbox_test.go"],
+    deps = [":sandbox"],
+)
+
+go_test(
+    name = "bwrap_live_test",
+    srcs = ["bwrap_live_test.go"],
+    tags = ["local"],
+    deps = [":sandbox"],
+)

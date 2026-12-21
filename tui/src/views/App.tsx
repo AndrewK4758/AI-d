@@ -1,6 +1,13 @@
 import { Box, Text, useApp, useInput } from "ink";
 import React, { useState } from "react";
-import type { HealthResponse, ProxyTrace, ProxyTraceDetail, Session } from "../client/uds-client.js";
+import type {
+  ApprovalRequest,
+  HealthResponse,
+  ProxyTrace,
+  ProxyTraceDetail,
+  Session,
+} from "../client/uds-client.js";
+import { AgentWorkspace, type TurnItem } from "./AgentWorkspace.js";
 import { ProxyInspector } from "./ProxyInspector.js";
 
 export type ViewTab = "agent" | "proxy" | "eval";
@@ -8,11 +15,18 @@ export type ViewTab = "agent" | "proxy" | "eval";
 export interface AppProps {
   health: HealthResponse;
   sessions: Session[];
+  turns?: TurnItem[];
+  activeThinking?: string;
+  activeText?: string;
+  activeStatus?: string;
+  pendingApproval?: ApprovalRequest | null;
   traces?: ProxyTrace[];
   selectedTraceDetail?: ProxyTraceDetail | null;
   statusMessage?: string;
   socketPath: string;
   initialTab?: ViewTab;
+  onSubmitPrompt?: (prompt: string) => void;
+  onDecideApproval?: (approvalId: string, decision: "approve_once" | "approve_session" | "deny") => void;
   onSelectTrace?: (traceId: string) => void;
   onSaveCassette?: (traceId: string) => void;
   onReplayTrace?: (trace: ProxyTrace) => void;
@@ -21,24 +35,35 @@ export interface AppProps {
 export function App({
   health,
   sessions,
+  turns = [],
+  activeThinking = "",
+  activeText = "",
+  activeStatus = "idle",
+  pendingApproval = null,
   traces = [],
   selectedTraceDetail = null,
   statusMessage = "",
   socketPath,
   initialTab = "agent",
+  onSubmitPrompt,
+  onDecideApproval,
   onSelectTrace,
   onSaveCassette,
   onReplayTrace,
 }: AppProps): React.ReactElement {
   const [tab, setTab] = useState<ViewTab>(initialTab);
+  const [isTyping, setIsTyping] = useState(false);
   const { exit } = useApp();
 
-  useInput((input) => {
-    if (input === "1") setTab("agent");
-    else if (input === "2") setTab("proxy");
-    else if (input === "3") setTab("eval");
-    else if (input === "q") exit();
-  });
+  useInput(
+    (input) => {
+      if (input === "1") setTab("agent");
+      else if (input === "2") setTab("proxy");
+      else if (input === "3") setTab("eval");
+      else if (input === "q") exit();
+    },
+    { isActive: !isTyping },
+  );
 
   const tabLabel = (id: ViewTab, idx: string, name: string): React.ReactElement => {
     const active = tab === id;
@@ -68,23 +93,19 @@ export function App({
 
       <Box marginY={1} flexDirection="column">
         {tab === "agent" && (
-          <Box flexDirection="column">
-            <Text bold color="cyan">
-              Agent Workspace (M0 Foundation Shell)
-            </Text>
-            <Text color="gray">
-              Sessions persisted in SQLite WAL: {sessions.length}
-            </Text>
-            {sessions.length === 0 ? (
-              <Text color="yellow">No sessions yet. Plane 2 ADK v2 runtime lands in M2.</Text>
-            ) : (
-              sessions.slice(0, 8).map((s) => (
-                <Text key={s.session_id}>
-                  - {s.session_id} ({s.agent_name}) {s.title || s.workspace_root}
-                </Text>
-              ))
-            )}
-          </Box>
+          <AgentWorkspace
+            sessions={sessions}
+            turns={turns}
+            activeThinking={activeThinking}
+            activeText={activeText}
+            activeStatus={activeStatus}
+            pendingApproval={pendingApproval}
+            statusMessage={statusMessage}
+            isActive={tab === "agent"}
+            onComposerModeChange={setIsTyping}
+            onSubmitPrompt={onSubmitPrompt}
+            onDecideApproval={onDecideApproval}
+          />
         )}
 
         {tab === "proxy" && (

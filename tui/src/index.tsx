@@ -2,23 +2,41 @@ import { render } from "ink";
 import React, { useCallback, useEffect, useState } from "react";
 import { EventCoalescer } from "./client/coalescer.js";
 import {
+  decideApproval,
   defaultDBPath,
   defaultSocketPath,
   ensureDaemon,
   getTrace,
+  listApprovals,
   listSessions,
   listTraces,
   replayCassette,
   resolveDaemonBin,
   saveCassette,
+  startRun,
   subscribeEvents,
+  type ApprovalRequest,
   type EventEnvelope,
   type HealthResponse,
   type ProxyTrace,
   type ProxyTraceDetail,
   type Session,
 } from "./client/uds-client.js";
+import type { TurnItem } from "./views/AgentWorkspace.js";
 import { App, type ViewTab } from "./views/App.js";
+
+const SUBSCRIBED_TOPICS = [
+  "proxy.trace.done",
+  "run.started",
+  "run.thinking",
+  "run.token",
+  "run.tool.called",
+  "run.tool.result",
+  "run.approval.required",
+  "run.approval.resolved",
+  "run.completed",
+  "run.failed",
+];
 
 function initialTabFromArgs(args: string[]): ViewTab {
   if (args.includes("inspect")) return "proxy";
@@ -26,11 +44,40 @@ function initialTabFromArgs(args: string[]): ViewTab {
   return "agent";
 }
 
+function approvalFromPayload(ev: EventEnvelope): ApprovalRequest {
+  const p = ev.payload;
+  const tierRaw = String(p.capability_tier ?? "unknown");
+  const validTiers = new Set([
+    "read_only",
+    "workspace_write",
+    "exec_shell",
+    "network",
+    "destructive",
+    "unknown",
+  ]);
+  const tier = (validTiers.has(tierRaw) ? tierRaw : "unknown") as ApprovalRequest["capability_tier"];
+  const diff = typeof p.diff_preview === "string" && p.diff_preview ? p.diff_preview : undefined;
+  const exp = typeof p.expires_at_ns === "number" && p.expires_at_ns > 0 ? p.expires_at_ns : undefined;
+  return {
+    approval_id: String(p.approval_id ?? ""),
+    session_id: String(p.session_id ?? ev.session_id ?? ""),
+    tool_name: String(p.tool_name ?? ""),
+    capability_tier: tier,
+    args_summary: String(p.args_summary ?? ""),
+    diff_preview: diff,
+    sandbox_profile: String(p.sandbox_profile ?? "bwrap:strict:no-net"),
+    status: "pending",
+    created_at_ns: Number(p.created_at_ns ?? ev.ts_ns),
+    expires_at_ns: exp,
+  };
+}
+
 interface LiveShellProps {
   socketPath: string;
   initialHealth: HealthResponse;
   initialSessions: Session[];
   initialTraces: ProxyTrace[];
+  initialApprovals: ApprovalRequest[];
   initialTab: ViewTab;
 }
 
@@ -39,19 +86,128 @@ function LiveShell({
   initialHealth,
   initialSessions,
   initialTraces,
+  initialApprovals,
   initialTab,
 }: LiveShellProps): React.ReactElement {
+  const [sessions, setSessions] = useState<Session[]>(initialSessions);
   const [traces, setTraces] = useState<ProxyTrace[]>(initialTraces);
   const [detail, setDetail] = useState<ProxyTraceDetail | null>(null);
   const [statusMessage, setStatusMessage] = useState("");
+  const [turns, setTurns] = useState<TurnItem[]>([]);
+  const [activeThinking, setActiveThinking] = useState("");
+  const [activeText, setActiveText] = useState("");
+  const [activeStatus, setActiveStatus] = useState(
+    initialApprovals.length > 0 ? "waiting_approval" : "idle",
+  );
+  const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(
+    initialApprovals[0] ?? null,
+  );
+  const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     const coalescer = new EventCoalescer<EventEnvelope>({
       intervalMs: 33,
       onBatch: (batch) => {
-        if (batch.some((e) => e.topic === "proxy.trace.done")) {
-          listTraces(socketPath)
-            .then(setTraces)
+        let refreshTraces = false;
+        let refreshSessions = false;
+        let refreshApprovals = false;
+        const newTurns: TurnItem[] = [];
+        let thinkDelta = "";
+        let textDelta = "";
+        let resetActive = false;
+        let clearActive = false;
+        let nextStatus: string | undefined;
+        let nextApproval: ApprovalRequest | null | undefined;
+        let nextMsg: string | undefined;
+
+        for (const ev of batch) {
+          switch (ev.topic) {
+            case "proxy.trace.done":
+              refreshTraces = true;
+              break;
+            case "run.started":
+              nextStatus = "running";
+              resetActive = true;
+              if (ev.payload.prompt) {
+                newTurns.push({
+                  id: `run_${ev.seq}`,
+                  role: "user",
+                  text: String(ev.payload.prompt),
+                });
+              }
+              break;
+            case "run.thinking":
+              thinkDelta += String(ev.payload.delta ?? "");
+              break;
+            case "run.token":
+              textDelta += String(ev.payload.delta ?? "");
+              break;
+            case "run.tool.called":
+              newTurns.push({
+                id: `tool_call_${ev.seq}`,
+                role: "tool",
+                text: `${String(ev.payload.tool_name ?? "")} [${String(ev.payload.capability_tier ?? "unknown")}] ${String(ev.payload.args_summary ?? "")}`,
+              });
+              break;
+            case "run.tool.result":
+              newTurns.push({
+                id: `tool_res_${ev.seq}`,
+                role: "tool",
+                text: `${String(ev.payload.tool_name ?? "")} -> ${String(ev.payload.status ?? "")}: ${String(ev.payload.summary ?? "")}`,
+              });
+              break;
+            case "run.approval.required":
+              nextApproval = approvalFromPayload(ev);
+              nextStatus = "waiting_approval";
+              break;
+            case "run.approval.resolved":
+              nextApproval = null;
+              nextStatus = "running";
+              refreshApprovals = true;
+              break;
+            case "run.completed":
+              newTurns.push({
+                id: `asst_${ev.seq}`,
+                role: "assistant",
+                text: String(ev.payload.response_text ?? ""),
+              });
+              clearActive = true;
+              nextStatus = "idle";
+              refreshSessions = true;
+              break;
+            case "run.failed":
+              nextStatus = "failed";
+              nextMsg = `Run failed: ${String(ev.payload.error ?? "unknown")}`;
+              break;
+          }
+        }
+
+        if (newTurns.length > 0) {
+          setTurns((prev) => [...prev, ...newTurns]);
+        }
+        if (resetActive) {
+          setActiveThinking(thinkDelta);
+          setActiveText(textDelta);
+        } else if (clearActive) {
+          setActiveThinking("");
+          setActiveText("");
+        } else {
+          if (thinkDelta) setActiveThinking((prev) => prev + thinkDelta);
+          if (textDelta) setActiveText((prev) => prev + textDelta);
+        }
+        if (nextStatus !== undefined) setActiveStatus(nextStatus);
+        if (nextApproval !== undefined) setPendingApproval(nextApproval);
+        if (nextMsg !== undefined) setStatusMessage(nextMsg);
+
+        if (refreshTraces) {
+          listTraces(socketPath).then(setTraces).catch(() => {});
+        }
+        if (refreshSessions) {
+          listSessions(socketPath).then(setSessions).catch(() => {});
+        }
+        if (refreshApprovals) {
+          listApprovals(socketPath)
+            .then((list) => setPendingApproval(list[0] ?? null))
             .catch(() => {});
         }
       },
@@ -60,13 +216,48 @@ function LiveShell({
       socketPath,
       0,
       (ev) => coalescer.push(ev),
-      ["proxy.trace.done"],
+      SUBSCRIBED_TOPICS,
     );
     return () => {
       unsubscribe();
       coalescer.dispose();
     };
   }, [socketPath]);
+
+  const handleSubmitPrompt = useCallback(
+    (prompt: string) => {
+      setActiveStatus("running");
+      startRun(socketPath, {
+        prompt,
+        workspace_root: process.cwd(),
+        session_id: activeSessionId,
+      })
+        .then((res) => {
+          setActiveSessionId(res.session_id);
+          setStatusMessage(`Started run ${res.run_id}`);
+        })
+        .catch((err) => {
+          setActiveStatus("failed");
+          setStatusMessage(`Run failed: ${String(err)}`);
+        });
+    },
+    [socketPath, activeSessionId],
+  );
+
+  const handleDecideApproval = useCallback(
+    (approvalId: string, decision: "approve_once" | "approve_session" | "deny") => {
+      decideApproval(socketPath, approvalId, decision)
+        .then((res) => {
+          setPendingApproval(null);
+          setStatusMessage(`Approval ${res.approval_id.slice(0, 10)}: ${res.status}`);
+          return listApprovals(socketPath).then((list) => {
+            if (list.length > 0) setPendingApproval(list[0] ?? null);
+          });
+        })
+        .catch((err) => setStatusMessage(`Approval failed: ${String(err)}`));
+    },
+    [socketPath],
+  );
 
   const handleSelectTrace = useCallback(
     (traceId: string) => {
@@ -110,12 +301,19 @@ function LiveShell({
   return (
     <App
       health={initialHealth}
-      sessions={initialSessions}
+      sessions={sessions}
+      turns={turns}
+      activeThinking={activeThinking}
+      activeText={activeText}
+      activeStatus={activeStatus}
+      pendingApproval={pendingApproval}
       traces={traces}
       selectedTraceDetail={detail}
       statusMessage={statusMessage}
       socketPath={socketPath}
       initialTab={initialTab}
+      onSubmitPrompt={handleSubmitPrompt}
+      onDecideApproval={handleDecideApproval}
       onSelectTrace={handleSelectTrace}
       onSaveCassette={handleSaveCassette}
       onReplayTrace={handleReplayTrace}
@@ -129,7 +327,11 @@ async function main(): Promise<void> {
   const daemonBin = resolveDaemonBin();
 
   const health = await ensureDaemon({ socketPath, dbPath, daemonBin });
-  const [sessions, traces] = await Promise.all([listSessions(socketPath), listTraces(socketPath)]);
+  const [sessions, traces, approvals] = await Promise.all([
+    listSessions(socketPath),
+    listTraces(socketPath),
+    listApprovals(socketPath),
+  ]);
 
   render(
     <LiveShell
@@ -137,6 +339,7 @@ async function main(): Promise<void> {
       initialHealth={health}
       initialSessions={sessions}
       initialTraces={traces}
+      initialApprovals={approvals}
       initialTab={initialTabFromArgs(process.argv.slice(2))}
     />,
   );

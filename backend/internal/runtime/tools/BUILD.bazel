@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "tools",
+    srcs = [
+        "mcp.go",
+        "tools.go",
+    ],
+    importpath = "github.com/ak/aid/backend/internal/runtime/tools",
+    visibility = ["//backend:__subpackages__"],
+    deps = [
+        "//backend/internal/config",
+        "//backend/internal/runtime/sandbox",
+        "@com_github_modelcontextprotocol_go_sdk//mcp",
+        "@org_golang_google_adk_v2//agent",
+        "@org_golang_google_adk_v2//artifact",
+        "@org_golang_google_adk_v2//tool",
+        "@org_golang_google_adk_v2//tool/functiontool",
+        "@org_golang_google_adk_v2//tool/mcptoolset",
+    ],
+)
+
+go_test(
+    name = "tools_test",
+    srcs = ["tools_test.go"],
+    deps = [
+        ":tools",
+        "@com_github_modelcontextprotocol_go_sdk//mcp",
+        "@org_golang_google_adk_v2//tool/mcptoolset",
+    ],
+)
