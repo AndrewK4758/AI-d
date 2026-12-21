@@ -3,7 +3,5 @@ tui/node_modules
 tui/dist
 .idea
 .ijwb
-.bazelbsp
-.bsp
 .aid
 .vscode
