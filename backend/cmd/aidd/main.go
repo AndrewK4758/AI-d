@@ -105,11 +105,30 @@ func defaultSuitesDir() string {
 	return filepath.Join("evals", "suites")
 }
 
+func defaultConfigPath() string {
+	if v := os.Getenv("AID_CONFIG"); v != "" {
+		return v
+	}
+	cfgHome := os.Getenv("XDG_CONFIG_HOME")
+	if cfgHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		cfgHome = filepath.Join(home, ".config")
+	}
+	cand := filepath.Join(cfgHome, "aid", "config.yaml")
+	if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+		return cand
+	}
+	return ""
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	socketPath := fs.String("socket", defaultSocketPath(), "Unix domain socket path")
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
-	configPath := fs.String("config", os.Getenv("AID_CONFIG"), "Optional YAML config path")
+	configPath := fs.String("config", defaultConfigPath(), "Optional YAML config path")
 	cassettesDir := fs.String("cassettes-dir", defaultCassettesDir(), "Directory for recorded JSONL cassettes")
 	artifactsDir := fs.String("artifacts-dir", defaultArtifactsDir(), "Directory for ADK artifacts")
 	suitesDir := fs.String("suites-dir", defaultSuitesDir(), "Directory for YAML eval suites")

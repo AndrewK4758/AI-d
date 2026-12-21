@@ -23,7 +23,7 @@ func (m *Manager) A2AHandler(baseURL, workspaceRoot, modelAlias string) (http.Ha
 		if len(m.cfg.Routes) > 0 {
 			modelAlias = "aid/" + m.cfg.Routes[0].Alias
 		} else {
-			modelAlias = "aid/local-gpu/qwen3-coder-30b"
+			modelAlias = "aid/local-gpu/auto"
 		}
 	}
 

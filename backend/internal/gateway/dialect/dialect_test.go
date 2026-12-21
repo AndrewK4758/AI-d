@@ -140,3 +140,88 @@ func TestGeminiDialectRoundTripAndSSE(t *testing.T) {
 		t.Fatalf("ParseGeminiSSEData: %+v err=%v", evs, err)
 	}
 }
+
+func TestOpenAIStreamParserAssemblesToolCallsAndUsage(t *testing.T) {
+	parser := dialect.NewOpenAIStreamParser()
+	chunks := []string{
+		`{"choices":[{"index":0,"delta":{"reasoning":"plan step"}}]}`,
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"fs_read","arguments":"{\"path\":"}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"main."}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"go\"}"}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":4}}}`,
+		`[DONE]`,
+	}
+	var got []ir.StreamEvent
+	for _, ch := range chunks {
+		evs, err := parser.Feed(ch)
+		if err != nil {
+			t.Fatalf("Feed(%s): %v", ch, err)
+		}
+		got = append(got, evs...)
+	}
+	got = append(got, parser.Flush()...)
+
+	var thinking, toolCount, usageCount, doneCount int
+	var tc *ir.ToolCall
+	var usage *ir.UsageMetrics
+	var doneReason string
+	for _, ev := range got {
+		switch ev.Type {
+		case ir.EventThinkingDelta:
+			thinking++
+		case ir.EventToolCall:
+			toolCount++
+			tc = ev.ToolCall
+		case ir.EventUsage:
+			usageCount++
+			usage = ev.Usage
+		case ir.EventDone:
+			doneCount++
+			doneReason = ev.FinishReason
+		}
+	}
+	if thinking != 1 || toolCount != 1 || usageCount != 1 || doneCount != 1 {
+		t.Fatalf("unexpected counts thinking=%d tool=%d usage=%d done=%d events=%+v", thinking, toolCount, usageCount, doneCount, got)
+	}
+	if tc == nil || tc.ID != "call_abc" || tc.Name != "fs_read" || string(tc.Arguments) != `{"path":"main.go"}` {
+		t.Fatalf("unexpected assembled tool call: %+v", tc)
+	}
+	if usage == nil || usage.InputTokens != 12 || usage.OutputTokens != 8 || usage.CachedInputTokens != 4 {
+		t.Fatalf("unexpected usage: %+v", usage)
+	}
+	if doneReason != "tool_calls" {
+		t.Fatalf("expected finish_reason tool_calls, got %q", doneReason)
+	}
+}
+
+func TestExtractOpenAINonStreamPreservesReasoningAndToolCalls(t *testing.T) {
+	raw := []byte(`{
+		"choices": [{
+			"message": {
+				"role": "assistant",
+				"reasoning_content": "Need to inspect main.go",
+				"content": "Calling fs_read.",
+				"tool_calls": [{
+					"id": "call_1",
+					"type": "function",
+					"function": {"name": "fs_read", "arguments": "{\"path\":\"main.go\"}"}
+				}]
+			}
+		}],
+		"usage": {"prompt_tokens": 20, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 5}}
+	}`)
+	res := dialect.ExtractOpenAINonStream(raw)
+	if res.Thinking != "Need to inspect main.go" {
+		t.Fatalf("unexpected thinking: %q", res.Thinking)
+	}
+	if res.Text != "Calling fs_read." {
+		t.Fatalf("unexpected text: %q", res.Text)
+	}
+	if len(res.ToolCalls) != 1 || res.ToolCalls[0].ID != "call_1" || res.ToolCalls[0].Name != "fs_read" || string(res.ToolCalls[0].Arguments) != `{"path":"main.go"}` {
+		t.Fatalf("unexpected tool calls: %+v", res.ToolCalls)
+	}
+	if res.Usage.InputTokens != 20 || res.Usage.OutputTokens != 10 || res.Usage.CachedInputTokens != 5 {
+		t.Fatalf("unexpected usage: %+v", res.Usage)
+	}
+}

@@ -272,6 +272,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 		if clone.Stream && isSSE {
 			scanner := bufio.NewScanner(upstreamResp.Body)
 			scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+			oaiParser := dialect.NewOpenAIStreamParser()
 			var eventName string
 			var seq int
 			lastAt := started
@@ -302,7 +303,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				case ir.DialectGemini:
 					evs, _ = dialect.ParseGeminiSSEData(data)
 				default:
-					evs, _ = dialect.ParseOpenAISSEData(data)
+					evs, _ = oaiParser.Feed(data)
 				}
 				for _, ev := range evs {
 					if ev.Type == ir.EventTextDelta {
@@ -328,6 +329,23 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				eventName = ""
 			}
 			if !stopped {
+				for _, ev := range oaiParser.Flush() {
+					if ev.Type == ir.EventDone {
+						for _, pe := range fsm.Flush() {
+							if !emit(pe) {
+								break
+							}
+						}
+					}
+					if !stopped {
+						emit(ev)
+					}
+					if stopped {
+						break
+					}
+				}
+			}
+			if !stopped {
 				for _, pe := range fsm.Flush() {
 					if !emit(pe) {
 						break
@@ -343,10 +361,25 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				Raw:     string(rawResp),
 			})
 			ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
-			extracted, u := extractNonStreamText(rawResp, egress)
-			usage = u
-			for _, ev := range append(fsm.Feed(extracted), fsm.Flush()...) {
+			res := extractNonStreamResponse(rawResp, egress)
+			usage = res.Usage
+			if res.Thinking != "" && !stopped {
+				emit(ir.StreamEvent{Type: ir.EventThinkingDelta, Text: res.Thinking})
+			}
+			for _, ev := range append(fsm.Feed(res.Text), fsm.Flush()...) {
+				if stopped {
+					break
+				}
 				if !emit(ev) {
+					break
+				}
+			}
+			for _, tc := range res.ToolCalls {
+				if stopped {
+					break
+				}
+				tcCopy := tc
+				if !emit(ir.StreamEvent{Type: ir.EventToolCall, ToolCall: &tcCopy}) {
 					break
 				}
 			}

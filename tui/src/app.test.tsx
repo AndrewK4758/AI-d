@@ -7,6 +7,7 @@ import type {
   ApprovalRequest,
   EvalRunDetail,
   HealthResponse,
+  ProxyModelInfo,
   ProxyTrace,
   ProxyTraceDetail,
   Session,
@@ -39,6 +40,11 @@ const sampleSessions: Session[] = [
     created_at_ns: 1000,
     updated_at_ns: 1000,
   },
+];
+
+const sampleModels: ProxyModelInfo[] = [
+  { id: "auto", loaded: true, contextWindow: 163840, tools: true },
+  { id: "5080", loaded: false, contextWindow: 131072, vision: true },
 ];
 
 const sampleTraces: ProxyTrace[] = [
@@ -99,7 +105,7 @@ const sampleDetail: ProxyTraceDetail = {
 };
 
 describe("App Ink TUI shell and Proxy Inspector", () => {
-  it("renders daemon health metrics, switches views 1/2/3, navigates traces, and triggers save/replay", async () => {
+  it("renders daemon health metrics, switches views via Tab/Esc+1/2/3, navigates traces, and triggers save/replay", async () => {
     const saved: string[] = [];
     const replayed: string[] = [];
     const selected: string[] = [];
@@ -151,6 +157,7 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       React.createElement(App, {
         health: sampleHealth,
         sessions: sampleSessions,
+        models: sampleModels,
         traces: sampleTraces,
         selectedTraceDetail: sampleDetail,
         activeEvalDetail: evalDetail,
@@ -167,8 +174,10 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       assert.match(frame1, /PID 4242 \| DB v1/);
       assert.match(frame1, /Agent Workspace/);
       assert.match(frame1, /ses_abc123/);
+      assert.match(frame1, /http:\/\/127\.0\.0\.1:4000/);
 
-      inst.stdin.write("2");
+      // Switch to Proxy via Tab directly from Agent tab.
+      inst.stdin.write("\t");
       await new Promise((r) => setTimeout(r, 25));
       const frame2 = inst.lastFrame() ?? "";
       assert.match(frame2, /Live Proxy Inspector/);
@@ -187,6 +196,7 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       assert.deepEqual(replayed, ["tr_1"]);
       assert.ok(selected.includes("tr_2"));
 
+      // Jump to Eval via 3 (Proxy tab is nav mode).
       inst.stdin.write("3");
       await new Promise((r) => setTimeout(r, 20));
       const frame3 = inst.lastFrame() ?? "";
@@ -205,14 +215,25 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       await new Promise((r) => setTimeout(r, 20));
       assert.match(inst.lastFrame() ?? "", /arg mismatch/);
       assert.deepEqual(runCalls, [["tool-repair-v1", "replay"]]);
+
+      // Jump back to Agent, blur with Esc, and verify direct 2 key works in nav mode.
+      inst.stdin.write("1");
+      await new Promise((r) => setTimeout(r, 20));
+      inst.stdin.write("\x1b");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /Nav mode/);
+      inst.stdin.write("2");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /Live Proxy Inspector/);
     } finally {
       inst.unmount();
     }
   });
 
-  it("toggles collapsible thinking, handles HITL approval modal actions, and isolates composer typing", async () => {
+  it("supports always-ready composer typing, slash autocomplete, model picker, thinking toggle, and HITL approvals", async () => {
     const submitted: string[] = [];
     const decisions: Array<[string, string]> = [];
+    const pickedModels: string[] = [];
     const approval: ApprovalRequest = {
       approval_id: "apr_42",
       session_id: "ses_abc123",
@@ -229,6 +250,7 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       React.createElement(App, {
         health: sampleHealth,
         sessions: sampleSessions,
+        models: sampleModels,
         activeThinking: "checking imports first",
         activeText: "Ready to edit.",
         activeStatus: "waiting_approval",
@@ -237,6 +259,7 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
         compactedCount: 2,
         socketPath: sampleHealth.control_socket,
         onSubmitPrompt: (p) => submitted.push(p),
+        onSelectModel: (m) => pickedModels.push(m),
         onDecideApproval: (id, d) => decisions.push([id, d]),
       }),
     );
@@ -244,16 +267,19 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       const f0 = inst.lastFrame() ?? "";
       assert.match(f0, /compacted: 2/);
       assert.match(f0, /cost: \$0\.42/);
-      assert.match(f0, /\[>\] Thinking/);
+      assert.match(f0, /\[▸\] Thinking/);
       assert.doesNotMatch(f0, /checking imports first/);
-      assert.match(f0, /APPROVAL REQUIRED \[workspace_write\] \(bwrap:strict:no-net\)/);
+      assert.match(f0, /APPROVAL REQUIRED \[workspace_write\]/);
+      assert.match(f0, /bwrap:strict:no-net/);
       assert.match(f0, /Tool: fs_edit/);
       assert.match(f0, /\+ new/);
 
-      inst.stdin.write("t");
+      // Ctrl+T toggles thinking block.
+      inst.stdin.write("\x14");
       await new Promise((r) => setTimeout(r, 20));
       assert.match(inst.lastFrame() ?? "", /checking imports first/);
 
+      // HITL decisions work immediately while approval card is shown.
       inst.stdin.write("a");
       inst.stdin.write("s");
       inst.stdin.write("d");
@@ -263,19 +289,56 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
         ["apr_42", "approve_session"],
         ["apr_42", "deny"],
       ]);
-
-      // Enter composer typing mode and type characters matching global tab/quit shortcuts ("2", "q").
-      inst.stdin.write("p");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("hello 2q");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /prompt> hello 2q_/);
-      inst.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.deepEqual(submitted, ["hello 2q"]);
-      assert.match(inst.lastFrame() ?? "", /Agent Workspace/);
     } finally {
       inst.unmount();
+    }
+
+    // Separate render without approval to verify always-ready direct typing, slash autocomplete, and Ctrl+M.
+    const inst2 = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        socketPath: sampleHealth.control_socket,
+        onSubmitPrompt: (p) => submitted.push(p),
+        onSelectModel: (m) => pickedModels.push(m),
+      }),
+    );
+    try {
+      // Type directly without pressing 'p' first — "2" and "q" must not switch tabs or quit.
+      inst2.stdin.write("hello 2q");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst2.lastFrame() ?? "", /❯ hello 2q▏/);
+      inst2.stdin.write("\r");
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(submitted, ["hello 2q"]);
+      assert.match(inst2.lastFrame() ?? "", /Agent Workspace/);
+
+      // Slash autocomplete for /mo -> Tab -> /model .
+      inst2.stdin.write("/mo");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst2.lastFrame() ?? "", /\/model/);
+      inst2.stdin.write("\t");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst2.lastFrame() ?? "", /❯ \/model ▏/);
+      inst2.stdin.write("\x15"); // Ctrl+U clears line
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Open Model Picker via /models slash command and select "5080".
+      inst2.stdin.write("/models");
+      await new Promise((r) => setTimeout(r, 20));
+      inst2.stdin.write("\r");
+      await new Promise((r) => setTimeout(r, 25));
+      assert.match(inst2.lastFrame() ?? "", /Select Model/);
+      assert.match(inst2.lastFrame() ?? "", /160K/);
+      inst2.stdin.write("j");
+      inst2.stdin.write("j");
+      await new Promise((r) => setTimeout(r, 20));
+      inst2.stdin.write("\r");
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(pickedModels, ["5080"]);
+    } finally {
+      inst2.unmount();
     }
   });
 });

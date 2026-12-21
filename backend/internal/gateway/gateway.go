@@ -624,6 +624,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 		// Still inspect raw SSE chunks for cassette recording + TTFT metrics + repair FSM.
 		reader := bufio.NewScanner(upstreamResp.Body)
 		reader.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		oaiParser := dialect.NewOpenAIStreamParser()
 		var eventName string
 		var chunkSeq int
 		for reader.Scan() {
@@ -655,7 +656,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 			case ir.DialectGemini:
 				rawEvents, _ = dialect.ParseGeminiSSEData(data)
 			default:
-				rawEvents, _ = dialect.ParseOpenAISSEData(data)
+				rawEvents, _ = oaiParser.Feed(data)
 			}
 			for _, re := range rawEvents {
 				if re.Type == ir.EventTextDelta {
@@ -672,6 +673,14 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 				}
 			}
 			eventName = ""
+		}
+		for _, re := range oaiParser.Flush() {
+			if re.Type == ir.EventDone {
+				for _, pe := range fsm.Flush() {
+					emitNormalized(pe)
+				}
+			}
+			emitNormalized(re)
 		}
 		for _, pe := range fsm.Flush() {
 			emitNormalized(pe)
@@ -699,10 +708,13 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 			_, _ = w.Write([]byte(revMap.Restore(string(rawResp))))
 			textBuf.Write(rawResp)
 		} else {
-			// Extract text/tools from non-stream upstream JSON and feed repair FSM.
-			extractedText, u := extractNonStreamText(rawResp, egress)
-			usage = u
-			for _, ev := range append(fsm.Feed(extractedText), fsm.Flush()...) {
+			// Extract text/reasoning/tools from non-stream upstream JSON and feed repair FSM.
+			res := extractNonStreamResponse(rawResp, egress)
+			usage = res.Usage
+			if res.Thinking != "" {
+				thinkingBuf.WriteString(res.Thinking)
+			}
+			for _, ev := range append(fsm.Feed(res.Text), fsm.Flush()...) {
 				switch ev.Type {
 				case ir.EventThinkingDelta:
 					thinkingBuf.WriteString(ev.Text)
@@ -714,6 +726,10 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 						toolCalls = append(toolCalls, *ev.ToolCall)
 					}
 				}
+			}
+			for _, tc := range res.ToolCalls {
+				tc.Arguments = json.RawMessage(revMap.Restore(string(tc.Arguments)))
+				toolCalls = append(toolCalls, tc)
 			}
 			restoredText := revMap.Restore(textBuf.String())
 			restoredThinking := revMap.Restore(thinkingBuf.String())
@@ -857,7 +873,8 @@ func (s *Service) runShadow(
 	}
 	defer resp.Body.Close()
 	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	extracted, usage := extractNonStreamText(rawResp, egress)
+	res := extractNonStreamResponse(rawResp, egress)
+	usage := res.Usage
 	fsm := repair.NewFSM(repair.Options{
 		MaxRepairBufferBytes: s.cfg.Guardrails.MaxRepairBufferBytes,
 		TagLookaheadBytes:    s.cfg.Guardrails.TagLookaheadBytes,
@@ -865,13 +882,14 @@ func (s *Service) runShadow(
 	})
 	var textBuf strings.Builder
 	var calls []ir.ToolCall
-	for _, ev := range append(fsm.Feed(extracted), fsm.Flush()...) {
+	for _, ev := range append(fsm.Feed(res.Text), fsm.Flush()...) {
 		if ev.Type == ir.EventTextDelta {
 			textBuf.WriteString(ev.Text)
 		} else if ev.Type == ir.EventToolCall && ev.ToolCall != nil {
 			calls = append(calls, *ev.ToolCall)
 		}
 	}
+	calls = append(calls, res.ToolCalls...)
 	cost := EstimateCostUSD(cand.laneCfg.Driver, cand.model, usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens)
 	shadowID := newTraceID()
 	repairs := fsm.Repairs()
@@ -995,13 +1013,14 @@ func (s *Service) serveCassetteReplay(
 	}
 
 	eg := ir.Dialect(c.Header.EgressDialect)
+	oaiParser := dialect.NewOpenAIStreamParser()
 	for _, ch := range c.Chunks {
 		data := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ch.Raw), "data: "))
 		var evs []ir.StreamEvent
 		if eg == ir.DialectAnthropic {
 			evs, _ = dialect.ParseAnthropicSSEEvent("", data)
 		} else {
-			evs, _ = dialect.ParseOpenAISSEData(data)
+			evs, _ = oaiParser.Feed(data)
 		}
 		for _, ev := range evs {
 			if ev.Type == ir.EventTextDelta {
@@ -1017,6 +1036,14 @@ func (s *Service) serveCassetteReplay(
 				emit(ev)
 			}
 		}
+	}
+	for _, ev := range oaiParser.Flush() {
+		if ev.Type == ir.EventDone {
+			for _, pe := range fsm.Flush() {
+				emit(pe)
+			}
+		}
+		emit(ev)
 	}
 	for _, pe := range fsm.Flush() {
 		emit(pe)
@@ -1199,13 +1226,14 @@ func (s *Service) ReplayCassette(_ context.Context, sha, targetModel, mode strin
 	var thinking, text strings.Builder
 	var calls []ir.ToolCall
 	eg := ir.Dialect(c.Header.EgressDialect)
+	oaiParser := dialect.NewOpenAIStreamParser()
 	for _, ch := range c.Chunks {
 		data := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ch.Raw), "data: "))
 		var evs []ir.StreamEvent
 		if eg == ir.DialectAnthropic {
 			evs, _ = dialect.ParseAnthropicSSEEvent("", data)
 		} else {
-			evs, _ = dialect.ParseOpenAISSEData(data)
+			evs, _ = oaiParser.Feed(data)
 		}
 		for _, ev := range evs {
 			if ev.Type == ir.EventTextDelta {
@@ -1216,6 +1244,14 @@ func (s *Service) ReplayCassette(_ context.Context, sha, targetModel, mode strin
 				collectOutcome(ev, &thinking, &text, &calls)
 			}
 		}
+	}
+	for _, ev := range oaiParser.Flush() {
+		if ev.Type == ir.EventDone {
+			for _, pe := range fsm.Flush() {
+				collectOutcome(pe, &thinking, &text, &calls)
+			}
+		}
+		collectOutcome(ev, &thinking, &text, &calls)
 	}
 	for _, pe := range fsm.Flush() {
 		collectOutcome(pe, &thinking, &text, &calls)
@@ -1286,9 +1322,9 @@ func applyAuthHeader(req *http.Request, lane config.LaneConfig) {
 	}
 }
 
-func extractNonStreamText(raw []byte, d ir.Dialect) (string, ir.UsageMetrics) {
-	var u ir.UsageMetrics
+func extractNonStreamResponse(raw []byte, d ir.Dialect) dialect.OpenAINonStreamResult {
 	if d == ir.DialectAnthropic {
+		var u ir.UsageMetrics
 		var r struct {
 			Content []struct {
 				Type string `json:"type"`
@@ -1306,27 +1342,11 @@ func extractNonStreamText(raw []byte, d ir.Dialect) (string, ir.UsageMetrics) {
 			for _, c := range r.Content {
 				sb.WriteString(c.Text)
 			}
-			return sb.String(), u
+			return dialect.OpenAINonStreamResult{Text: sb.String(), Usage: u}
 		}
-		return string(raw), u
+		return dialect.OpenAINonStreamResult{Text: string(raw), Usage: u}
 	}
-	var r struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(raw, &r); err == nil && len(r.Choices) > 0 {
-		u.InputTokens = r.Usage.PromptTokens
-		u.OutputTokens = r.Usage.CompletionTokens
-		return r.Choices[0].Message.Content, u
-	}
-	return string(raw), u
+	return dialect.ExtractOpenAINonStream(raw)
 }
 
 func truncate(s string, n int) string {

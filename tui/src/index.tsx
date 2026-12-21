@@ -1,7 +1,10 @@
+import fs from "node:fs";
+import path from "node:path";
 import { render } from "ink";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { EventCoalescer } from "./client/coalescer.js";
 import {
+  cancelRun,
   decideApproval,
   defaultDBPath,
   defaultSocketPath,
@@ -11,6 +14,7 @@ import {
   getTrace,
   listApprovals,
   listEvals,
+  listProxyModels,
   listSessions,
   listTraces,
   replayCassette,
@@ -25,6 +29,7 @@ import {
   type EvalRunSummary,
   type EventEnvelope,
   type HealthResponse,
+  type ProxyModelInfo,
   type ProxyTrace,
   type ProxyTraceDetail,
   type Session,
@@ -54,6 +59,19 @@ function initialTabFromArgs(args: string[]): ViewTab {
   if (args.includes("inspect")) return "proxy";
   if (args.includes("eval")) return "eval";
   return "agent";
+}
+
+function initialModelFromArgs(args: string[]): string {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (arg === "--model" && args[i + 1]) {
+      return args[i + 1] ?? "";
+    }
+    if (arg.startsWith("--model=")) {
+      return arg.slice("--model=".length);
+    }
+  }
+  return process.env.AID_MODEL || "";
 }
 
 function approvalFromPayload(ev: EventEnvelope): ApprovalRequest {
@@ -86,6 +104,9 @@ function approvalFromPayload(ev: EventEnvelope): ApprovalRequest {
 
 interface LiveShellProps {
   socketPath: string;
+  workspaceRoot: string;
+  initialModel: string;
+  initialModels: ProxyModelInfo[];
   initialHealth: HealthResponse;
   initialSessions: Session[];
   initialTraces: ProxyTrace[];
@@ -96,6 +117,9 @@ interface LiveShellProps {
 
 function LiveShell({
   socketPath,
+  workspaceRoot,
+  initialModel,
+  initialModels,
   initialHealth,
   initialSessions,
   initialTraces,
@@ -108,6 +132,7 @@ function LiveShell({
   const [evalRuns, setEvalRuns] = useState<EvalRunSummary[]>(initialEvals);
   const [activeEvalDetail, setActiveEvalDetail] = useState<EvalRunDetail | null>(null);
   const [detail, setDetail] = useState<ProxyTraceDetail | null>(null);
+  const [models, setModels] = useState<ProxyModelInfo[]>(initialModels);
   const [statusMessage, setStatusMessage] = useState("");
   const [turns, setTurns] = useState<TurnItem[]>([]);
   const [activeThinking, setActiveThinking] = useState("");
@@ -119,8 +144,12 @@ function LiveShell({
     initialApprovals[0] ?? null,
   );
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
+  const [activeModel, setActiveModel] = useState(initialModel);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const activeSessionRef = useRef<string | undefined>(undefined);
   activeSessionRef.current = activeSessionId;
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeRunId;
   const [compactedCount, setCompactedCount] = useState(0);
   const [budgetSummary, setBudgetSummary] = useState("");
 
@@ -145,6 +174,7 @@ function LiveShell({
         let nextStatus: string | undefined;
         let nextApproval: ApprovalRequest | null | undefined;
         let nextMsg: string | undefined;
+        let nextRunId: string | null | undefined;
 
         for (const ev of batch) {
           switch (ev.topic) {
@@ -154,6 +184,7 @@ function LiveShell({
             case "run.started":
               nextStatus = "running";
               resetActive = true;
+              if (ev.run_id) nextRunId = ev.run_id;
               if (ev.payload.prompt) {
                 newTurns.push({
                   id: `run_${ev.seq}`,
@@ -199,10 +230,12 @@ function LiveShell({
               });
               clearActive = true;
               nextStatus = "idle";
+              nextRunId = null;
               refreshSessions = true;
               break;
             case "run.failed":
               nextStatus = "failed";
+              nextRunId = null;
               nextMsg = `Run failed: ${String(ev.payload.error ?? "unknown")}`;
               break;
             case "run.compacted":
@@ -245,6 +278,7 @@ function LiveShell({
           if (textDelta) setActiveText((prev) => prev + textDelta);
         }
         if (nextStatus !== undefined) setActiveStatus(nextStatus);
+        if (nextRunId !== undefined) setActiveRunId(nextRunId);
         if (nextApproval !== undefined) setPendingApproval(nextApproval);
         if (nextMsg !== undefined) setStatusMessage(nextMsg);
 
@@ -282,24 +316,89 @@ function LiveShell({
     };
   }, [socketPath]);
 
+  const handleRefreshModels = useCallback(() => {
+    listProxyModels(initialHealth.proxy_listen)
+      .then((list) => {
+        setModels(list);
+        if (list.length > 0) {
+          setStatusMessage(`Refreshed ${list.length} models from proxy`);
+        }
+      })
+      .catch(() => {});
+  }, [initialHealth.proxy_listen]);
+
+  const handleSelectModel = useCallback((modelId: string) => {
+    setActiveModel(modelId);
+    setStatusMessage(`Model set to ${modelId || "default"}`);
+  }, []);
+
+  const handleNewSession = useCallback(() => {
+    setActiveSessionId(undefined);
+    setTurns([]);
+    setActiveThinking("");
+    setActiveText("");
+    setActiveStatus("idle");
+    setActiveRunId(null);
+    setPendingApproval(null);
+    setStatusMessage("Started new session");
+  }, []);
+
+  const handleClearTurns = useCallback(() => {
+    setTurns([]);
+    setActiveThinking("");
+    setActiveText("");
+    setStatusMessage("Transcript cleared");
+  }, []);
+
+  const handleCancelRun = useCallback(() => {
+    const rid = activeRunIdRef.current;
+    if (!rid) return;
+    cancelRun(socketPath, rid)
+      .then(() => {
+        setActiveStatus("idle");
+        setActiveRunId(null);
+        setStatusMessage(`Cancelled run ${rid.slice(0, 10)}`);
+      })
+      .catch((err) => setStatusMessage(`Cancel failed: ${String(err)}`));
+  }, [socketPath]);
+
   const handleSubmitPrompt = useCallback(
     (prompt: string) => {
+      const trimmed = prompt.trim();
+      if (trimmed === "/model") {
+        setStatusMessage(`Current model: ${activeModel || "default"}`);
+        return;
+      }
+      if (trimmed.startsWith("/model ")) {
+        const next = trimmed.slice("/model ".length).trim();
+        if (!next || next === "default") {
+          setActiveModel("");
+          setStatusMessage("Model set to default");
+        } else {
+          setActiveModel(next);
+          setStatusMessage(`Model set to ${next}`);
+        }
+        return;
+      }
       setActiveStatus("running");
       startRun(socketPath, {
         prompt,
-        workspace_root: process.cwd(),
+        workspace_root: workspaceRoot,
         session_id: activeSessionId,
+        model: activeModel || undefined,
       })
         .then((res) => {
           setActiveSessionId(res.session_id);
+          setActiveRunId(res.run_id);
           setStatusMessage(`Started run ${res.run_id}`);
         })
         .catch((err) => {
           setActiveStatus("failed");
+          setActiveRunId(null);
           setStatusMessage(`Run failed: ${String(err)}`);
         });
     },
-    [socketPath, activeSessionId],
+    [socketPath, workspaceRoot, activeSessionId, activeModel],
   );
 
   const handleDecideApproval = useCallback(
@@ -389,6 +488,9 @@ function LiveShell({
       activeThinking={activeThinking}
       activeText={activeText}
       activeStatus={activeStatus}
+      activeModel={activeModel}
+      models={models}
+      workspaceRoot={workspaceRoot}
       pendingApproval={pendingApproval}
       budgetSummary={budgetSummary}
       compactedCount={compactedCount}
@@ -400,6 +502,11 @@ function LiveShell({
       socketPath={socketPath}
       initialTab={initialTab}
       onSubmitPrompt={handleSubmitPrompt}
+      onCancelRun={handleCancelRun}
+      onSelectModel={handleSelectModel}
+      onRefreshModels={handleRefreshModels}
+      onNewSession={handleNewSession}
+      onClearTurns={handleClearTurns}
       onDecideApproval={handleDecideApproval}
       onSelectTrace={handleSelectTrace}
       onSaveCassette={handleSaveCassette}
@@ -411,28 +518,37 @@ function LiveShell({
 }
 
 async function main(): Promise<void> {
+  const args = process.argv.slice(2);
   const socketPath = defaultSocketPath();
   const dbPath = defaultDBPath();
   const daemonBin = resolveDaemonBin();
+  const workspaceRoot = process.env.BUILD_WORKING_DIRECTORY || process.cwd();
+  const defaultSuites = path.join(workspaceRoot, "evals", "suites");
+  const suitesDir = process.env.AID_SUITES_DIR || (fs.existsSync(defaultSuites) ? defaultSuites : undefined);
 
-  const health = await ensureDaemon({ socketPath, dbPath, daemonBin });
-  const [sessions, traces, approvals, evalRuns] = await Promise.all([
+  const health = await ensureDaemon({ socketPath, dbPath, daemonBin, suitesDir });
+  const [sessions, traces, approvals, evalRuns, models] = await Promise.all([
     listSessions(socketPath),
     listTraces(socketPath),
     listApprovals(socketPath),
     listEvals(socketPath),
+    listProxyModels(health.proxy_listen),
   ]);
 
   render(
     <LiveShell
       socketPath={socketPath}
+      workspaceRoot={workspaceRoot}
+      initialModel={initialModelFromArgs(args)}
+      initialModels={models}
       initialHealth={health}
       initialSessions={sessions}
       initialTraces={traces}
       initialApprovals={approvals}
       initialEvals={evalRuns}
-      initialTab={initialTabFromArgs(process.argv.slice(2))}
+      initialTab={initialTabFromArgs(args)}
     />,
+    { exitOnCtrlC: false },
   );
 }
 
