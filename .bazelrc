@@ -1,4 +1,5 @@
 common --enable_bzlmod
 common --noenable_workspace
 common --repo_env=ASPECT_TOOLS_TELEMETRY=-all
+build --experimental_convenience_symlinks=ignore
 test --test_output=errors
