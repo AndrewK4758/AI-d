@@ -1,8 +1,56 @@
+# Bazel
 bazel-*
+.bazelbsp/
+.bsp/
+.ijwb/
+user.bazelrc
+.bazelrc.user
+
+# JetBrains IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+.bazelproject.local
+
+# Editors & OS
+.vscode/
+.zed/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Node.js / pnpm / TypeScript
 node_modules/
 **/node_modules/
+tui/dist/
+*.tsbuildinfo
+.pnpm-store/
+npm-debug.log*
+pnpm-debug.log*
+
+# Go
+*.test
+*.out
+coverage.txt
+
+# SQLite, Runtime, Secrets & Build Artifacts
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sock
+daemon.lock
 .aid/
-.DS_Store
+.env
+.env.local
+.env.*.local
+dist/aidd
+dist/aid_tui
+dist/*.tar.gz
+*.log
+tmp/
