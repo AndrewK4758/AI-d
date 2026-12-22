@@ -1,26 +1,84 @@
 import { Text } from "ink";
-import React, { useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useState } from "react";
 
-export const palette = {
-  accent: "#38BDF8",
-  accentSoft: "#0EA5E9",
-  violet: "#A78BFA",
-  emerald: "#34D399",
-  amber: "#FBBF24",
-  rose: "#F87171",
-  text: "#E2E8F0",
-  subtext: "#94A3B8",
-  muted: "#64748B",
-  border: "#334155",
-  pillBg: "#1E293B",
-  activeBg: "#0C4A6E",
-} as const;
+export type ThemeId = "solar-forge" | "ollie";
+
+export interface ThemePalette {
+  id: ThemeId;
+  name: string;
+  gold: string;
+  amber: string;
+  vermilion: string;
+  rose: string;
+  emerald: string;
+  teal: string;
+  accent: string;
+  accentSoft: string;
+  violet: string;
+  text: string;
+  subtext: string;
+  muted: string;
+  border: string;
+  pillBg: string;
+  activeBg: string;
+}
+
+export const SOLAR_FORGE_THEME: ThemePalette = {
+  id: "solar-forge",
+  name: "Solar Forge",
+  gold: "#FFD300",
+  amber: "#FF9800",
+  vermilion: "#FF3D00",
+  rose: "#FF5370",
+  emerald: "#98C379",
+  teal: "#80CBC4",
+  accent: "#89DDF7",
+  accentSoft: "#7AA2F7",
+  violet: "#D46B66",
+  text: "#E8E2D5",
+  subtext: "#CFC6B8",
+  muted: "#9EA3B0",
+  border: "#383530",
+  pillBg: "#292731",
+  activeBg: "#332D22",
+};
+
+export const OLLIE_THEME: ThemePalette = {
+  id: "ollie",
+  name: "Ollie",
+  gold: "#FFC21D",
+  amber: "#FF5E1E",
+  vermilion: "#FF3D48",
+  rose: "#FF3D48",
+  emerald: "#3BFF99",
+  teal: "#1FA6AC",
+  accent: "#1FFAFF",
+  accentSoft: "#4488FF",
+  violet: "#B08528",
+  text: "#8A8DAE",
+  subtext: "#8A8EAC",
+  muted: "#684432",
+  border: "#3A3942",
+  pillBg: "#2A292D",
+  activeBg: "#1E3A66",
+};
+
+export function getTheme(id: ThemeId): ThemePalette {
+  return id === "ollie" ? OLLIE_THEME : SOLAR_FORGE_THEME;
+}
+
+export const palette: ThemePalette = SOLAR_FORGE_THEME;
+
+export const ThemeContext = createContext<ThemePalette>(SOLAR_FORGE_THEME);
+
+export function useTheme(): ThemePalette {
+  return useContext(ThemeContext);
+}
 
 export function formatCtx(n?: number): string {
   if (!n || n <= 0) return "";
   if (n >= 1024) {
-    const k = Math.round(n / 1024);
-    return `${k}K`;
+    return `${Math.round(n / 1024)}K`;
   }
   return String(n);
 }
@@ -47,14 +105,15 @@ export function progressBar(passed: number, total: number, width = 8): string {
 }
 
 export function Divider({ width }: { width: number }): React.ReactElement {
+  const th = useTheme();
   const len = Math.max(8, width);
-  return React.createElement(Text, { color: palette.border }, "─".repeat(len));
+  return React.createElement(Text, { color: th.border }, "─".repeat(len));
 }
 
 export function Badge({
   label,
-  color = palette.text,
-  bg = palette.pillBg,
+  color,
+  bg,
   bold = false,
 }: {
   label: string;
@@ -62,9 +121,10 @@ export function Badge({
   bg?: string;
   bold?: boolean;
 }): React.ReactElement {
+  const th = useTheme();
   return React.createElement(
     Text,
-    { color, backgroundColor: bg, bold },
+    { color: color ?? th.text, backgroundColor: bg ?? th.pillBg, bold },
     ` ${label} `,
   );
 }
@@ -72,6 +132,7 @@ export function Badge({
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export function Spinner({ label }: { label: string }): React.ReactElement {
+  const th = useTheme();
   const [frame, setFrame] = useState(0);
   const [startedAt] = useState(() => Date.now());
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -87,8 +148,8 @@ export function Spinner({ label }: { label: string }): React.ReactElement {
   const glyph = SPINNER_FRAMES[frame] ?? "⠋";
   return React.createElement(
     Text,
-    { color: palette.accent },
+    { color: th.gold },
     `${glyph} ${label} `,
-    React.createElement(Text, { color: palette.muted }, `(${elapsedSec.toFixed(1)}s)`),
+    React.createElement(Text, { color: th.muted }, `(${elapsedSec.toFixed(1)}s)`),
   );
 }

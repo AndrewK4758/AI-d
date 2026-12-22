@@ -510,6 +510,85 @@ func (s *Server) CancelRun(w http.ResponseWriter, _ *http.Request, runId string)
 	writeJSON(w, http.StatusOK, runSummaryToAPI(rec))
 }
 
+func (s *Server) SteerRun(w http.ResponseWriter, r *http.Request, runId string) {
+	if s.cfg.Runtime == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable", "Plane 2 runtime is not attached")
+		return
+	}
+	var req controlapi.SteerRunRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	mode := "inject"
+	if req.Mode != nil {
+		mode = string(*req.Mode)
+	}
+	sr, pendingCount, err := s.cfg.Runtime.SteerRun(r.Context(), runId, req.Message, mode)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "run_not_found", fmt.Sprintf("run %q not found", runId))
+		return
+	}
+	if errors.Is(err, runtime.ErrRunNotActive) {
+		writeError(w, http.StatusConflict, "run_not_active", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_steer", err.Error())
+		return
+	}
+	rec, _ := s.cfg.Runtime.GetRun(runId)
+	writeJSON(w, http.StatusOK, controlapi.SteerRunResponse{
+		SteerId:      sr.SteerID,
+		RunId:        runId,
+		SessionId:    rec.SessionID,
+		Mode:         controlapi.SteerRunResponseMode(sr.Mode),
+		Applied:      sr.Applied,
+		PendingCount: int64(pendingCount),
+		CreatedAtNs:  sr.CreatedAtNS,
+	})
+}
+
+func (s *Server) GetSessionQueue(w http.ResponseWriter, _ *http.Request, sessionId string) {
+	if s.cfg.Runtime == nil {
+		writeJSON(w, http.StatusOK, controlapi.SessionQueueResponse{
+			SessionId: sessionId,
+			Queued:    []controlapi.RunSummary{},
+		})
+		return
+	}
+	activeID, queued := s.cfg.Runtime.GetSessionQueue(sessionId)
+	var activePtr *string
+	if activeID != "" {
+		v := activeID
+		activePtr = &v
+	}
+	out := make([]controlapi.RunSummary, 0, len(queued))
+	for _, rec := range queued {
+		out = append(out, runSummaryToAPI(rec))
+	}
+	writeJSON(w, http.StatusOK, controlapi.SessionQueueResponse{
+		SessionId:   sessionId,
+		ActiveRunId: activePtr,
+		Queued:      out,
+	})
+}
+
+func (s *Server) ClearSessionQueue(w http.ResponseWriter, _ *http.Request, sessionId string) {
+	if s.cfg.Runtime == nil {
+		writeJSON(w, http.StatusOK, controlapi.ClearQueueResponse{
+			SessionId:    sessionId,
+			ClearedCount: 0,
+		})
+		return
+	}
+	cleared := s.cfg.Runtime.ClearSessionQueue(sessionId)
+	writeJSON(w, http.StatusOK, controlapi.ClearQueueResponse{
+		SessionId:    sessionId,
+		ClearedCount: int64(cleared),
+	})
+}
+
 func (s *Server) ListTraces(w http.ResponseWriter, r *http.Request, params controlapi.ListTracesParams) {
 	filter := store.TraceFilter{}
 	if params.Limit != nil {
@@ -837,13 +916,25 @@ func runSummaryToAPI(rec runtime.RunRecord) controlapi.RunSummary {
 		v := rec.FinishedAtNS
 		finished = &v
 	}
+	var qpos *int64
+	if rec.QueuePosition > 0 {
+		v := rec.QueuePosition
+		qpos = &v
+	}
+	var prof *string
+	if rec.PolicyProfile != "" {
+		v := rec.PolicyProfile
+		prof = &v
+	}
 	return controlapi.RunSummary{
-		RunId:        rec.RunID,
-		SessionId:    rec.SessionID,
-		Status:       controlapi.RunSummaryStatus(rec.Status),
-		Model:        rec.Model,
-		CreatedAtNs:  rec.CreatedAtNS,
-		FinishedAtNs: finished,
+		RunId:         rec.RunID,
+		SessionId:     rec.SessionID,
+		Status:        controlapi.RunSummaryStatus(rec.Status),
+		QueuePosition: qpos,
+		PolicyProfile: prof,
+		Model:         rec.Model,
+		CreatedAtNs:   rec.CreatedAtNS,
+		FinishedAtNs:  finished,
 	}
 }
 
@@ -858,17 +949,56 @@ func runDetailToAPI(rec runtime.RunRecord) controlapi.RunDetail {
 		v := rec.Error
 		errPtr = &v
 	}
+	var qpos *int64
+	if rec.QueuePosition > 0 {
+		v := rec.QueuePosition
+		qpos = &v
+	}
+	var prof *string
+	if rec.PolicyProfile != "" {
+		v := rec.PolicyProfile
+		prof = &v
+	}
+	var stepsPtr *[]controlapi.StepItem
+	if len(rec.Steps) > 0 {
+		steps := make([]controlapi.StepItem, 0, len(rec.Steps))
+		for _, st := range rec.Steps {
+			steps = append(steps, controlapi.StepItem{
+				Title:  st.Title,
+				Status: controlapi.StepItemStatus(st.Status),
+			})
+		}
+		stepsPtr = &steps
+	}
+	var steersPtr *[]controlapi.SteerRecord
+	if len(rec.Steers) > 0 {
+		steers := make([]controlapi.SteerRecord, 0, len(rec.Steers))
+		for _, sr := range rec.Steers {
+			steers = append(steers, controlapi.SteerRecord{
+				SteerId:     sr.SteerID,
+				Message:     sr.Message,
+				Mode:        controlapi.SteerRecordMode(sr.Mode),
+				Applied:     sr.Applied,
+				CreatedAtNs: sr.CreatedAtNS,
+			})
+		}
+		steersPtr = &steers
+	}
 	return controlapi.RunDetail{
-		RunId:        rec.RunID,
-		SessionId:    rec.SessionID,
-		Status:       controlapi.RunDetailStatus(rec.Status),
-		Model:        rec.Model,
-		Prompt:       rec.Prompt,
-		ResponseText: rec.ResponseText,
-		ThinkingText: rec.ThinkingText,
-		Error:        errPtr,
-		CreatedAtNs:  rec.CreatedAtNS,
-		FinishedAtNs: finished,
+		RunId:         rec.RunID,
+		SessionId:     rec.SessionID,
+		Status:        controlapi.RunDetailStatus(rec.Status),
+		QueuePosition: qpos,
+		PolicyProfile: prof,
+		Model:         rec.Model,
+		Prompt:        rec.Prompt,
+		ResponseText:  rec.ResponseText,
+		ThinkingText:  rec.ThinkingText,
+		Error:         errPtr,
+		Steps:         stepsPtr,
+		Steers:        steersPtr,
+		CreatedAtNs:   rec.CreatedAtNS,
+		FinishedAtNs:  finished,
 	}
 }
 

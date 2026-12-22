@@ -1,7 +1,7 @@
 import { Box, Text, useInput } from "ink";
 import React, { useState } from "react";
 import type { EvalRunDetail, EvalRunSummary } from "../client/uds-client.js";
-import { Badge, Divider, padCol, palette, progressBar } from "./theme.js";
+import { Badge, Divider, padCol, progressBar, useTheme } from "./theme.js";
 
 export interface EvalRunnerProps {
   runs: EvalRunSummary[];
@@ -22,9 +22,11 @@ export function EvalRunner({
   onRunEval,
   onExportEval,
 }: EvalRunnerProps): React.ReactElement {
+  const th = useTheme();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [showDiffs, setShowDiffs] = useState(false);
   const [failingOnly, setFailingOnly] = useState(false);
+  const compact = innerWidth < 74;
 
   const summaryRows = activeDetail?.summary_rows ?? runs[0]?.summary_rows ?? [];
   const suiteName = activeDetail?.suite_name ?? runs[0]?.suite_name ?? "tool-repair-v1";
@@ -62,13 +64,13 @@ export function EvalRunner({
     <Box flexDirection="column">
       <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
         <Box gap={1}>
-          <Text bold color={palette.accent}>
+          <Text bold color={th.gold}>
             Eval &amp; Cassette Runner
           </Text>
-          <Badge label={`suite: ${suiteName}`} color={palette.text} bg={palette.pillBg} />
-          <Badge label={`runs: ${runs.length}`} color={palette.subtext} bg={palette.pillBg} />
+          <Badge label={`suite: ${suiteName}`} color={th.text} bg={th.pillBg} />
+          <Badge label={`runs: ${runs.length}`} color={th.subtext} bg={th.pillBg} />
         </Box>
-        {failingOnly && <Badge label="FILTER: FAILING" color={palette.amber} bg={palette.pillBg} bold />}
+        {failingOnly && <Badge label="FILTER: FAILING" color={th.amber} bg={th.pillBg} bold />}
       </Box>
 
       <Box marginTop={1}>
@@ -76,62 +78,78 @@ export function EvalRunner({
       </Box>
 
       <Box marginTop={1} flexDirection="column">
-        <Text bold color={palette.subtext}>
-          {`  ${padCol("MODEL", 22)} ${padCol("SCORE", 15)} ${padCol("TOOL-ACC", 9)} ${padCol("SCHEMA", 7)} ${padCol("P50 TTFT", 9)} ${padCol("TOK/S", 7)} ${padCol("COST", 7)} MODE`}
-        </Text>
+        {compact ? (
+          <Text bold color={th.subtext}>
+            {`  ${padCol("MODEL", 18)} ${padCol("SCORE", 13)} TOOL`}
+          </Text>
+        ) : (
+          <Text bold color={th.subtext}>
+            {`  ${padCol("MODEL", 22)} ${padCol("SCORE", 15)} ${padCol("TOOL-ACC", 9)} ${padCol("SCHEMA", 7)} ${padCol("P50 TTFT", 9)} ${padCol("TOK/S", 7)} ${padCol("COST", 7)} MODE`}
+          </Text>
+        )}
 
         {visibleRows.length === 0 ? (
-          <Box
-            marginTop={1}
-            borderStyle="round"
-            borderColor={palette.border}
-            paddingX={2}
-            paddingY={1}
-          >
-            <Text color={palette.amber}>
-              No eval rows{failingOnly ? " matching failure filter" : " yet"}. Press [R] to run offline replay suite {suiteName}.
-            </Text>
-          </Box>
+          <Text color={th.amber}>
+            No eval rows{failingOnly ? " matching failure filter" : " yet"}. Press [R] to run offline replay suite {suiteName}.
+          </Text>
         ) : (
           visibleRows.map((row, idx) => {
             const selected = idx === clampedIdx;
             const allPass = row.passed === row.total;
-            const passColor = allPass ? palette.emerald : row.passed === 0 ? palette.rose : palette.amber;
-            const bar = progressBar(row.passed, row.total, 8);
-            const rowBg = selected ? palette.activeBg : undefined;
+            const passColor = allPass ? th.emerald : row.passed === 0 ? th.rose : th.amber;
+            const bar = progressBar(row.passed, row.total, compact ? 6 : 8);
+            const rowBg = selected ? th.activeBg : undefined;
             const passStr = `${row.passed}/${row.total}`;
             const accStr = `${(row.tool_accuracy * 100).toFixed(1)}%`;
             const schemaStr = `${(row.schema_validity * 100).toFixed(0)}%`;
             const ttftStr = `${row.p50_ttft_ms.toFixed(1)}ms`;
             const tokStr = row.mode === "replay" ? "n/a" : row.avg_tok_per_sec.toFixed(1);
             const costStr = `$${row.total_cost_usd.toFixed(2)}`;
+            if (compact) {
+              return (
+                <Box key={`${row.model}-${idx}`}>
+                  <Text color={selected ? th.gold : th.muted} backgroundColor={rowBg} bold={selected}>
+                    {selected ? "▸ " : "  "}
+                  </Text>
+                  <Text color={selected ? th.text : th.subtext} backgroundColor={rowBg} bold={selected}>
+                    {padCol(row.model, 18)}{" "}
+                  </Text>
+                  <Text color={passColor} backgroundColor={rowBg} bold>
+                    {bar} {padCol(passStr, 5)}{" "}
+                  </Text>
+                  <Text color={allPass ? th.emerald : th.amber} backgroundColor={rowBg}>
+                    {accStr}
+                  </Text>
+                </Box>
+              );
+            }
             return (
               <Box key={`${row.model}-${idx}`}>
-                <Text color={selected ? palette.accent : palette.muted} backgroundColor={rowBg} bold={selected}>
+                <Text color={selected ? th.gold : th.muted} backgroundColor={rowBg} bold={selected}>
                   {selected ? "▸ " : "  "}
                 </Text>
-                <Text color={selected ? palette.text : palette.subtext} backgroundColor={rowBg} bold={selected}>
+                <Text color={selected ? th.text : th.subtext} backgroundColor={rowBg} bold={selected}>
                   {padCol(row.model, 22)}{" "}
                 </Text>
                 <Text color={passColor} backgroundColor={rowBg} bold>
                   {bar} {padCol(passStr, 6)}{" "}
                 </Text>
-                <Text color={allPass ? palette.emerald : palette.amber} backgroundColor={rowBg}>
+                <Text color={allPass ? th.emerald : th.amber} backgroundColor={rowBg}>
                   {padCol(accStr, 9)}{" "}
                 </Text>
-                <Text color={row.schema_validity >= 1 ? palette.emerald : palette.amber} backgroundColor={rowBg}>
+                <Text color={row.schema_validity >= 1 ? th.emerald : th.amber} backgroundColor={rowBg}>
                   {padCol(schemaStr, 7)}{" "}
                 </Text>
-                <Text color={palette.subtext} backgroundColor={rowBg}>
+                <Text color={th.subtext} backgroundColor={rowBg}>
                   {padCol(ttftStr, 9)}{" "}
                 </Text>
-                <Text color={palette.subtext} backgroundColor={rowBg}>
+                <Text color={th.subtext} backgroundColor={rowBg}>
                   {padCol(tokStr, 7)}{" "}
                 </Text>
-                <Text color={row.total_cost_usd > 0 ? palette.amber : palette.emerald} backgroundColor={rowBg}>
+                <Text color={row.total_cost_usd > 0 ? th.amber : th.emerald} backgroundColor={rowBg}>
                   {padCol(costStr, 7)}{" "}
                 </Text>
-                <Text color={palette.muted} backgroundColor={rowBg}>
+                <Text color={th.muted} backgroundColor={rowBg}>
                   {row.mode}
                 </Text>
               </Box>
@@ -145,17 +163,17 @@ export function EvalRunner({
           marginTop={1}
           flexDirection="column"
           borderStyle="round"
-          borderColor={failingResults.length > 0 ? palette.amber : palette.emerald}
+          borderColor={failingResults.length > 0 ? th.amber : th.emerald}
           paddingX={1}
         >
-          <Text bold color={failingResults.length > 0 ? palette.amber : palette.emerald}>
+          <Text bold color={failingResults.length > 0 ? th.amber : th.emerald}>
             Failing Cases ({failingResults.length})
           </Text>
           {failingResults.length === 0 ? (
-            <Text color={palette.emerald}>All cases passed.</Text>
+            <Text color={th.emerald}>All cases passed.</Text>
           ) : (
             failingResults.slice(0, 6).map((c, idx) => (
-              <Text key={`${c.model}-${c.cassette_name}-${idx}`} color={palette.rose}>
+              <Text key={`${c.model}-${c.cassette_name}-${idx}`} color={th.rose}>
                 • [{c.model}] {c.cassette_name}: {c.diff || "failed"}
               </Text>
             ))
@@ -164,13 +182,13 @@ export function EvalRunner({
       )}
 
       <Box marginTop={1}>
-        <Text color={palette.muted}>
-          <Text color={palette.accent}>[j/k]</Text> select  <Text color={palette.amber}>[Enter]</Text> diff failing ({failingResults.length})  <Text color={palette.violet}>[f]</Text> filter  <Text color={palette.emerald}>[R]</Text> run replay  <Text color={palette.subtext}>[e]</Text> export JSON
+        <Text color={th.muted}>
+          <Text color={th.gold}>[j/k]</Text> select  <Text color={th.amber}>[Enter]</Text> diff failing ({failingResults.length})  <Text color={th.teal}>[f]</Text> filter  <Text color={th.emerald}>[R]</Text> run replay  <Text color={th.subtext}>[e]</Text> export JSON
         </Text>
       </Box>
 
       {statusMessage && (
-        <Text color={statusMessage.toLowerCase().includes("fail") ? palette.rose : palette.emerald}>
+        <Text color={statusMessage.toLowerCase().includes("fail") ? th.rose : th.emerald}>
           {statusMessage}
         </Text>
       )}

@@ -24,6 +24,7 @@ func TestPolicyEngineClassificationTable(t *testing.T) {
 	}{
 		{"fs_read", policy.TierReadOnly, policy.ActionAllow},
 		{"fs_glob", policy.TierReadOnly, policy.ActionAllow},
+		{"update_steps", policy.TierReadOnly, policy.ActionAllow},
 		{"fs_edit", policy.TierWorkspaceWrite, policy.ActionAskUser},
 		{"shell_exec", policy.TierExecShell, policy.ActionAskUser},
 		{"mcp_demo_echo", policy.TierReadOnly, policy.ActionAllow},
@@ -34,6 +35,40 @@ func TestPolicyEngineClassificationTable(t *testing.T) {
 		if dec.Tier != tc.wantTier || dec.Action != tc.wantAction {
 			t.Fatalf("Classify(%q) = %+v, want (%s, %s)", tc.tool, dec, tc.wantTier, tc.wantAction)
 		}
+	}
+}
+
+func TestPolicyEngineProfiles(t *testing.T) {
+	rules := []config.PolicyRuleConfig{
+		{ToolPattern: "fs_edit", Tier: "workspace_write", Action: "ask_user"},
+		{ToolPattern: "shell_exec", Tier: "exec_shell", Action: "ask_user"},
+	}
+	plan := policy.NewEngineForProfile(rules, "plan-readonly")
+	if dec := plan.Classify("fs_read"); dec.Action != policy.ActionAllow {
+		t.Fatalf("plan-readonly fs_read = %+v, want allow", dec)
+	}
+	if dec := plan.Classify("update_steps"); dec.Action != policy.ActionAllow {
+		t.Fatalf("plan-readonly update_steps = %+v, want allow", dec)
+	}
+	if dec := plan.Classify("fs_edit"); dec.Action != policy.ActionDeny {
+		t.Fatalf("plan-readonly fs_edit = %+v, want deny", dec)
+	}
+	if dec := plan.Classify("shell_exec"); dec.Action != policy.ActionDeny {
+		t.Fatalf("plan-readonly shell_exec = %+v, want deny", dec)
+	}
+
+	auto := policy.NewEngineForProfile(rules, "auto-edit")
+	if dec := auto.Classify("fs_edit"); dec.Action != policy.ActionAllow {
+		t.Fatalf("auto-edit fs_edit = %+v, want allow", dec)
+	}
+	if dec := auto.Classify("shell_exec"); dec.Action != policy.ActionAskUser {
+		t.Fatalf("auto-edit shell_exec = %+v, want ask_user", dec)
+	}
+	deniedAuto := policy.NewEngineForProfile([]config.PolicyRuleConfig{
+		{ToolPattern: "fs_edit", Tier: "workspace_write", Action: "deny"},
+	}, "auto-edit")
+	if dec := deniedAuto.Classify("fs_edit"); dec.Action != policy.ActionDeny {
+		t.Fatalf("auto-edit explicit deny fs_edit = %+v, want deny", dec)
 	}
 }
 

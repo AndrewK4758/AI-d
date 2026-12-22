@@ -33,16 +33,45 @@ type Decision struct {
 }
 
 type Engine struct {
-	rules []config.PolicyRuleConfig
+	rules   []config.PolicyRuleConfig
+	profile string
 }
 
 func NewEngine(rules []config.PolicyRuleConfig) *Engine {
-	return &Engine{rules: rules}
+	return NewEngineForProfile(rules, "default-strict")
 }
 
-// Classify evaluates declarative policy rules first, then built-in defaults.
+func NewEngineForProfile(rules []config.PolicyRuleConfig, profile string) *Engine {
+	p := strings.TrimSpace(strings.ToLower(profile))
+	if p == "" {
+		p = "default-strict"
+	}
+	return &Engine{rules: rules, profile: p}
+}
+
+func (e *Engine) Profile() string {
+	return e.profile
+}
+
+// Classify evaluates declarative policy rules first, then built-in defaults,
+// and applies the active autonomy profile (default-strict, auto-edit, plan-readonly).
 // Unknown or unclassified tools fail closed to TierUnknown / ActionDeny (INV-4).
 func (e *Engine) Classify(toolName string) Decision {
+	dec := e.baseClassify(toolName)
+	switch e.profile {
+	case "plan-readonly":
+		if dec.Tier == TierWorkspaceWrite || dec.Tier == TierExecShell || dec.Tier == TierNetwork || dec.Tier == TierDestructive {
+			return Decision{Tier: dec.Tier, Action: ActionDeny, Reason: "blocked in plan-readonly mode"}
+		}
+	case "auto-edit":
+		if dec.Tier == TierWorkspaceWrite && dec.Action != ActionDeny {
+			return Decision{Tier: dec.Tier, Action: ActionAllow, Reason: "allowed in auto-edit mode"}
+		}
+	}
+	return dec
+}
+
+func (e *Engine) baseClassify(toolName string) Decision {
 	for _, r := range e.rules {
 		if matchPattern(r.ToolPattern, toolName) {
 			tier := Tier(r.Tier)
@@ -58,9 +87,9 @@ func (e *Engine) Classify(toolName string) Decision {
 	}
 
 	switch toolName {
-	case "fs_read", "fs.read", "fs_glob", "fs.glob", "fs_search", "fs.search", "artifact_read", "artifact.read", "memory_search", "memory.search":
+	case "fs_read", "fs.read", "fs_glob", "fs.glob", "fs_search", "fs.search", "artifact_read", "artifact.read", "memory_search", "memory.search", "update_steps":
 		return Decision{Tier: TierReadOnly, Action: ActionAllow, Reason: "built-in read-only workspace tool"}
-	case "fs_edit", "fs.edit":
+	case "fs_edit", "fs.edit", "fs_write", "fs.write":
 		return Decision{Tier: TierWorkspaceWrite, Action: ActionAskUser, Reason: "workspace modification requires approval"}
 	case "shell_exec", "shell.exec":
 		return Decision{Tier: TierExecShell, Action: ActionAskUser, Reason: "sandboxed shell execution requires approval"}
@@ -71,9 +100,9 @@ func (e *Engine) Classify(toolName string) Decision {
 
 func defaultTierForTool(toolName string) Tier {
 	switch toolName {
-	case "fs_read", "fs.read", "fs_glob", "fs.glob", "fs_search", "fs.search", "artifact_read", "artifact.read", "memory_search", "memory.search":
+	case "fs_read", "fs.read", "fs_glob", "fs.glob", "fs_search", "fs.search", "artifact_read", "artifact.read", "memory_search", "memory.search", "update_steps":
 		return TierReadOnly
-	case "fs_edit", "fs.edit":
+	case "fs_edit", "fs.edit", "fs_write", "fs.write":
 		return TierWorkspaceWrite
 	case "shell_exec", "shell.exec":
 		return TierExecShell

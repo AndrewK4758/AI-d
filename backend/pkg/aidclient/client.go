@@ -50,12 +50,35 @@ type StartRunRequest struct {
 }
 
 type RunSummary struct {
+	RunID         string `json:"run_id"`
+	SessionID     string `json:"session_id"`
+	Status        string `json:"status"`
+	QueuePosition int64  `json:"queue_position,omitempty"`
+	PolicyProfile string `json:"policy_profile,omitempty"`
+	Model         string `json:"model"`
+	CreatedAtNS   int64  `json:"created_at_ns"`
+	FinishedAtNS  int64  `json:"finished_at_ns,omitempty"`
+}
+
+type SteerRunResponse struct {
+	SteerID      string `json:"steer_id"`
 	RunID        string `json:"run_id"`
 	SessionID    string `json:"session_id"`
-	Status       string `json:"status"`
-	Model        string `json:"model"`
+	Mode         string `json:"mode"`
+	Applied      bool   `json:"applied"`
+	PendingCount int64  `json:"pending_count"`
 	CreatedAtNS  int64  `json:"created_at_ns"`
-	FinishedAtNS int64  `json:"finished_at_ns,omitempty"`
+}
+
+type SessionQueueResponse struct {
+	SessionID   string       `json:"session_id"`
+	ActiveRunID string       `json:"active_run_id,omitempty"`
+	Queued      []RunSummary `json:"queued"`
+}
+
+type ClearQueueResponse struct {
+	SessionID    string `json:"session_id"`
+	ClearedCount int64  `json:"cleared_count"`
 }
 
 type RunDetail struct {
@@ -127,6 +150,25 @@ func (c *Client) GetRun(ctx context.Context, runID string) (RunDetail, error) {
 func (c *Client) CancelRun(ctx context.Context, runID string) (RunSummary, error) {
 	var out RunSummary
 	return out, c.doJSON(ctx, http.MethodPost, "/v1/runs/"+runID+"/cancel", nil, http.StatusOK, &out)
+}
+
+func (c *Client) SteerRun(ctx context.Context, runID, message, mode string) (SteerRunResponse, error) {
+	var out SteerRunResponse
+	body := map[string]string{"message": message}
+	if mode != "" {
+		body["mode"] = mode
+	}
+	return out, c.doJSON(ctx, http.MethodPost, "/v1/runs/"+runID+"/steer", body, http.StatusOK, &out)
+}
+
+func (c *Client) GetSessionQueue(ctx context.Context, sessionID string) (SessionQueueResponse, error) {
+	var out SessionQueueResponse
+	return out, c.doJSON(ctx, http.MethodGet, "/v1/sessions/"+sessionID+"/queue", nil, http.StatusOK, &out)
+}
+
+func (c *Client) ClearSessionQueue(ctx context.Context, sessionID string) (ClearQueueResponse, error) {
+	var out ClearQueueResponse
+	return out, c.doJSON(ctx, http.MethodDelete, "/v1/sessions/"+sessionID+"/queue", nil, http.StatusOK, &out)
 }
 
 func (c *Client) ListSessions(ctx context.Context) ([]map[string]any, error) {

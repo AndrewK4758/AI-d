@@ -31,16 +31,30 @@ import (
 
 const defaultAppName = "aid"
 const defaultUserID = "local"
+const maxSteerContinuations = 16
+
+var ErrRunNotActive = errors.New("run is no longer active")
 
 type RunStatus string
 
 const (
+	RunStatusQueued          RunStatus = "queued"
 	RunStatusRunning         RunStatus = "running"
 	RunStatusWaitingApproval RunStatus = "waiting_approval"
 	RunStatusCompleted       RunStatus = "completed"
 	RunStatusFailed          RunStatus = "failed"
 	RunStatusCancelled       RunStatus = "cancelled"
 )
+
+type StepItem = tools.StepItem
+
+type SteerRecord struct {
+	SteerID     string `json:"steer_id"`
+	Message     string `json:"message"`
+	Mode        string `json:"mode"` // inject | interrupt
+	Applied     bool   `json:"applied"`
+	CreatedAtNS int64  `json:"created_at_ns"`
+}
 
 type StartRunParams struct {
 	SessionID     string
@@ -52,16 +66,20 @@ type StartRunParams struct {
 }
 
 type RunRecord struct {
-	RunID        string
-	SessionID    string
-	Status       RunStatus
-	Model        string
-	Prompt       string
-	ResponseText string
-	ThinkingText string
-	Error        string
-	CreatedAtNS  int64
-	FinishedAtNS int64
+	RunID         string
+	SessionID     string
+	Status        RunStatus
+	QueuePosition int64
+	PolicyProfile string
+	Model         string
+	Prompt        string
+	ResponseText  string
+	ThinkingText  string
+	Error         string
+	Steps         []StepItem
+	Steers        []SteerRecord
+	CreatedAtNS   int64
+	FinishedAtNS  int64
 }
 
 type ManagerOptions struct {
@@ -77,9 +95,44 @@ type ManagerOptions struct {
 }
 
 type runEntry struct {
-	mu     sync.RWMutex
-	rec    RunRecord
-	cancel context.CancelFunc
+	mu              sync.RWMutex
+	rec             RunRecord
+	cancel          context.CancelFunc
+	turnCancel      context.CancelFunc
+	pendingSteers   []SteerRecord
+	interruptActive bool
+}
+
+func (e *runEntry) consumeInterrupt() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.interruptActive {
+		return false
+	}
+	e.interruptActive = false
+	return true
+}
+
+func (e *runEntry) hasPendingSteers() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.pendingSteers) > 0
+}
+
+type queuedRun struct {
+	entry         *runEntry
+	agentName     string
+	workspace     string
+	prompt        string
+	modelAlias    string
+	policyProfile string
+	runCtx        context.Context
+	cancel        context.CancelFunc
+}
+
+type sessionQueue struct {
+	active *queuedRun
+	queue  []*queuedRun
 }
 
 type Manager struct {
@@ -98,8 +151,9 @@ type Manager struct {
 	modelFactory           func(alias, sessionID string) model.LLM
 	compactionNCtxOverride int
 
-	mu   sync.RWMutex
-	runs map[string]*runEntry
+	mu        sync.RWMutex
+	runs      map[string]*runEntry
+	sessionsQ map[string]*sessionQueue
 }
 
 func NewManager(opts ManagerOptions) (*Manager, error) {
@@ -163,6 +217,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		modelFactory:           mf,
 		compactionNCtxOverride: opts.CompactionNCtxOverride,
 		runs:                   make(map[string]*runEntry),
+		sessionsQ:              make(map[string]*sessionQueue),
 	}, nil
 }
 
@@ -186,6 +241,19 @@ func (m *Manager) DecideApproval(ctx context.Context, approvalID, decision, reas
 	return m.broker.Decide(ctx, approvalID, decision, reason, decidedBy)
 }
 
+func cloneRunRecord(rec RunRecord) RunRecord {
+	out := rec
+	if len(rec.Steps) > 0 {
+		out.Steps = make([]StepItem, len(rec.Steps))
+		copy(out.Steps, rec.Steps)
+	}
+	if len(rec.Steers) > 0 {
+		out.Steers = make([]SteerRecord, len(rec.Steers))
+		copy(out.Steers, rec.Steers)
+	}
+	return out
+}
+
 func (m *Manager) GetRun(runID string) (RunRecord, error) {
 	m.mu.RLock()
 	e, ok := m.runs[runID]
@@ -195,25 +263,271 @@ func (m *Manager) GetRun(runID string) (RunRecord, error) {
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.rec, nil
+	return cloneRunRecord(e.rec), nil
+}
+
+func (m *Manager) snapshotQueueLocked(sessionID string) (string, []RunRecord) {
+	sq := m.sessionsQ[sessionID]
+	if sq == nil {
+		return "", nil
+	}
+	var activeID string
+	if sq.active != nil {
+		activeID = sq.active.entry.rec.RunID
+	}
+	out := make([]RunRecord, 0, len(sq.queue))
+	for _, qr := range sq.queue {
+		qr.entry.mu.RLock()
+		out = append(out, cloneRunRecord(qr.entry.rec))
+		qr.entry.mu.RUnlock()
+	}
+	return activeID, out
+}
+
+func (m *Manager) publishQueueUpdated(sessionID, activeID string, queued []RunRecord) {
+	if m.pub == nil {
+		return
+	}
+	items := make([]map[string]any, 0, len(queued))
+	for _, r := range queued {
+		items = append(items, map[string]any{
+			"run_id":         r.RunID,
+			"session_id":     r.SessionID,
+			"prompt":         r.Prompt,
+			"model":          r.Model,
+			"policy_profile": r.PolicyProfile,
+			"queue_position": r.QueuePosition,
+			"status":         string(r.Status),
+			"created_at_ns":  r.CreatedAtNS,
+		})
+	}
+	m.pub.PublishEvent("run.queue.updated", "", sessionID, activeID, map[string]any{
+		"session_id":    sessionID,
+		"active_run_id": activeID,
+		"queued":        items,
+	})
+}
+
+func (m *Manager) GetSessionQueue(sessionID string) (string, []RunRecord) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.snapshotQueueLocked(sessionID)
+}
+
+func (m *Manager) ClearSessionQueue(sessionID string) int {
+	now := time.Now().UnixNano()
+	m.mu.Lock()
+	sq := m.sessionsQ[sessionID]
+	if sq == nil || len(sq.queue) == 0 {
+		m.mu.Unlock()
+		return 0
+	}
+	removed := sq.queue
+	sq.queue = nil
+	for _, qr := range removed {
+		qr.entry.mu.Lock()
+		qr.entry.rec.Status = RunStatusCancelled
+		qr.entry.rec.QueuePosition = 0
+		qr.entry.rec.FinishedAtNS = now
+		qr.entry.mu.Unlock()
+		qr.cancel()
+	}
+	activeID, queued := m.snapshotQueueLocked(sessionID)
+	m.mu.Unlock()
+
+	for _, qr := range removed {
+		if m.pub != nil {
+			m.pub.PublishEvent("run.cancelled", "", sessionID, qr.entry.rec.RunID, map[string]any{
+				"run_id":     qr.entry.rec.RunID,
+				"session_id": sessionID,
+			})
+		}
+	}
+	m.publishQueueUpdated(sessionID, activeID, queued)
+	return len(removed)
 }
 
 func (m *Manager) CancelRun(runID string) (RunRecord, error) {
-	m.mu.RLock()
+	m.mu.Lock()
 	e, ok := m.runs[runID]
-	m.mu.RUnlock()
 	if !ok {
+		m.mu.Unlock()
 		return RunRecord{}, store.ErrNotFound
 	}
-	e.cancel()
+	e.mu.RLock()
+	sessionID := e.rec.SessionID
+	e.mu.RUnlock()
+
+	if sq := m.sessionsQ[sessionID]; sq != nil {
+		for idx, qr := range sq.queue {
+			if qr.entry == e {
+				sq.queue = append(sq.queue[:idx], sq.queue[idx+1:]...)
+				for i, rem := range sq.queue {
+					rem.entry.mu.Lock()
+					rem.entry.rec.QueuePosition = int64(i + 1)
+					rem.entry.mu.Unlock()
+				}
+				e.mu.Lock()
+				e.rec.Status = RunStatusCancelled
+				e.rec.QueuePosition = 0
+				e.rec.FinishedAtNS = time.Now().UnixNano()
+				rec := cloneRunRecord(e.rec)
+				e.mu.Unlock()
+				qr.cancel()
+				activeID, queued := m.snapshotQueueLocked(sessionID)
+				m.mu.Unlock()
+
+				if m.pub != nil {
+					m.pub.PublishEvent("run.cancelled", "", sessionID, runID, map[string]any{
+						"run_id":     runID,
+						"session_id": sessionID,
+					})
+				}
+				m.publishQueueUpdated(sessionID, activeID, queued)
+				return rec, nil
+			}
+		}
+	}
+	m.mu.Unlock()
+
 	e.mu.Lock()
+	runCancel := e.cancel
+	turnCancel := e.turnCancel
 	if e.rec.Status == RunStatusRunning || e.rec.Status == RunStatusWaitingApproval {
 		e.rec.Status = RunStatusCancelled
 		e.rec.FinishedAtNS = time.Now().UnixNano()
 	}
-	rec := e.rec
+	rec := cloneRunRecord(e.rec)
 	e.mu.Unlock()
+
+	if runCancel != nil {
+		runCancel()
+	}
+	if turnCancel != nil {
+		turnCancel()
+	}
+	if m.pub != nil {
+		m.pub.PublishEvent("run.cancelled", "", sessionID, runID, map[string]any{
+			"run_id":     runID,
+			"session_id": sessionID,
+		})
+	}
 	return rec, nil
+}
+
+func (m *Manager) SteerRun(_ context.Context, runID, message, mode string) (SteerRecord, int, error) {
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "" {
+		return SteerRecord{}, 0, errors.New("steer message is required")
+	}
+	normMode := strings.TrimSpace(strings.ToLower(mode))
+	if normMode == "" {
+		normMode = "inject"
+	}
+	if normMode != "inject" && normMode != "interrupt" {
+		return SteerRecord{}, 0, fmt.Errorf("invalid steer mode %q (expected inject or interrupt)", mode)
+	}
+
+	safeMsg := trimmed
+	if m.scanner != nil {
+		sb, _, err := m.scanner.ScrubBytes([]byte(trimmed))
+		if err != nil {
+			return SteerRecord{}, 0, fmt.Errorf("scrub steer message (fail closed): %w", err)
+		}
+		safeMsg = string(sb)
+	}
+
+	m.mu.RLock()
+	e, ok := m.runs[runID]
+	m.mu.RUnlock()
+	if !ok {
+		return SteerRecord{}, 0, store.ErrNotFound
+	}
+
+	e.mu.Lock()
+	if e.rec.Status == RunStatusCompleted || e.rec.Status == RunStatusFailed || e.rec.Status == RunStatusCancelled {
+		e.mu.Unlock()
+		return SteerRecord{}, 0, ErrRunNotActive
+	}
+	sr := SteerRecord{
+		SteerID:     newSteerID(),
+		Message:     safeMsg,
+		Mode:        normMode,
+		Applied:     false,
+		CreatedAtNS: time.Now().UnixNano(),
+	}
+	e.rec.Steers = append(e.rec.Steers, sr)
+	e.pendingSteers = append(e.pendingSteers, sr)
+	pendingCount := len(e.pendingSteers)
+	sessionID := e.rec.SessionID
+	var tc context.CancelFunc
+	if normMode == "interrupt" && e.turnCancel != nil && e.rec.Status == RunStatusRunning {
+		e.interruptActive = true
+		tc = e.turnCancel
+	}
+	e.mu.Unlock()
+
+	if tc != nil {
+		tc()
+	}
+
+	if m.pub != nil {
+		m.pub.PublishEvent("run.steered", "", sessionID, runID, map[string]any{
+			"steer_id":      sr.SteerID,
+			"run_id":        runID,
+			"session_id":    sessionID,
+			"message":       sr.Message,
+			"mode":          sr.Mode,
+			"pending_count": pendingCount,
+			"created_at_ns": sr.CreatedAtNS,
+		})
+	}
+	return sr, pendingCount, nil
+}
+
+func (m *Manager) drainPendingSteers(entry *runEntry) []SteerRecord {
+	entry.mu.Lock()
+	if len(entry.pendingSteers) == 0 {
+		entry.mu.Unlock()
+		return nil
+	}
+	drained := make([]SteerRecord, len(entry.pendingSteers))
+	copy(drained, entry.pendingSteers)
+	entry.pendingSteers = nil
+	for _, d := range drained {
+		for i := range entry.rec.Steers {
+			if entry.rec.Steers[i].SteerID == d.SteerID {
+				entry.rec.Steers[i].Applied = true
+			}
+		}
+	}
+	sessionID := entry.rec.SessionID
+	runID := entry.rec.RunID
+	entry.mu.Unlock()
+
+	if m.pub != nil {
+		for _, d := range drained {
+			m.pub.PublishEvent("run.steer.applied", "", sessionID, runID, map[string]any{
+				"steer_id":   d.SteerID,
+				"run_id":     runID,
+				"session_id": sessionID,
+				"message":    d.Message,
+				"mode":       d.Mode,
+			})
+		}
+	}
+	return drained
+}
+
+func formatSteeringPrompt(steers []SteerRecord) string {
+	var sb strings.Builder
+	sb.WriteString("[USER STEERING UPDATE — apply immediately on this turn]\n")
+	for _, sr := range steers {
+		sb.WriteString("- ")
+		sb.WriteString(sr.Message)
+		sb.WriteByte('\n')
+	}
+	return sb.String()
 }
 
 func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecord, error) {
@@ -281,34 +595,144 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 	runCtx, cancel := context.WithCancel(context.Background())
 	entry := &runEntry{
 		rec: RunRecord{
-			RunID:       runID,
-			SessionID:   sessionID,
-			Status:      RunStatusRunning,
-			Model:       modelAlias,
-			Prompt:      params.Prompt,
-			CreatedAtNS: time.Now().UnixNano(),
+			RunID:         runID,
+			SessionID:     sessionID,
+			Status:        RunStatusRunning,
+			PolicyProfile: policyProfile,
+			Model:         modelAlias,
+			Prompt:        params.Prompt,
+			CreatedAtNS:   time.Now().UnixNano(),
 		},
 		cancel: cancel,
 	}
-	m.mu.Lock()
-	m.runs[runID] = entry
-	m.mu.Unlock()
-
-	if m.pub != nil {
-		m.pub.PublishEvent("run.started", "", sessionID, runID, map[string]any{
-			"run_id":     runID,
-			"session_id": sessionID,
-			"model":      modelAlias,
-			"prompt":     params.Prompt,
-		})
+	qr := &queuedRun{
+		entry:         entry,
+		agentName:     agentName,
+		workspace:     ws,
+		prompt:        params.Prompt,
+		modelAlias:    modelAlias,
+		policyProfile: policyProfile,
+		runCtx:        runCtx,
+		cancel:        cancel,
 	}
 
-	go m.executeRun(runCtx, entry, agentName, ws, params.Prompt, modelAlias)
-	return entry.rec, nil
+	var startLoop bool
+	var activeID string
+	var queuedSnap []RunRecord
+	var recCopy RunRecord
+
+	m.mu.Lock()
+	m.runs[runID] = entry
+	sq := m.sessionsQ[sessionID]
+	if sq == nil {
+		sq = &sessionQueue{}
+		m.sessionsQ[sessionID] = sq
+	}
+	if sq.active == nil {
+		entry.rec.Status = RunStatusRunning
+		entry.rec.QueuePosition = 0
+		sq.active = qr
+		startLoop = true
+	} else {
+		entry.rec.Status = RunStatusQueued
+		entry.rec.QueuePosition = int64(len(sq.queue) + 1)
+		sq.queue = append(sq.queue, qr)
+		activeID, queuedSnap = m.snapshotQueueLocked(sessionID)
+	}
+	recCopy = cloneRunRecord(entry.rec)
+	m.mu.Unlock()
+
+	if startLoop {
+		if m.pub != nil {
+			m.pub.PublishEvent("run.started", "", sessionID, runID, map[string]any{
+				"run_id":         runID,
+				"session_id":     sessionID,
+				"model":          modelAlias,
+				"policy_profile": policyProfile,
+				"prompt":         params.Prompt,
+			})
+		}
+		go m.runSessionLoop(sessionID)
+	} else {
+		if m.pub != nil {
+			m.pub.PublishEvent("run.queued", "", sessionID, runID, map[string]any{
+				"run_id":         runID,
+				"session_id":     sessionID,
+				"model":          modelAlias,
+				"policy_profile": policyProfile,
+				"prompt":         params.Prompt,
+				"queue_position": recCopy.QueuePosition,
+			})
+		}
+		m.publishQueueUpdated(sessionID, activeID, queuedSnap)
+	}
+	return recCopy, nil
 }
 
-func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, workspace, prompt, modelAlias string) {
-	defer entry.cancel()
+func (m *Manager) runSessionLoop(sessionID string) {
+	for {
+		m.mu.RLock()
+		sq := m.sessionsQ[sessionID]
+		var qr *queuedRun
+		if sq != nil {
+			qr = sq.active
+		}
+		m.mu.RUnlock()
+		if qr == nil {
+			return
+		}
+
+		if qr.runCtx.Err() == nil {
+			m.executeRun(qr)
+		}
+
+		var next *queuedRun
+		var nextRec RunRecord
+		var activeID string
+		var queuedSnap []RunRecord
+		m.mu.Lock()
+		sq = m.sessionsQ[sessionID]
+		if sq == nil || len(sq.queue) == 0 {
+			delete(m.sessionsQ, sessionID)
+			m.mu.Unlock()
+			m.publishQueueUpdated(sessionID, "", nil)
+			return
+		}
+		next = sq.queue[0]
+		sq.queue = sq.queue[1:]
+		for i, rem := range sq.queue {
+			rem.entry.mu.Lock()
+			rem.entry.rec.QueuePosition = int64(i + 1)
+			rem.entry.mu.Unlock()
+		}
+		sq.active = next
+		next.entry.mu.Lock()
+		if next.entry.rec.Status == RunStatusQueued {
+			next.entry.rec.Status = RunStatusRunning
+			next.entry.rec.QueuePosition = 0
+		}
+		nextRec = cloneRunRecord(next.entry.rec)
+		next.entry.mu.Unlock()
+		activeID, queuedSnap = m.snapshotQueueLocked(sessionID)
+		m.mu.Unlock()
+
+		if m.pub != nil && nextRec.Status == RunStatusRunning {
+			m.pub.PublishEvent("run.started", "", sessionID, nextRec.RunID, map[string]any{
+				"run_id":         nextRec.RunID,
+				"session_id":     sessionID,
+				"model":          nextRec.Model,
+				"policy_profile": nextRec.PolicyProfile,
+				"prompt":         nextRec.Prompt,
+			})
+		}
+		m.publishQueueUpdated(sessionID, activeID, queuedSnap)
+	}
+}
+
+func (m *Manager) executeRun(qr *queuedRun) {
+	entry := qr.entry
+	ctx := qr.runCtx
+	defer qr.cancel()
 
 	setStatus := func(st RunStatus, errMsg string) {
 		entry.mu.Lock()
@@ -325,14 +749,30 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 	}
 
 	builtInTools, err := tools.BuildWorkspaceTools(tools.PackOptions{
-		WorkspaceRoot:   workspace,
+		WorkspaceRoot:   qr.workspace,
 		Sandbox:         m.sandbox,
 		ArtifactService: m.artifacts,
 		MemoryService:   m.memory,
 		Scanner:         m.scanner,
-		AppName:         agentName,
+		AppName:         qr.agentName,
 		UserID:          defaultUserID,
 		SessionID:       entry.rec.SessionID,
+		OnStepsUpdated: func(steps []tools.StepItem) {
+			copied := make([]StepItem, len(steps))
+			copy(copied, steps)
+			entry.mu.Lock()
+			entry.rec.Steps = copied
+			sid := entry.rec.SessionID
+			rid := entry.rec.RunID
+			entry.mu.Unlock()
+			if m.pub != nil {
+				m.pub.PublishEvent("run.steps.updated", "", sid, rid, map[string]any{
+					"run_id":     rid,
+					"session_id": sid,
+					"steps":      copied,
+				})
+			}
+		},
 	})
 	if err != nil {
 		setStatus(RunStatusFailed, err.Error())
@@ -348,15 +788,16 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 	}
 	allToolsets := append(mcpSets, m.extraToolsets...)
 
+	runPolicyEngine := policy.NewEngineForProfile(m.cfg.Policy.Rules, qr.policyProfile)
 	polPlugin, err := policy.NewPlugin(
-		m.policyEngine,
+		runPolicyEngine,
 		m.broker,
 		entry.rec.SessionID,
 		entry.rec.RunID,
 		func(st string) { setStatus(RunStatus(st), "") },
 		policy.PluginOffloadConfig{
 			Artifacts: m.artifacts,
-			AppName:   agentName,
+			AppName:   qr.agentName,
 			UserID:    defaultUserID,
 		},
 	)
@@ -366,11 +807,31 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 		return
 	}
 
-	modelLLM := m.modelFactory(modelAlias, entry.rec.SessionID)
+	steerPlugin, err := plugin.New(plugin.Config{
+		Name: "aid-steer",
+		BeforeModelCallback: func(_ agent.Context, llmRequest *model.LLMRequest) (*model.LLMResponse, error) {
+			drained := m.drainPendingSteers(entry)
+			if len(drained) == 0 {
+				return nil, nil
+			}
+			llmRequest.Contents = append(llmRequest.Contents, &genai.Content{
+				Role:  genai.RoleUser,
+				Parts: []*genai.Part{{Text: formatSteeringPrompt(drained)}},
+			})
+			return nil, nil
+		},
+	})
+	if err != nil {
+		setStatus(RunStatusFailed, err.Error())
+		m.emitFailure(entry.rec.SessionID, entry.rec.RunID, err.Error())
+		return
+	}
+
+	modelLLM := m.modelFactory(qr.modelAlias, entry.rec.SessionID)
 	ag, err := llmagent.New(llmagent.Config{
-		Name:        agentName,
+		Name:        qr.agentName,
 		Description: "aid workspace engineering agent",
-		Instruction: "You are aid, a concise engineering assistant working strictly inside the configured workspace.",
+		Instruction: "You are aid, a concise engineering assistant working strictly inside the configured workspace. On multi-step tasks (3+ steps), call update_steps to maintain a live checklist and mark steps in_progress and done as you go.",
 		Model:       modelLLM,
 		Tools:       builtInTools,
 		Toolsets:    allToolsets,
@@ -381,9 +842,9 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 		return
 	}
 
-	compCfg := buildWatermarkedCompaction(ctx, m.gw, m.scanner, m.pub, modelLLM, modelAlias, entry.rec.SessionID, entry.rec.RunID, m.compactionNCtxOverride)
+	compCfg := buildWatermarkedCompaction(ctx, m.gw, m.scanner, m.pub, modelLLM, qr.modelAlias, entry.rec.SessionID, entry.rec.RunID, m.compactionNCtxOverride)
 	r, err := runner.New(runner.Config{
-		AppName:           agentName,
+		AppName:           qr.agentName,
 		Agent:             ag,
 		SessionService:    m.sessions,
 		ArtifactService:   m.artifacts,
@@ -391,7 +852,7 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 		Compaction:        compCfg,
 		AutoCreateSession: true,
 		PluginConfig: runner.PluginConfig{
-			Plugins: []*plugin.Plugin{polPlugin},
+			Plugins: []*plugin.Plugin{polPlugin, steerPlugin},
 		},
 	})
 	if err != nil {
@@ -400,78 +861,116 @@ func (m *Manager) executeRun(ctx context.Context, entry *runEntry, agentName, wo
 		return
 	}
 
-	userMsg := &genai.Content{
+	currentMsg := &genai.Content{
 		Role:  genai.RoleUser,
-		Parts: []*genai.Part{{Text: prompt}},
+		Parts: []*genai.Part{{Text: qr.prompt}},
 	}
 
 	var respBuf, thinkBuf strings.Builder
-	var streamedTextInTurn, streamedThinkInTurn bool
-	for ev, err := range r.Run(ctx, defaultUserID, entry.rec.SessionID, userMsg, agent.RunConfig{
-		StreamingMode: agent.StreamingModeSSE,
-	}) {
-		if err != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
-				setStatus(RunStatusCancelled, "")
-			} else {
-				setStatus(RunStatusFailed, err.Error())
-				m.emitFailure(entry.rec.SessionID, entry.rec.RunID, err.Error())
+	for attempt := 0; attempt <= maxSteerContinuations; attempt++ {
+		turnCtx, turnCancel := context.WithCancel(ctx)
+		entry.mu.Lock()
+		entry.turnCancel = turnCancel
+		entry.mu.Unlock()
+
+		var streamedTextInTurn, streamedThinkInTurn bool
+		var runErr error
+		for ev, err := range r.Run(turnCtx, defaultUserID, entry.rec.SessionID, currentMsg, agent.RunConfig{
+			StreamingMode: agent.StreamingModeSSE,
+		}) {
+			if err != nil {
+				runErr = err
+				break
 			}
-			return
-		}
-		if ev == nil || ev.Content == nil {
-			continue
-		}
-		for _, p := range ev.Content.Parts {
-			if p == nil || p.Text == "" {
+			if ev == nil || ev.Content == nil {
 				continue
 			}
-			if p.Thought {
-				if !ev.Partial && streamedThinkInTurn {
+			for _, p := range ev.Content.Parts {
+				if p == nil || p.Text == "" {
 					continue
 				}
-				if ev.Partial {
-					streamedThinkInTurn = true
-				}
-				thinkBuf.WriteString(p.Text)
-				entry.mu.Lock()
-				entry.rec.ThinkingText = thinkBuf.String()
-				entry.mu.Unlock()
-				if m.pub != nil {
-					m.pub.PublishEvent("run.thinking", "", entry.rec.SessionID, entry.rec.RunID, map[string]any{
-						"run_id": entry.rec.RunID,
-						"delta":  p.Text,
-					})
-				}
-			} else {
-				if !ev.Partial && streamedTextInTurn {
-					continue
-				}
-				if ev.Partial {
-					streamedTextInTurn = true
-				}
-				respBuf.WriteString(p.Text)
-				entry.mu.Lock()
-				entry.rec.ResponseText = respBuf.String()
-				entry.mu.Unlock()
-				if m.pub != nil {
-					m.pub.PublishEvent("run.token", "", entry.rec.SessionID, entry.rec.RunID, map[string]any{
-						"run_id": entry.rec.RunID,
-						"delta":  p.Text,
-					})
+				if p.Thought {
+					if !ev.Partial && streamedThinkInTurn {
+						continue
+					}
+					if ev.Partial {
+						streamedThinkInTurn = true
+					}
+					thinkBuf.WriteString(p.Text)
+					entry.mu.Lock()
+					entry.rec.ThinkingText = thinkBuf.String()
+					entry.mu.Unlock()
+					if m.pub != nil {
+						m.pub.PublishEvent("run.thinking", "", entry.rec.SessionID, entry.rec.RunID, map[string]any{
+							"run_id": entry.rec.RunID,
+							"delta":  p.Text,
+						})
+					}
+				} else {
+					if !ev.Partial && streamedTextInTurn {
+						continue
+					}
+					if ev.Partial {
+						streamedTextInTurn = true
+					}
+					respBuf.WriteString(p.Text)
+					entry.mu.Lock()
+					entry.rec.ResponseText = respBuf.String()
+					entry.mu.Unlock()
+					if m.pub != nil {
+						m.pub.PublishEvent("run.token", "", entry.rec.SessionID, entry.rec.RunID, map[string]any{
+							"run_id": entry.rec.RunID,
+							"delta":  p.Text,
+						})
+					}
 				}
 			}
+			if !ev.Partial {
+				streamedTextInTurn = false
+				streamedThinkInTurn = false
+			}
 		}
-		if !ev.Partial {
-			streamedTextInTurn = false
-			streamedThinkInTurn = false
+
+		interrupted := ctx.Err() == nil && entry.consumeInterrupt()
+		turnCancel()
+		entry.mu.Lock()
+		entry.turnCancel = nil
+		entry.mu.Unlock()
+
+		if ctx.Err() != nil {
+			setStatus(RunStatusCancelled, "")
+			return
 		}
+		if interrupted || (runErr == nil && entry.hasPendingSteers()) {
+			drained := m.drainPendingSteers(entry)
+			if len(drained) > 0 {
+				if respBuf.Len() > 0 && !strings.HasSuffix(respBuf.String(), "\n") {
+					respBuf.WriteByte('\n')
+				}
+				currentMsg = &genai.Content{
+					Role:  genai.RoleUser,
+					Parts: []*genai.Part{{Text: formatSteeringPrompt(drained)}},
+				}
+				continue
+			}
+			if runErr != nil {
+				setStatus(RunStatusFailed, runErr.Error())
+				m.emitFailure(entry.rec.SessionID, entry.rec.RunID, runErr.Error())
+				return
+			}
+		}
+		if runErr != nil {
+			setStatus(RunStatusFailed, runErr.Error())
+			m.emitFailure(entry.rec.SessionID, entry.rec.RunID, runErr.Error())
+			return
+		}
+		break
 	}
 
 	setStatus(RunStatusCompleted, "")
 	if m.memory != nil {
 		if got, gerr := m.sessions.Get(context.Background(), &session.GetRequest{
-			AppName:   agentName,
+			AppName:   qr.agentName,
 			UserID:    defaultUserID,
 			SessionID: entry.rec.SessionID,
 		}); gerr == nil {
@@ -501,4 +1000,10 @@ func newRunID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return "run_" + hex.EncodeToString(b[:])
+}
+
+func newSteerID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "str_" + hex.EncodeToString(b[:])
 }

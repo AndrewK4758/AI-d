@@ -240,3 +240,269 @@ func TestGatewayLLMOverPlane1MockLlamaSwap(t *testing.T) {
 		t.Fatalf("expected adk-internal proxy trace, got %+v", traces)
 	}
 }
+
+type blockingModel struct {
+	started chan string
+	release chan struct{}
+	order   chan string
+}
+
+func (m *blockingModel) Name() string                  { return "blocking" }
+func (m *blockingModel) Capabilities() model.Capabilities { return model.Capabilities{AcceptsOutputSchemaAndTools: true} }
+
+func (m *blockingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		var prompt string
+		if len(req.Contents) > 0 && len(req.Contents[len(req.Contents)-1].Parts) > 0 {
+			prompt = req.Contents[len(req.Contents)-1].Parts[0].Text
+		}
+		m.started <- prompt
+		if strings.Contains(prompt, "block-first") {
+			select {
+			case <-m.release:
+			case <-ctx.Done():
+				yield(nil, ctx.Err())
+				return
+			}
+		}
+		m.order <- prompt
+		yield(&model.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done:" + prompt}}},
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestManagerPerSessionQueueFIFOAndCancel(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "queue.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	bm := &blockingModel{
+		started: make(chan string, 8),
+		release: make(chan struct{}),
+		order:   make(chan string, 8),
+	}
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return bm },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ws := t.TempDir()
+	r1, err := mgr.StartRun(ctx, runtime.StartRunParams{SessionID: "ses_q", Prompt: "block-first", WorkspaceRoot: ws})
+	if err != nil || r1.Status != runtime.RunStatusRunning {
+		t.Fatalf("StartRun r1 = %+v err=%v", r1, err)
+	}
+	<-bm.started
+
+	r2, err := mgr.StartRun(ctx, runtime.StartRunParams{SessionID: "ses_q", Prompt: "second", WorkspaceRoot: ws})
+	if err != nil || r2.Status != runtime.RunStatusQueued || r2.QueuePosition != 1 {
+		t.Fatalf("StartRun r2 = %+v err=%v", r2, err)
+	}
+	r3, err := mgr.StartRun(ctx, runtime.StartRunParams{SessionID: "ses_q", Prompt: "third", WorkspaceRoot: ws})
+	if err != nil || r3.Status != runtime.RunStatusQueued || r3.QueuePosition != 2 {
+		t.Fatalf("StartRun r3 = %+v err=%v", r3, err)
+	}
+
+	if _, err := mgr.CancelRun(r2.RunID); err != nil {
+		t.Fatalf("CancelRun r2: %v", err)
+	}
+	activeID, queued := mgr.GetSessionQueue("ses_q")
+	if activeID != r1.RunID || len(queued) != 1 || queued[0].RunID != r3.RunID || queued[0].QueuePosition != 1 {
+		t.Fatalf("unexpected queue after cancel: active=%s queued=%+v", activeID, queued)
+	}
+
+	close(bm.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got3, _ := mgr.GetRun(r3.RunID)
+		if got3.Status == runtime.RunStatusCompleted {
+			if !strings.Contains(got3.ResponseText, "done:third") {
+				t.Fatalf("unexpected r3 response: %+v", got3)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("r3 did not complete after r1 finished")
+}
+
+type steerTestModel struct {
+	step         atomic.Int32
+	injectSeen   chan string
+	interruptHit chan struct{}
+	releaseHang  chan struct{}
+	mode         string
+}
+
+func (m *steerTestModel) Name() string                  { return "steer-model" }
+func (m *steerTestModel) Capabilities() model.Capabilities { return model.Capabilities{AcceptsOutputSchemaAndTools: true} }
+
+func (m *steerTestModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		n := m.step.Add(1)
+		var lastText strings.Builder
+		for _, c := range req.Contents {
+			if c == nil {
+				continue
+			}
+			for _, p := range c.Parts {
+				if p != nil && p.Text != "" {
+					lastText.WriteString(p.Text)
+					lastText.WriteByte('\n')
+				}
+			}
+		}
+		all := lastText.String()
+		if m.mode == "inject" && n == 1 {
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "fc_steps",
+							Name: "update_steps",
+							Args: map[string]any{
+								"steps": []map[string]any{
+									{"title": "Inspect code", "status": "done"},
+									{"title": "Apply steer", "status": "in_progress"},
+								},
+							},
+						},
+					}},
+				},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		if strings.Contains(all, "STEERING UPDATE") {
+			select {
+			case m.injectSeen <- all:
+			default:
+			}
+			yield(&model.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "steered-ok"}}},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		if m.mode == "interrupt" && n == 1 {
+			select {
+			case m.interruptHit <- struct{}{}:
+			default:
+			}
+			select {
+			case <-m.releaseHang:
+			case <-ctx.Done():
+				yield(nil, ctx.Err())
+				return
+			}
+		}
+		yield(&model.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "initial"}}},
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestManagerMidRunSteeringInjectAndInterrupt(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "steer.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+
+	// 1. Interrupt mode cancels hanging turn 1 and immediately redirects.
+	im := &steerTestModel{
+		mode:         "interrupt",
+		injectSeen:   make(chan string, 2),
+		interruptHit: make(chan struct{}, 2),
+		releaseHang:  make(chan struct{}),
+	}
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return im },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	runInt, err := mgr.StartRun(ctx, runtime.StartRunParams{SessionID: "ses_int", Prompt: "start slow", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatalf("StartRun interrupt: %v", err)
+	}
+	<-im.interruptHit
+	if _, _, err := mgr.SteerRun(ctx, runInt.RunID, "pivot to tests", "interrupt"); err != nil {
+		t.Fatalf("SteerRun interrupt: %v", err)
+	}
+	select {
+	case seen := <-im.injectSeen:
+		if !strings.Contains(seen, "pivot to tests") {
+			t.Fatalf("expected steer text in redirected turn, got %q", seen)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for interrupt steer")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := mgr.GetRun(runInt.RunID)
+		if got.Status == runtime.RunStatusCompleted {
+			if len(got.Steers) != 1 || !got.Steers[0].Applied {
+				t.Fatalf("expected applied steer record, got %+v", got.Steers)
+			}
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 2. Inject mode + update_steps tool persistence.
+	jm := &steerTestModel{
+		mode:       "inject",
+		injectSeen: make(chan string, 2),
+	}
+	mgr2, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return jm },
+	})
+	if err != nil {
+		t.Fatalf("NewManager 2: %v", err)
+	}
+	runInj, err := mgr2.StartRun(ctx, runtime.StartRunParams{SessionID: "ses_inj", Prompt: "do steps", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatalf("StartRun inject: %v", err)
+	}
+	if _, _, err := mgr2.SteerRun(ctx, runInj.RunID, "keep it concise", "inject"); err != nil {
+		t.Fatalf("SteerRun inject: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := mgr2.GetRun(runInj.RunID)
+		if got.Status == runtime.RunStatusCompleted {
+			if len(got.Steps) != 2 || got.Steps[0].Title != "Inspect code" || got.Steps[0].Status != "done" {
+				t.Fatalf("unexpected RunDetail.Steps: %+v", got.Steps)
+			}
+			if len(got.Steers) != 1 || !got.Steers[0].Applied {
+				t.Fatalf("expected applied inject steer, got %+v", got.Steers)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("inject run did not complete")
+}

@@ -264,4 +264,22 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 		t.Fatalf("GET /v1/evals/missing: resp=%v err=%v", evMissing, err)
 	}
 	_ = evMissing.Body.Close()
+
+	// 10. Queue and steer endpoints behave safely when runtime is unattached
+	qResp, err := client.Get("http://unix/v1/sessions/ses_demo/queue")
+	if err != nil || qResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/sessions/ses_demo/queue: resp=%v err=%v", qResp, err)
+	}
+	_ = qResp.Body.Close()
+	delReq, _ := http.NewRequest(http.MethodDelete, "http://unix/v1/sessions/ses_demo/queue", nil)
+	delResp, err := client.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /v1/sessions/ses_demo/queue: resp=%v err=%v", delResp, err)
+	}
+	_ = delResp.Body.Close()
+	stResp, err := client.Post("http://unix/v1/runs/missing/steer", "application/json", strings.NewReader(`{"message":"focus","mode":"inject"}`))
+	if err != nil || stResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /v1/runs/missing/steer: resp=%v err=%v", stResp, err)
+	}
+	_ = stResp.Body.Close()
 }
