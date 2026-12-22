@@ -36,9 +36,21 @@ func TestResolveWorkspacePathConfinement(t *testing.T) {
 		}
 	}
 
+	outsideDir := t.TempDir()
+	escapeDir := filepath.Join(ws, "escape_dir")
+	if err := os.Symlink(outsideDir, escapeDir); err == nil {
+		if _, err := tools.ResolveWorkspacePath(ws, "escape_dir/newsub/deep/file.txt"); err == nil {
+			t.Fatalf("expected multi-level symlink escape rejected")
+		}
+	}
+
 	okPath, err := tools.ResolveWorkspacePath(ws, "sub/file.go")
 	if err != nil || !filepath.IsAbs(okPath) {
 		t.Fatalf("expected valid path inside workspace, got %q err=%v", okPath, err)
+	}
+	nestedPath, err := tools.ResolveWorkspacePath(ws, "newdir/sub/file.go")
+	if err != nil || !filepath.IsAbs(nestedPath) {
+		t.Fatalf("expected multi-level non-existent path inside workspace, got %q err=%v", nestedPath, err)
 	}
 }
 

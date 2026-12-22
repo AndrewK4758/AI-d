@@ -703,6 +703,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 
 		if ingress == egress {
 			// Lossless byte-preserving response pass-through for non-streaming same-dialect calls.
+			usage = extractNonStreamResponse(rawResp, egress).Usage
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(upstreamResp.StatusCode)
 			_, _ = w.Write([]byte(revMap.Restore(string(rawResp))))

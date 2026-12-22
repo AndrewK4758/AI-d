@@ -43,9 +43,20 @@ func ResolveWorkspacePath(workspaceRoot, relPath string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(cleanTarget); err == nil {
 		cleanTarget = resolved
 	} else {
-		parent := filepath.Dir(cleanTarget)
-		if resolvedParent, perr := filepath.EvalSymlinks(parent); perr == nil {
-			cleanTarget = filepath.Join(resolvedParent, filepath.Base(cleanTarget))
+		var tail []string
+		cur := cleanTarget
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			tail = append([]string{filepath.Base(cur)}, tail...)
+			cur = parent
+			if resolvedAnc, aerr := filepath.EvalSymlinks(cur); aerr == nil {
+				parts := append([]string{resolvedAnc}, tail...)
+				cleanTarget = filepath.Join(parts...)
+				break
+			}
 		}
 	}
 	rel, err := filepath.Rel(absRoot, cleanTarget)
