@@ -558,3 +558,64 @@ func TestContextWindowForLlamaSwapModelsFallback(t *testing.T) {
 		t.Fatalf("must not probe /upstream/* endpoints, got %d hits", upstreamHits.Load())
 	}
 }
+
+func TestNonStreamSameDialectPassthroughRecordsUsage(t *testing.T) {
+	ctx := context.Background()
+	rawUpstream := `{"id":"chatcmpl-pt-1","object":"chat.completion","model":"auto","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":18,"total_tokens":60,"prompt_tokens_details":{"cached_tokens":12}}}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, rawUpstream)
+	}))
+	defer upstream.Close()
+
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "pt-usage.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Lanes["local-gpu"] = config.LaneConfig{
+		Driver:        "llamacpp",
+		BaseURL:       upstream.URL,
+		MaxConcurrent: 1,
+		Retries:       config.RetryConfig{MaxAttempts: 1},
+		CircuitBreaker: config.CircuitBreakerConfig{
+			FailureThreshold:  3,
+			OpenDuration:      time.Second,
+			HalfOpenMaxProbes: 1,
+		},
+	}
+	gw, err := gateway.New(gateway.Options{Config: cfg, Store: db, CassettesDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	proxy := httptest.NewServer(gw.ProxyHandler())
+	defer proxy.Close()
+
+	resp, err := http.Post(
+		proxy.URL+"/v1/chat/completions",
+		"application/json",
+		strings.NewReader(`{"model":"local-gpu/auto","stream":false,"messages":[{"role":"user","content":"ping"}]}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /v1/chat/completions: %v", err)
+	}
+	defer resp.Body.Close()
+	gotBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, string(gotBody))
+	}
+	if string(gotBody) != rawUpstream {
+		t.Fatalf("expected lossless passthrough body:\n got: %s\nwant: %s", string(gotBody), rawUpstream)
+	}
+
+	traces, err := db.ListProxyTraces(ctx, store.TraceFilter{})
+	if err != nil || len(traces) != 1 {
+		t.Fatalf("expected 1 persisted trace, got %d err=%v", len(traces), err)
+	}
+	tr := traces[0]
+	if tr.InputTokens != 42 || tr.OutputTokens != 18 || tr.CachedTokens != 12 {
+		t.Fatalf("expected usage (in=42, out=18, cached=12), got (%d, %d, %d)", tr.InputTokens, tr.OutputTokens, tr.CachedTokens)
+	}
+}
