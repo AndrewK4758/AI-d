@@ -11,13 +11,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/control/controlapi"
 	"github.com/ak/aid/backend/internal/eval"
 	"github.com/ak/aid/backend/internal/gateway"
 	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/runtime/policy"
+	"github.com/ak/aid/backend/internal/runtime/tools"
 	"github.com/ak/aid/backend/internal/store"
 )
 
@@ -27,6 +30,8 @@ type ServerConfig struct {
 	ProxyListen   string
 	ControlSocket string
 	Version       string
+	Config        config.Config
+	ConfigPath    string
 	Store         store.Store
 	Broker        *EventBroker
 	Gateway       *gateway.Service
@@ -38,6 +43,8 @@ type ServerConfig struct {
 type Server struct {
 	cfg       ServerConfig
 	startedAt time.Time
+	cfgMu     sync.Mutex
+	liveCfg   config.Config
 }
 
 var _ controlapi.ServerInterface = (*Server)(nil)
@@ -52,9 +59,15 @@ func NewServer(cfg ServerConfig) *Server {
 	if cfg.Broker == nil {
 		cfg.Broker = NewEventBroker(1024)
 	}
+	liveCfg := cfg.Config
+	if len(liveCfg.Lanes) == 0 && liveCfg.Server.ProxyListen == "" && liveCfg.Guardrails.SecretMode == "" {
+		liveCfg = config.DefaultConfig()
+		liveCfg.Server.ProxyListen = cfg.ProxyListen
+	}
 	return &Server{
 		cfg:       cfg,
 		startedAt: time.Now(),
+		liveCfg:   liveCfg,
 	}
 }
 
@@ -118,9 +131,9 @@ func (s *Server) CreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Title != nil {
 		title = *req.Title
 	}
-	policy := ""
+	policyProfile := ""
 	if req.PolicyProfile != nil {
-		policy = *req.PolicyProfile
+		policyProfile = *req.PolicyProfile
 	}
 
 	rec, err := s.cfg.Store.CreateSession(r.Context(), store.CreateSessionParams{
@@ -128,7 +141,7 @@ func (s *Server) CreateSession(w http.ResponseWriter, r *http.Request) {
 		Title:         title,
 		AgentName:     req.AgentName,
 		WorkspaceRoot: req.WorkspaceRoot,
-		PolicyProfile: policy,
+		PolicyProfile: policyProfile,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
@@ -621,35 +634,34 @@ func (s *Server) StartRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, runSummaryToAPI(rec))
 }
 
-func (s *Server) GetRun(w http.ResponseWriter, _ *http.Request, runId string) {
+func (s *Server) runActionOrError(w http.ResponseWriter, runId string, fn func(string) (runtime.RunRecord, error)) (runtime.RunRecord, bool) {
 	if s.cfg.Runtime == nil {
 		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable", "Plane 2 runtime is not attached")
-		return
+		return runtime.RunRecord{}, false
 	}
-	rec, err := s.cfg.Runtime.GetRun(runId)
+	rec, err := fn(runId)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "run_not_found", fmt.Sprintf("run %q not found", runId))
-		return
+		return runtime.RunRecord{}, false
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "runtime_error", err.Error())
+		return runtime.RunRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *Server) GetRun(w http.ResponseWriter, _ *http.Request, runId string) {
+	rec, ok := s.runActionOrError(w, runId, s.cfg.Runtime.GetRun)
+	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, runDetailToAPI(rec))
 }
 
 func (s *Server) CancelRun(w http.ResponseWriter, _ *http.Request, runId string) {
-	if s.cfg.Runtime == nil {
-		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable", "Plane 2 runtime is not attached")
-		return
-	}
-	rec, err := s.cfg.Runtime.CancelRun(runId)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "run_not_found", fmt.Sprintf("run %q not found", runId))
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "runtime_error", err.Error())
+	rec, ok := s.runActionOrError(w, runId, s.cfg.Runtime.CancelRun)
+	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, runSummaryToAPI(rec))
@@ -1327,5 +1339,455 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, controlapi.ErrorResponse{
 		Error:   code,
 		Message: msg,
+	})
+}
+
+func isSecretKey(key string) bool {
+	up := strings.ToUpper(key)
+	for _, needle := range []string{"TOKEN", "SECRET", "KEY", "AUTH", "PASSWORD"} {
+		if strings.Contains(up, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskSecretMap(in map[string]string) *map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if isSecretKey(k) && v != "" {
+			out[k] = "***"
+		} else {
+			out[k] = v
+		}
+	}
+	return &out
+}
+
+func mergeSecretMap(in *map[string]string, existing map[string]string) map[string]string {
+	if in == nil || len(*in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(*in))
+	for k, v := range *in {
+		if v == "***" && isSecretKey(k) && existing != nil && existing[k] != "" {
+			out[k] = existing[k]
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func mcpServerToAPI(m config.MCPServerConfig) controlapi.MCPServerSpec {
+	enabled := m.IsEnabled()
+	spec := controlapi.MCPServerSpec{
+		Name:    m.Name,
+		Enabled: &enabled,
+		Env:     maskSecretMap(m.Env),
+		Headers: maskSecretMap(m.Headers),
+	}
+	if m.Transport != "" {
+		t := controlapi.MCPServerSpecTransport(m.Transport)
+		spec.Transport = &t
+	}
+	if m.Command != "" {
+		v := m.Command
+		spec.Command = &v
+	}
+	if len(m.Args) > 0 {
+		args := append([]string{}, m.Args...)
+		spec.Args = &args
+	}
+	if m.URL != "" {
+		v := m.URL
+		spec.Url = &v
+	}
+	if m.ToolPolicy != "" {
+		p := controlapi.MCPServerSpecToolPolicy(m.ToolPolicy)
+		spec.ToolPolicy = &p
+	}
+	return spec
+}
+
+func apiToMCPServer(spec controlapi.MCPServerSpec, existing *config.MCPServerConfig) config.MCPServerConfig {
+	var prevEnv, prevHeaders map[string]string
+	var prevTierDefaults map[string]string
+	if existing != nil {
+		prevEnv = existing.Env
+		prevHeaders = existing.Headers
+		prevTierDefaults = existing.TierDefaults
+	}
+	var args []string
+	if spec.Args != nil {
+		args = append([]string{}, *spec.Args...)
+	}
+	transport := ""
+	if spec.Transport != nil {
+		transport = string(*spec.Transport)
+	}
+	toolPolicy := ""
+	if spec.ToolPolicy != nil {
+		toolPolicy = string(*spec.ToolPolicy)
+	}
+	return config.MCPServerConfig{
+		Name:         strings.TrimSpace(spec.Name),
+		Enabled:      spec.Enabled,
+		Transport:    transport,
+		Command:      strings.TrimSpace(derefStr(spec.Command)),
+		Args:         args,
+		Env:          mergeSecretMap(spec.Env, prevEnv),
+		URL:          strings.TrimSpace(derefStr(spec.Url)),
+		Headers:      mergeSecretMap(spec.Headers, prevHeaders),
+		ToolPolicy:   toolPolicy,
+		TierDefaults: prevTierDefaults,
+	}
+}
+
+func probeToAPI(p tools.MCPProbeResult) controlapi.MCPProbeResult {
+	var errPtr, namePtr, verPtr *string
+	if p.Error != "" {
+		v := p.Error
+		errPtr = &v
+	}
+	if p.ServerName != "" {
+		v := p.ServerName
+		namePtr = &v
+	}
+	if p.ServerVersion != "" {
+		v := p.ServerVersion
+		verPtr = &v
+	}
+	var toolsPtr *[]string
+	if len(p.Tools) > 0 {
+		list := append([]string{}, p.Tools...)
+		toolsPtr = &list
+	}
+	return controlapi.MCPProbeResult{
+		Name:          p.Name,
+		Connected:     p.Connected,
+		Transport:     p.Transport,
+		ServerName:    namePtr,
+		ServerVersion: verPtr,
+		ToolCount:     int64(p.ToolCount),
+		Tools:         toolsPtr,
+		LatencyMs:     p.LatencyMS,
+		Error:         errPtr,
+	}
+}
+
+func (s *Server) configResponseLocked() controlapi.ConfigResponse {
+	cfg := s.liveCfg
+	servers := make([]controlapi.MCPServerSpec, 0, len(cfg.MCPServers))
+	for _, m := range cfg.MCPServers {
+		servers = append(servers, mcpServerToAPI(m))
+	}
+	onExceed := cfg.Budgets.OnExceed
+	if onExceed == "" {
+		onExceed = "deny_cloud_allow_local"
+	}
+	return controlapi.ConfigResponse{
+		ConfigPath:  s.cfg.ConfigPath,
+		Writable:    strings.TrimSpace(s.cfg.ConfigPath) != "",
+		ProxyListen: s.cfg.ProxyListen,
+		Guardrails: controlapi.GuardrailsSettings{
+			SecretMode:           controlapi.GuardrailsSettingsSecretMode(cfg.Guardrails.SecretMode),
+			ReversibleMemoryMap:  cfg.Guardrails.ReversibleMemoryMap,
+			MaxRepairBufferBytes: int64(cfg.Guardrails.MaxRepairBufferBytes),
+			TagLookaheadBytes:    int64(cfg.Guardrails.TagLookaheadBytes),
+			RetryOnMalformedTool: cfg.Guardrails.RetryOnMalformedTool,
+		},
+		Sandbox: controlapi.SandboxSettings{
+			Mode:         controlapi.SandboxSettingsMode(cfg.Sandbox.Mode),
+			BwrapPath:    cfg.Sandbox.BwrapPath,
+			AllowNetwork: cfg.Sandbox.AllowNetwork,
+		},
+		Budgets: controlapi.BudgetsSettings{
+			PerSessionUsd:       cfg.Budgets.PerSessionUSD,
+			DailyUsd:            cfg.Budgets.DailyUSD,
+			MonthlyUsd:          cfg.Budgets.MonthlyUSD,
+			PerSessionMaxTokens: cfg.Budgets.PerSessionMaxTokens,
+			OnExceed:            controlapi.BudgetsSettingsOnExceed(onExceed),
+		},
+		McpServers:      servers,
+		LaneCount:       int64(len(cfg.Lanes)),
+		RouteCount:      int64(len(cfg.Routes)),
+		PolicyRuleCount: int64(len(cfg.Policy.Rules)),
+	}
+}
+
+func (s *Server) persistAndReloadLocked(next config.Config) error {
+	if strings.TrimSpace(s.cfg.ConfigPath) != "" {
+		if err := config.Save(s.cfg.ConfigPath, next); err != nil {
+			return fmt.Errorf("save config: %w", err)
+		}
+	}
+	if s.cfg.Gateway != nil {
+		if err := s.cfg.Gateway.UpdateConfig(next); err != nil {
+			return fmt.Errorf("reload gateway config: %w", err)
+		}
+	}
+	if s.cfg.Runtime != nil {
+		if err := s.cfg.Runtime.UpdateConfig(next); err != nil {
+			return fmt.Errorf("reload runtime config: %w", err)
+		}
+	}
+	s.liveCfg = next
+	if s.cfg.Broker != nil {
+		s.cfg.Broker.Publish("config.updated", "", "", "", map[string]any{
+			"mcp_server_count": len(next.MCPServers),
+			"secret_mode":      next.Guardrails.SecretMode,
+			"sandbox_mode":     next.Sandbox.Mode,
+		})
+	}
+	return nil
+}
+
+func (s *Server) GetConfig(w http.ResponseWriter, _ *http.Request) {
+	s.cfgMu.Lock()
+	resp := s.configResponseLocked()
+	s.cfgMu.Unlock()
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request) {
+	var req controlapi.UpdateConfigRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+
+	next := s.liveCfg
+	if req.Guardrails != nil {
+		next.Guardrails.SecretMode = string(req.Guardrails.SecretMode)
+		next.Guardrails.ReversibleMemoryMap = req.Guardrails.ReversibleMemoryMap
+		next.Guardrails.MaxRepairBufferBytes = int(req.Guardrails.MaxRepairBufferBytes)
+		next.Guardrails.TagLookaheadBytes = int(req.Guardrails.TagLookaheadBytes)
+		next.Guardrails.RetryOnMalformedTool = req.Guardrails.RetryOnMalformedTool
+	}
+	if req.Sandbox != nil {
+		next.Sandbox.Mode = string(req.Sandbox.Mode)
+		next.Sandbox.BwrapPath = strings.TrimSpace(req.Sandbox.BwrapPath)
+		next.Sandbox.AllowNetwork = req.Sandbox.AllowNetwork
+	}
+	if req.Budgets != nil {
+		next.Budgets.PerSessionUSD = req.Budgets.PerSessionUsd
+		next.Budgets.DailyUSD = req.Budgets.DailyUsd
+		next.Budgets.MonthlyUSD = req.Budgets.MonthlyUsd
+		next.Budgets.PerSessionMaxTokens = req.Budgets.PerSessionMaxTokens
+		next.Budgets.OnExceed = string(req.Budgets.OnExceed)
+	}
+	if req.McpServers != nil {
+		existingByName := make(map[string]config.MCPServerConfig, len(s.liveCfg.MCPServers))
+		for _, m := range s.liveCfg.MCPServers {
+			existingByName[strings.ToLower(m.Name)] = m
+		}
+		updated := make([]config.MCPServerConfig, 0, len(*req.McpServers))
+		for _, spec := range *req.McpServers {
+			var prevPtr *config.MCPServerConfig
+			if prev, ok := existingByName[strings.ToLower(strings.TrimSpace(spec.Name))]; ok {
+				cp := prev
+				prevPtr = &cp
+			}
+			updated = append(updated, apiToMCPServer(spec, prevPtr))
+		}
+		next.MCPServers = updated
+	}
+	if err := config.Validate(next); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_config", err.Error())
+		return
+	}
+	if err := s.persistAndReloadLocked(next); err != nil {
+		writeError(w, http.StatusInternalServerError, "config_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.configResponseLocked())
+}
+
+func (s *Server) ListMCPServers(w http.ResponseWriter, _ *http.Request) {
+	s.cfgMu.Lock()
+	servers := make([]controlapi.MCPServerSpec, 0, len(s.liveCfg.MCPServers))
+	for _, m := range s.liveCfg.MCPServers {
+		servers = append(servers, mcpServerToAPI(m))
+	}
+	s.cfgMu.Unlock()
+	writeJSON(w, http.StatusOK, controlapi.MCPServerListResponse{Servers: servers})
+}
+
+func (s *Server) UpsertMCPServer(w http.ResponseWriter, r *http.Request) {
+	var spec controlapi.MCPServerSpec
+	if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+
+	next := s.liveCfg
+	next.MCPServers = append([]config.MCPServerConfig{}, s.liveCfg.MCPServers...)
+	targetIdx := -1
+	var existingPtr *config.MCPServerConfig
+	for i, m := range next.MCPServers {
+		if strings.EqualFold(m.Name, strings.TrimSpace(spec.Name)) {
+			targetIdx = i
+			cp := m
+			existingPtr = &cp
+			break
+		}
+	}
+	entry := apiToMCPServer(spec, existingPtr)
+	if targetIdx >= 0 {
+		next.MCPServers[targetIdx] = entry
+	} else {
+		next.MCPServers = append(next.MCPServers, entry)
+	}
+	if err := config.Validate(next); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_config", err.Error())
+		return
+	}
+	if err := s.persistAndReloadLocked(next); err != nil {
+		writeError(w, http.StatusInternalServerError, "config_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, mcpServerToAPI(entry))
+}
+
+func (s *Server) DeleteMCPServer(w http.ResponseWriter, _ *http.Request, name string) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+
+	found := false
+	filtered := make([]config.MCPServerConfig, 0, len(s.liveCfg.MCPServers))
+	for _, m := range s.liveCfg.MCPServers {
+		if strings.EqualFold(m.Name, strings.TrimSpace(name)) {
+			found = true
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "mcp_server_not_found", fmt.Sprintf("mcp server %q not found", name))
+		return
+	}
+	next := s.liveCfg
+	next.MCPServers = filtered
+	if err := config.Validate(next); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_config", err.Error())
+		return
+	}
+	if err := s.persistAndReloadLocked(next); err != nil {
+		writeError(w, http.StatusInternalServerError, "config_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, controlapi.DeleteMCPServerResponse{Name: name, Deleted: true})
+}
+
+func (s *Server) TestMCPServer(w http.ResponseWriter, r *http.Request, name string) {
+	s.cfgMu.Lock()
+	var target *config.MCPServerConfig
+	for _, m := range s.liveCfg.MCPServers {
+		if strings.EqualFold(m.Name, strings.TrimSpace(name)) {
+			cp := m
+			target = &cp
+			break
+		}
+	}
+	s.cfgMu.Unlock()
+	if target == nil {
+		writeError(w, http.StatusNotFound, "mcp_server_not_found", fmt.Sprintf("mcp server %q not found", name))
+		return
+	}
+	probe := tools.ProbeMCPServer(r.Context(), *target)
+	writeJSON(w, http.StatusOK, probeToAPI(probe))
+}
+
+func (s *Server) DiscoverJetBrains(w http.ResponseWriter, r *http.Request) {
+	s.cfgMu.Lock()
+	configured := append([]config.MCPServerConfig{}, s.liveCfg.MCPServers...)
+	s.cfgMu.Unlock()
+
+	found := tools.DiscoverJetBrainsIDEs(r.Context(), configured)
+	out := make([]controlapi.JetBrainsCandidate, 0, len(found))
+	for _, c := range found {
+		var verPtr, errPtr *string
+		if c.ServerVersion != "" {
+			v := c.ServerVersion
+			verPtr = &v
+		}
+		if c.Error != "" {
+			v := c.Error
+			errPtr = &v
+		}
+		out = append(out, controlapi.JetBrainsCandidate{
+			Ide:               c.IDE,
+			Name:              c.Name,
+			Port:              int64(c.Port),
+			Url:               c.URL,
+			Transport:         c.Transport,
+			Reachable:         c.Reachable,
+			AlreadyConfigured: c.AlreadyConfigured,
+			ToolCount:         int64(c.ToolCount),
+			ServerVersion:     verPtr,
+			Error:             errPtr,
+		})
+	}
+	writeJSON(w, http.StatusOK, controlapi.JetBrainsDiscoverResponse{Ides: out})
+}
+
+func (s *Server) ConnectJetBrains(w http.ResponseWriter, r *http.Request) {
+	var req controlapi.ConnectJetBrainsRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	}
+	toolPol := ""
+	if req.ToolPolicy != nil {
+		toolPol = string(*req.ToolPolicy)
+	}
+	entry, err := tools.JetBrainsMCPServerConfig(derefStr(req.Ide), derefStr(req.Url), derefStr(req.Name), toolPol)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	s.cfgMu.Lock()
+	next := s.liveCfg
+	next.MCPServers = append([]config.MCPServerConfig{}, s.liveCfg.MCPServers...)
+	replaced := false
+	for i, m := range next.MCPServers {
+		if strings.EqualFold(m.Name, entry.Name) {
+			entry.Env = m.Env
+			entry.Headers = m.Headers
+			next.MCPServers[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		next.MCPServers = append(next.MCPServers, entry)
+	}
+	if err := config.Validate(next); err != nil {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusBadRequest, "invalid_config", err.Error())
+		return
+	}
+	if err := s.persistAndReloadLocked(next); err != nil {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusInternalServerError, "config_error", err.Error())
+		return
+	}
+	s.cfgMu.Unlock()
+
+	probe := tools.ProbeMCPServer(r.Context(), entry)
+	writeJSON(w, http.StatusOK, controlapi.ConnectJetBrainsResponse{
+		Server: mcpServerToAPI(entry),
+		Probe:  probeToAPI(probe),
 	})
 }

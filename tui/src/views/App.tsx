@@ -2,15 +2,20 @@ import { Box, Text, useApp, useInput, useStdout } from "ink";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRequest,
+  ConfigResponse,
   EvalRunDetail,
   EvalRunSummary,
   HealthResponse,
+  JetBrainsCandidate,
+  MCPProbeResult,
+  MCPServerSpec,
   ProxyModelInfo,
   ProxyTrace,
   ProxyTraceDetail,
   Session,
   SteerRecord,
   StepItem,
+  UpdateConfigRequest,
 } from "../client/uds-client.js";
 import {
   DEFAULT_SAMPLING_PREFS,
@@ -141,6 +146,10 @@ export interface AppProps {
   initialIconStyle?: IconStyle;
   initialGraphicsMode?: GraphicsMode;
   initialSampling?: ModelSamplingPrefs;
+  daemonConfig?: ConfigResponse | null;
+  mcpProbes?: Record<string, MCPProbeResult>;
+  jetbrainsCandidates?: JetBrainsCandidate[];
+  jetbrainsDiscovering?: boolean;
   graphicsSupported?: boolean;
   graphicsReason?: string;
   mouseEnabled?: boolean;
@@ -165,6 +174,13 @@ export interface AppProps {
   ) => void;
   onCompactSession?: (sessionId: string | undefined, instructions: string) => void;
   onUpdateSampling?: (next: ModelSamplingPrefs) => void;
+  onRefreshConfig?: () => void;
+  onSaveDaemonConfig?: (patch: UpdateConfigRequest) => void;
+  onUpsertMCPServer?: (spec: MCPServerSpec) => void;
+  onDeleteMCPServer?: (name: string) => void;
+  onTestMCPServer?: (name: string) => void;
+  onDiscoverJetBrains?: () => void;
+  onConnectJetBrains?: (candidate?: JetBrainsCandidate) => void;
   onSubmitPrompt?: (prompt: string, sessionId?: string) => void;
   onSteerRun?: (message: string, mode: "inject" | "interrupt", sessionId?: string) => void;
   onPopQueued?: (sessionId?: string) => QueuedRunView | string | void;
@@ -240,6 +256,10 @@ export function App({
   initialIconStyle = "plain",
   initialGraphicsMode = "auto",
   initialSampling,
+  daemonConfig = null,
+  mcpProbes = {},
+  jetbrainsCandidates = [],
+  jetbrainsDiscovering = false,
   graphicsSupported = false,
   graphicsReason = "",
   mouseEnabled = true,
@@ -259,6 +279,13 @@ export function App({
   onSavePreferences,
   onCompactSession,
   onUpdateSampling,
+  onRefreshConfig,
+  onSaveDaemonConfig,
+  onUpsertMCPServer,
+  onDeleteMCPServer,
+  onTestMCPServer,
+  onDiscoverJetBrains,
+  onConnectJetBrains,
   onSubmitPrompt,
   onSteerRun,
   onPopQueued,
@@ -528,6 +555,9 @@ export function App({
       { id: "select_model", label: "Select model", keys: "Ctrl+M" },
       { id: "open_messages", label: "Messages", keys: "/messages" },
       { id: "open_settings", label: "Settings", keys: "/config" },
+      { id: "manage_mcp", label: "MCP servers & JetBrains", keys: "/mcp" },
+      { id: "connect_jetbrains", label: "Connect JetBrains IDE", keys: "/jetbrains" },
+      { id: "daemon_config", label: "Daemon config", keys: "/config daemon" },
     ];
     if (route.page === "home") {
       cmds.push({ id: "refresh_sessions", label: "Refresh instances", keys: "r" });
@@ -650,7 +680,25 @@ export function App({
           openMessages();
           break;
         case "open_settings":
+          onRefreshConfig?.();
           setSettingsTab("appearance");
+          setModal("settings");
+          break;
+        case "manage_mcp":
+          onRefreshConfig?.();
+          onDiscoverJetBrains?.();
+          setSettingsTab("mcp");
+          setModal("settings");
+          break;
+        case "connect_jetbrains":
+          onRefreshConfig?.();
+          onDiscoverJetBrains?.();
+          setSettingsTab("mcp");
+          setModal("settings");
+          break;
+        case "daemon_config":
+          onRefreshConfig?.();
+          setSettingsTab("daemon");
           setModal("settings");
           break;
         case "tune_params":
@@ -703,6 +751,8 @@ export function App({
       onClearTurns,
       onCompactSession,
       onCyclePolicyProfile,
+      onDiscoverJetBrains,
+      onRefreshConfig,
       onRefreshModels,
       onRefreshSessions,
       openMessages,
@@ -786,6 +836,77 @@ export function App({
       if (lower === "/params" || lower === "/sampling") {
         setSettingsTab("model");
         setModal("settings");
+        return;
+      }
+      if (lower === "/mcp" || lower.startsWith("/mcp ")) {
+        const rest = trimmed.slice(4).trim();
+        if (!rest) {
+          onRefreshConfig?.();
+          onDiscoverJetBrains?.();
+          setSettingsTab("mcp");
+          setModal("settings");
+          return;
+        }
+        const parts = rest.split(/\s+/);
+        const sub = parts[0]!.toLowerCase();
+        if (sub === "add" && parts.length >= 3) {
+          const name = parts[1]!;
+          const target = parts[2]!;
+          const isURL = target.startsWith("http://") || target.startsWith("https://");
+          const spec: MCPServerSpec = isURL
+            ? {
+                name,
+                enabled: true,
+                transport: target.toLowerCase().endsWith("/sse") ? "sse" : "streamable_http",
+                url: target,
+                tool_policy: "ask_user",
+              }
+            : {
+                name,
+                enabled: true,
+                transport: "stdio",
+                command: target,
+                args: parts.length > 3 ? parts.slice(3) : undefined,
+                tool_policy: "ask_user",
+              };
+          if (onUpsertMCPServer) onUpsertMCPServer(spec);
+          else addMessage("reply", "info", `Added MCP server ${name}`);
+          return;
+        }
+        if (sub === "test" && parts.length >= 2) {
+          if (onTestMCPServer) onTestMCPServer(parts[1]!);
+          else addMessage("reply", "info", `Testing MCP server ${parts[1]!}`);
+          return;
+        }
+        if ((sub === "rm" || sub === "remove" || sub === "delete") && parts.length >= 2) {
+          if (onDeleteMCPServer) onDeleteMCPServer(parts[1]!);
+          else addMessage("reply", "info", `Removed MCP server ${parts[1]!}`);
+          return;
+        }
+        addMessage("reply", "error", "Usage: /mcp [add <name> <url|cmd...> | test <name> | rm <name>]");
+        return;
+      }
+      if (lower === "/jetbrains" || lower === "/jb" || lower.startsWith("/jetbrains ") || lower.startsWith("/jb ")) {
+        const prefixLen = lower.startsWith("/jetbrains") ? 10 : 3;
+        const rest = trimmed.slice(prefixLen).trim();
+        if (!rest) {
+          onRefreshConfig?.();
+          onDiscoverJetBrains?.();
+          setSettingsTab("mcp");
+          setModal("settings");
+          return;
+        }
+        const parts = rest.split(/\s+/);
+        if (parts[0]!.toLowerCase() === "connect") {
+          const slug = parts[1]?.toLowerCase();
+          const cand = slug
+            ? jetbrainsCandidates.find((c) => c.ide.toLowerCase() === slug) ?? ({ ide: slug } as JetBrainsCandidate)
+            : jetbrainsCandidates.find((c) => !c.already_configured) ?? jetbrainsCandidates[0];
+          if (onConnectJetBrains) onConnectJetBrains(cand);
+          else addMessage("reply", "info", `Connecting JetBrains (${slug || cand?.ide || "intellij"})`);
+          return;
+        }
+        addMessage("reply", "error", "Usage: /jetbrains [connect [ide]]");
         return;
       }
       if (lower === "/set" || lower.startsWith("/set ")) {
@@ -892,7 +1013,14 @@ export function App({
         navigate({ page: "eval" });
         return;
       }
+      if (lower === "/config daemon") {
+        onRefreshConfig?.();
+        setSettingsTab("daemon");
+        setModal("settings");
+        return;
+      }
       if (lower === "/settings" || lower === "/config") {
+        onRefreshConfig?.();
         setSettingsTab("appearance");
         setModal("settings");
         return;
@@ -966,16 +1094,23 @@ export function App({
       addMessage,
       applySamplingUpdate,
       exit,
+      jetbrainsCandidates,
       navigate,
       onClearQueue,
       onClearTurns,
       onCompactSession,
+      onConnectJetBrains,
+      onDeleteMCPServer,
+      onDiscoverJetBrains,
       onForkSession,
       onPopQueued,
+      onRefreshConfig,
       onRefreshModels,
       onRenameSession,
       onSteerRun,
       onSubmitPrompt,
+      onTestMCPServer,
+      onUpsertMCPServer,
       openMessages,
       openNewInstance,
       activeTitle,
@@ -1117,11 +1252,12 @@ export function App({
         dialogMode: true,
         areaTitle: "Settings",
         areaEntries: [
-          ["1 / 2", "Appearance / Model & Context"],
+          ["1 - 4", "Appearance / Model / MCP / Daemon"],
           ["Up/Down", "Move focus / preview theme"],
           ["Left/Right", "Tweak value / icons"],
+          ["a / d / J / t", "Add / scan / JetBrains / test"],
           ["Backspace / R", "Reset row / reset all"],
-          ["Ctrl+Enter", "Keep settings"],
+          ["Ctrl+Enter", "Keep & reload config"],
           ["Esc", "Cancel & revert"],
         ] as Array<[string, string]>,
       };
@@ -1235,7 +1371,8 @@ export function App({
     route.page === "home"
       ? "Enter open · n new · R rename · d delete · F fork · s stop · Space info"
       : route.page === "agent"
-        ? `${agentWs}${termWidth >= 92 ? ` • http://${health.proxy_listen}` : ""}${termWidth >= 118 ? " • Shift+Tab mode · Alt+C copy · /rename" : ""}`
+        // noinspection HttpUrlsUsage
+        ? `${agentWs}${termWidth >= 92 ? ` • http://${health.proxy_listen}` : ""}${termWidth >= 118 ? " • Shift+Tab mode · Alt+C copy · /mcp" : ""}`
         : route.page === "proxy"
           ? `${traces.length} trace${traces.length === 1 ? "" : "s"} · / filter · c cassette · r replay`
           : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"} · Enter diffs · f failing · R run`;
@@ -1281,6 +1418,7 @@ export function App({
   const rightHeaderPlain =
     route.page === "agent"
       ? `${agentModelText}${tempTag ? `  •  ${tempTag}` : ""}  •  ${agentPolicyLabel}${showAgentExtras && agentCompacted > 0 ? `  •  c:${agentCompacted}` : ""}${showAgentExtras && agentBudget ? `  •  ${agentBudget}` : ""}  •  ● ${health.status}`
+      // noinspection HttpUrlsUsage
       : `${termWidth >= 78 ? `http://${health.proxy_listen}  •  ` : ""}● ${health.status}${termWidth >= 64 ? `  •  v${health.version}` : ""}`;
   const leftHeaderMax = Math.max(12, termWidth - rightHeaderPlain.length - 7);
   const breadcrumbMax = Math.max(8, leftHeaderMax - brandLabel.length - instLabel.length - 5);
@@ -1359,6 +1497,7 @@ export function App({
               ) : (
                 <Text color={health.status === "ok" ? th.success : th.error}>
                   {termWidth >= 78 ? (
+                    // noinspection HttpUrlsUsage
                     <Text color={th.readOnly}>{`http://${health.proxy_listen}  •  `}</Text>
                   ) : null}
                   ● {health.status}
@@ -1418,6 +1557,10 @@ export function App({
                 initialGraphicsMode={graphicsMode}
                 initialSampling={sampling}
                 initialTab={settingsTab}
+                daemonConfig={daemonConfig}
+                mcpProbes={mcpProbes}
+                jetbrainsCandidates={jetbrainsCandidates}
+                jetbrainsDiscovering={jetbrainsDiscovering}
                 graphicsReason={graphicsReason}
                 maxWidth={termWidth}
                 isActive={modal === "settings"}
@@ -1441,6 +1584,12 @@ export function App({
                   setGraphicsMode(gm);
                   setModal(null);
                 }}
+                onSaveDaemonConfig={onSaveDaemonConfig}
+                onUpsertMCPServer={onUpsertMCPServer}
+                onDeleteMCPServer={onDeleteMCPServer}
+                onTestMCPServer={onTestMCPServer}
+                onDiscoverJetBrains={onDiscoverJetBrains}
+                onConnectJetBrains={onConnectJetBrains}
               />
             ) : modal === "messages" ? (
               <MessagesDialog
@@ -1549,10 +1698,6 @@ export function App({
             ) : route.page === "home" ? (
               <InstancesHome
                 sessions={sessions}
-                proxyListen={health.proxy_listen}
-                lanes={health.lanes}
-                version={health.version}
-                daemonStatus={health.status}
                 graphicsEnabled={graphicsEnabled}
                 loading={homeLoading}
                 reloading={homeReloading}
@@ -1625,25 +1770,15 @@ export function App({
               />
             ) : (
               <AgentWorkspace
-                sessionTitle={activeTitle}
-                sessionId={route.sessionId}
-                sessions={sessions}
                 turns={currentAgentState ? currentAgentState.turns : turns}
                 activeThinking={currentAgentState ? currentAgentState.activeThinking : activeThinking}
                 activeText={currentAgentState ? currentAgentState.activeText : activeText}
                 activeStatus={effectiveStatus}
                 activeStartedAtMs={currentAgentState?.activeStartedAtMs}
-                activeModel={effectiveModel}
-                policyProfile={effectiveProfile}
                 steps={currentAgentState ? currentAgentState.steps : steps}
                 steers={currentAgentState ? currentAgentState.steers : steers}
                 queuedRuns={currentAgentState ? currentAgentState.queuedRuns : queuedRuns}
-                models={models}
-                workspaceRoot={effectiveSession?.workspace_root ?? workspaceRoot}
-                proxyListen={health.proxy_listen}
                 pendingApproval={effectiveApproval}
-                budgetSummary={currentAgentState ? currentAgentState.budgetSummary : budgetSummary}
-                compactedCount={currentAgentState ? currentAgentState.compactedCount : compactedCount}
                 viewportRows={bodyHeight}
                 innerWidth={contentWidth}
                 mouseEvent={mouseEvent}
@@ -1657,7 +1792,6 @@ export function App({
                 onSubmitPrompt={(p) => handleSlashOrPrompt(p, route.sessionId)}
                 onSteerRun={(msg, mode) => onSteerRun?.(msg, mode, route.sessionId)}
                 onPopQueued={() => onPopQueued?.(route.sessionId)}
-                onClearQueue={() => onClearQueue?.(route.sessionId)}
                 onCyclePolicyProfile={() => {
                   if (onCyclePolicyProfile) onCyclePolicyProfile(route.sessionId);
                   else {

@@ -113,7 +113,7 @@ func TestM3CompactionOffloadMemoryAndZeroSecretLeak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.Mode = "policy-only"

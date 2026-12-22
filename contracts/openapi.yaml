@@ -643,6 +643,176 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /v1/config:
+    get:
+      operationId: getConfig
+      summary: Read active daemon configuration with secret env/header values masked
+      responses:
+        "200":
+          description: Active configuration snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfigResponse"
+    put:
+      operationId: updateConfig
+      summary: Validate, persist, and hot-reload daemon configuration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateConfigRequest"
+      responses:
+        "200":
+          description: Updated configuration snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfigResponse"
+        "400":
+          description: Invalid configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Failed to persist or reload configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/mcp/servers:
+    get:
+      operationId: listMCPServers
+      summary: List configured MCP servers (secret-like env/headers masked)
+      responses:
+        "200":
+          description: Configured MCP servers
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MCPServerListResponse"
+    post:
+      operationId: upsertMCPServer
+      summary: Add or update an MCP server and hot-reload config
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MCPServerSpec"
+      responses:
+        "200":
+          description: Saved MCP server spec
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MCPServerSpec"
+        "400":
+          description: Invalid MCP server config
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Failed to save or reload MCP server config
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/mcp/servers/{name}:
+    delete:
+      operationId: deleteMCPServer
+      summary: Remove a configured MCP server and hot-reload config
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: MCP server removed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteMCPServerResponse"
+        "404":
+          description: MCP server not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Failed to save or reload config
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/mcp/servers/{name}/test:
+    post:
+      operationId: testMCPServer
+      summary: Probe a configured MCP server and list its exposed tools
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Probe outcome
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MCPProbeResult"
+        "404":
+          description: MCP server not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/mcp/jetbrains/discover:
+    get:
+      operationId: discoverJetBrains
+      summary: Discover running JetBrains IDEs listening on local MCP loopback ports
+      responses:
+        "200":
+          description: Discovered JetBrains IDEs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JetBrainsDiscoverResponse"
+  /v1/mcp/jetbrains/connect:
+    post:
+      operationId: connectJetBrains
+      summary: Save and probe a JetBrains IDE MCP Server connection
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConnectJetBrainsRequest"
+      responses:
+        "200":
+          description: JetBrains MCP server saved and probed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectJetBrainsResponse"
+        "400":
+          description: Invalid JetBrains connect request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Failed to persist or reload config
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/evals/{eval_run_id}:
     get:
       operationId: getEval
@@ -1809,3 +1979,287 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/EvalCaseResult"
+
+    MCPServerSpec:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+      properties:
+        name:
+          type: string
+        enabled:
+          type: boolean
+        transport:
+          type: string
+          enum: ["auto", "stdio", "streamable_http", "sse"]
+        command:
+          type: string
+        args:
+          type: array
+          items:
+            type: string
+        env:
+          type: object
+          additionalProperties:
+            type: string
+        url:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        tool_policy:
+          type: string
+          enum: ["ask_user", "allow", "deny"]
+
+    MCPServerListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - servers
+      properties:
+        servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/MCPServerSpec"
+
+    DeleteMCPServerResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - deleted
+      properties:
+        name:
+          type: string
+        deleted:
+          type: boolean
+
+    MCPProbeResult:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - connected
+        - transport
+        - tool_count
+        - latency_ms
+      properties:
+        name:
+          type: string
+        connected:
+          type: boolean
+        transport:
+          type: string
+        server_name:
+          type: string
+        server_version:
+          type: string
+        tool_count:
+          type: integer
+          format: int64
+        tools:
+          type: array
+          items:
+            type: string
+        latency_ms:
+          type: integer
+          format: int64
+        error:
+          type: string
+
+    JetBrainsCandidate:
+      type: object
+      additionalProperties: false
+      required:
+        - ide
+        - name
+        - port
+        - url
+        - transport
+        - reachable
+        - already_configured
+        - tool_count
+      properties:
+        ide:
+          type: string
+        name:
+          type: string
+        port:
+          type: integer
+          format: int64
+        url:
+          type: string
+        transport:
+          type: string
+        reachable:
+          type: boolean
+        already_configured:
+          type: boolean
+        tool_count:
+          type: integer
+          format: int64
+        server_version:
+          type: string
+        error:
+          type: string
+
+    JetBrainsDiscoverResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ides
+      properties:
+        ides:
+          type: array
+          items:
+            $ref: "#/components/schemas/JetBrainsCandidate"
+
+    ConnectJetBrainsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        ide:
+          type: string
+        url:
+          type: string
+        name:
+          type: string
+        tool_policy:
+          type: string
+          enum: ["ask_user", "allow", "deny"]
+
+    ConnectJetBrainsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - server
+        - probe
+      properties:
+        server:
+          $ref: "#/components/schemas/MCPServerSpec"
+        probe:
+          $ref: "#/components/schemas/MCPProbeResult"
+
+    GuardrailsSettings:
+      type: object
+      additionalProperties: false
+      required:
+        - secret_mode
+        - reversible_memory_map
+        - max_repair_buffer_bytes
+        - tag_lookahead_bytes
+        - retry_on_malformed_tool
+      properties:
+        secret_mode:
+          type: string
+          enum: ["redact", "block", "warn"]
+        reversible_memory_map:
+          type: boolean
+        max_repair_buffer_bytes:
+          type: integer
+          format: int64
+        tag_lookahead_bytes:
+          type: integer
+          format: int64
+        retry_on_malformed_tool:
+          type: boolean
+
+    SandboxSettings:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - bwrap_path
+        - allow_network
+      properties:
+        mode:
+          type: string
+          enum: ["strict", "policy-only"]
+        bwrap_path:
+          type: string
+        allow_network:
+          type: boolean
+
+    BudgetsSettings:
+      type: object
+      additionalProperties: false
+      required:
+        - per_session_usd
+        - daily_usd
+        - monthly_usd
+        - per_session_max_tokens
+        - on_exceed
+      properties:
+        per_session_usd:
+          type: number
+          format: double
+        daily_usd:
+          type: number
+          format: double
+        monthly_usd:
+          type: number
+          format: double
+        per_session_max_tokens:
+          type: integer
+          format: int64
+        on_exceed:
+          type: string
+          enum: ["deny", "deny_cloud_allow_local", "warn"]
+
+    ConfigResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - config_path
+        - writable
+        - proxy_listen
+        - guardrails
+        - sandbox
+        - budgets
+        - mcp_servers
+        - lane_count
+        - route_count
+        - policy_rule_count
+      properties:
+        config_path:
+          type: string
+        writable:
+          type: boolean
+        proxy_listen:
+          type: string
+        guardrails:
+          $ref: "#/components/schemas/GuardrailsSettings"
+        sandbox:
+          $ref: "#/components/schemas/SandboxSettings"
+        budgets:
+          $ref: "#/components/schemas/BudgetsSettings"
+        mcp_servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/MCPServerSpec"
+        lane_count:
+          type: integer
+          format: int64
+        route_count:
+          type: integer
+          format: int64
+        policy_rule_count:
+          type: integer
+          format: int64
+
+    UpdateConfigRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        guardrails:
+          $ref: "#/components/schemas/GuardrailsSettings"
+        sandbox:
+          $ref: "#/components/schemas/SandboxSettings"
+        budgets:
+          $ref: "#/components/schemas/BudgetsSettings"
+        mcp_servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/MCPServerSpec"

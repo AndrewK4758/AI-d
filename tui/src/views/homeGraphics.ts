@@ -66,33 +66,31 @@ class Canvas {
     this.rgba[idx + 3] = Math.round(outA * 255);
   }
 
-  clearCircleAlpha(cx: number, cy: number, r: number): void {
-    const ix0 = Math.max(0, Math.floor(cx - r - 1.5));
-    const iy0 = Math.max(0, Math.floor(cy - r - 1.5));
-    const ix1 = Math.min(this.width - 1, Math.ceil(cx + r + 1.5));
-    const iy1 = Math.min(this.height - 1, Math.ceil(cy + r + 1.5));
-    for (let y = iy0; y <= iy1; y++) {
-      for (let x = ix0; x <= ix1; x++) {
-        const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy) - r;
-        const keep = smoothstep(-0.8, 0.8, d);
-        const idx = (y * this.width + x) * 4;
-        this.rgba[idx + 3] = Math.round(this.rgba[idx + 3]! * keep);
-      }
-    }
-  }
-
-  fillCircle(cx: number, cy: number, r: number, color: RGB, alpha = 1): void {
+  forEachCirclePixel(cx: number, cy: number, r: number, fn: (x: number, y: number, d: number) => void): void {
     const x0 = Math.max(0, Math.floor(cx - r - 1.5));
     const y0 = Math.max(0, Math.floor(cy - r - 1.5));
     const x1 = Math.min(this.width - 1, Math.ceil(cx + r + 1.5));
     const y1 = Math.min(this.height - 1, Math.ceil(cy + r + 1.5));
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
-        const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy) - r;
-        const cov = 1 - smoothstep(-0.7, 0.7, d);
-        if (cov > 0) this.blendPixel(x, y, color, cov * alpha);
+        fn(x, y, Math.hypot(x + 0.5 - cx, y + 0.5 - cy) - r);
       }
     }
+  }
+
+  clearCircleAlpha(cx: number, cy: number, r: number): void {
+    this.forEachCirclePixel(cx, cy, r, (x, y, d) => {
+      const keep = smoothstep(-0.8, 0.8, d);
+      const idx = (y * this.width + x) * 4;
+      this.rgba[idx + 3] = Math.round(this.rgba[idx + 3]! * keep);
+    });
+  }
+
+  fillCircle(cx: number, cy: number, r: number, color: RGB, alpha = 1): void {
+    this.forEachCirclePixel(cx, cy, r, (x, y, d) => {
+      const cov = 1 - smoothstep(-0.7, 0.7, d);
+      if (cov > 0) this.blendPixel(x, y, color, cov * alpha);
+    });
   }
 
   fillRoundedRect(

@@ -55,8 +55,11 @@ func TestSaveScrubsSecretsBeforeDiskWriteAndReplays(t *testing.T) {
 	}
 
 	loaded, err := st.FindMatch("qwen3", "deadbeef")
-	if err != nil || loaded.Header.CassetteSHA256 != sum.CassetteSHA256 {
-		t.Fatalf("FindMatch failed: err=%v loaded=%+v", err, loaded.Header)
+	if err != nil {
+		t.Fatalf("FindMatch failed: err=%v", err)
+	}
+	if loaded.Header.CassetteSHA256 != sum.CassetteSHA256 {
+		t.Fatalf("FindMatch hash mismatch: loaded=%+v", loaded.Header)
 	}
 	list, err := st.List()
 	if err != nil || len(list) != 1 {

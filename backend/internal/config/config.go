@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -39,11 +41,19 @@ type PolicyConfig struct {
 
 type MCPServerConfig struct {
 	Name         string            `yaml:"name"`
+	Enabled      *bool             `yaml:"enabled,omitempty"`
+	Transport    string            `yaml:"transport,omitempty"` // "" | auto | stdio | streamable_http | sse
 	Command      string            `yaml:"command,omitempty"`
 	Args         []string          `yaml:"args,omitempty"`
 	Env          map[string]string `yaml:"env,omitempty"`
 	URL          string            `yaml:"url,omitempty"`
+	Headers      map[string]string `yaml:"headers,omitempty"`
+	ToolPolicy   string            `yaml:"tool_policy,omitempty"` // "" | ask_user | allow | deny
 	TierDefaults map[string]string `yaml:"tier_defaults,omitempty"`
+}
+
+func (m MCPServerConfig) IsEnabled() bool {
+	return m.Enabled == nil || *m.Enabled
 }
 
 type ServerConfig struct {
@@ -133,6 +143,66 @@ var validBudgetActions = map[string]bool{
 	"deny":                   true,
 	"deny_cloud_allow_local": true,
 	"warn":                   true,
+}
+
+var validMCPTransports = map[string]bool{
+	"":                true,
+	"auto":            true,
+	"stdio":           true,
+	"streamable_http": true,
+	"sse":             true,
+}
+
+var validMCPPolicies = map[string]bool{
+	"":         true,
+	"ask_user": true,
+	"allow":    true,
+	"deny":     true,
+}
+
+var mcpNameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+func DefaultConfigPath() string {
+	if v := strings.TrimSpace(os.Getenv("AID_CONFIG")); v != "" {
+		return v
+	}
+	cfgHome := os.Getenv("XDG_CONFIG_HOME")
+	if cfgHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		cfgHome = filepath.Join(home, ".config")
+	}
+	return filepath.Join(cfgHome, "aid", "config.yaml")
+}
+
+func Save(path string, cfg Config) error {
+	target := strings.TrimSpace(path)
+	if target == "" {
+		return errors.New("config path cannot be empty")
+	}
+	applyDefaults(&cfg)
+	if err := Validate(cfg); err != nil {
+		return err
+	}
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal config yaml: %w", err)
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config dir %s: %w", dir, err)
+	}
+	tmp := fmt.Sprintf("%s.%d.%d.tmp", target, os.Getpid(), time.Now().UnixNano())
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write temp config %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace config %s: %w", target, err)
+	}
+	return nil
 }
 
 func DefaultConfig() Config {
@@ -273,12 +343,44 @@ func Validate(cfg Config) error {
 			return fmt.Errorf("policy rule %q: invalid action %q", rule.ToolPattern, rule.Action)
 		}
 	}
+	seenMCP := make(map[string]bool, len(cfg.MCPServers))
 	for _, srv := range cfg.MCPServers {
-		if strings.TrimSpace(srv.Name) == "" {
+		name := strings.TrimSpace(srv.Name)
+		if name == "" {
 			return errors.New("mcp_servers name cannot be empty")
 		}
-		if strings.TrimSpace(srv.Command) == "" && strings.TrimSpace(srv.URL) == "" {
-			return fmt.Errorf("mcp_servers %q: requires command or url", srv.Name)
+		if !mcpNameRE.MatchString(name) {
+			return fmt.Errorf("mcp_servers %q: name must match [a-zA-Z0-9_-]+", srv.Name)
+		}
+		lowerName := strings.ToLower(name)
+		if seenMCP[lowerName] {
+			return fmt.Errorf("mcp_servers %q: duplicate server name", srv.Name)
+		}
+		seenMCP[lowerName] = true
+		if !validMCPTransports[srv.Transport] {
+			return fmt.Errorf("mcp_servers %q: invalid transport %q", srv.Name, srv.Transport)
+		}
+		if !validMCPPolicies[srv.ToolPolicy] {
+			return fmt.Errorf("mcp_servers %q: invalid tool_policy %q", srv.Name, srv.ToolPolicy)
+		}
+		cmd := strings.TrimSpace(srv.Command)
+		urlStr := strings.TrimSpace(srv.URL)
+		switch srv.Transport {
+		case "stdio":
+			if cmd == "" {
+				return fmt.Errorf("mcp_servers %q: stdio transport requires command", srv.Name)
+			}
+		case "streamable_http", "sse":
+			if !strings.HasPrefix(urlStr, "http://") && !strings.HasPrefix(urlStr, "https://") {
+				return fmt.Errorf("mcp_servers %q: %s transport requires http:// or https:// url", srv.Name, srv.Transport)
+			}
+		default:
+			if cmd == "" && urlStr == "" {
+				return fmt.Errorf("mcp_servers %q: requires command or url", srv.Name)
+			}
+			if cmd == "" && !strings.HasPrefix(urlStr, "http://") && !strings.HasPrefix(urlStr, "https://") {
+				return fmt.Errorf("mcp_servers %q: url must start with http:// or https://", srv.Name)
+			}
 		}
 	}
 	if cfg.Guardrails.MaxRepairBufferBytes < 0 {

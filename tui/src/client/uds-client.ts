@@ -45,6 +45,19 @@ export type UpdateSessionRequest = components["schemas"]["UpdateSessionRequest"]
 export type GenerationSettings = components["schemas"]["GenerationSettings"];
 export type CompactSessionRequest = components["schemas"]["CompactSessionRequest"];
 export type CompactSessionResponse = components["schemas"]["CompactSessionResponse"];
+export type MCPServerSpec = components["schemas"]["MCPServerSpec"];
+export type MCPServerListResponse = components["schemas"]["MCPServerListResponse"];
+export type DeleteMCPServerResponse = components["schemas"]["DeleteMCPServerResponse"];
+export type MCPProbeResult = components["schemas"]["MCPProbeResult"];
+export type JetBrainsCandidate = components["schemas"]["JetBrainsCandidate"];
+export type JetBrainsDiscoverResponse = components["schemas"]["JetBrainsDiscoverResponse"];
+export type ConnectJetBrainsRequest = components["schemas"]["ConnectJetBrainsRequest"];
+export type ConnectJetBrainsResponse = components["schemas"]["ConnectJetBrainsResponse"];
+export type GuardrailsSettings = components["schemas"]["GuardrailsSettings"];
+export type SandboxSettings = components["schemas"]["SandboxSettings"];
+export type BudgetsSettings = components["schemas"]["BudgetsSettings"];
+export type ConfigResponse = components["schemas"]["ConfigResponse"];
+export type UpdateConfigRequest = components["schemas"]["UpdateConfigRequest"];
 export type SessionTurn = components["schemas"]["SessionTurn"];
 export type SessionSnapshotResponse = components["schemas"]["SessionSnapshotResponse"];
 
@@ -64,8 +77,10 @@ export function listProxyModels(proxyListen: string, timeoutMs = 1500): Promise<
       resolve([]);
       return;
     }
+    // noinspection HttpUrlsUsage
     const url = trimmed.startsWith("http://") || trimmed.startsWith("https://")
       ? `${trimmed.replace(/\/+$/, "")}/v1/models`
+      // noinspection HttpUrlsUsage
       : `http://${trimmed}/v1/models`;
     let settled = false;
     const done = (models: ProxyModelInfo[]) => {
@@ -573,6 +588,107 @@ export async function getEval(socketPath: string, evalRunId: string): Promise<Ev
   );
   if (status !== 200) {
     throw new Error(`GET /v1/evals/${evalRunId} returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function getConfig(socketPath: string): Promise<ConfigResponse> {
+  const { status, data } = await unixRequest<ConfigResponse>(socketPath, "GET", "/v1/config");
+  if (status !== 200) {
+    throw new Error(`GET /v1/config returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function updateConfig(
+  socketPath: string,
+  body: UpdateConfigRequest,
+): Promise<ConfigResponse> {
+  const { status, data } = await unixRequest<ConfigResponse>(socketPath, "PUT", "/v1/config", body);
+  if (status !== 200) {
+    throw new Error(`PUT /v1/config returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function listMCPServers(socketPath: string): Promise<MCPServerSpec[]> {
+  const { status, data } = await unixRequest<MCPServerListResponse>(socketPath, "GET", "/v1/mcp/servers");
+  if (status !== 200) {
+    throw new Error(`GET /v1/mcp/servers returned HTTP ${status}`);
+  }
+  return data.servers;
+}
+
+export async function upsertMCPServer(
+  socketPath: string,
+  body: MCPServerSpec,
+): Promise<MCPServerSpec> {
+  const { status, data } = await unixRequest<MCPServerSpec>(socketPath, "POST", "/v1/mcp/servers", body);
+  if (status !== 200) {
+    throw new Error(`POST /v1/mcp/servers returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function deleteMCPServer(
+  socketPath: string,
+  name: string,
+): Promise<DeleteMCPServerResponse> {
+  const { status, data } = await unixRequest<DeleteMCPServerResponse>(
+    socketPath,
+    "DELETE",
+    `/v1/mcp/servers/${encodeURIComponent(name)}`,
+  );
+  if (status !== 200) {
+    throw new Error(`DELETE /v1/mcp/servers/${name} returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function testMCPServer(
+  socketPath: string,
+  name: string,
+): Promise<MCPProbeResult> {
+  const { status, data } = await unixRequest<MCPProbeResult>(
+    socketPath,
+    "POST",
+    `/v1/mcp/servers/${encodeURIComponent(name)}/test`,
+    {},
+    10000,
+  );
+  if (status !== 200) {
+    throw new Error(`POST /v1/mcp/servers/${name}/test returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function discoverJetBrains(socketPath: string): Promise<JetBrainsCandidate[]> {
+  const { status, data } = await unixRequest<JetBrainsDiscoverResponse>(
+    socketPath,
+    "GET",
+    "/v1/mcp/jetbrains/discover",
+    undefined,
+    10000,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/mcp/jetbrains/discover returned HTTP ${status}`);
+  }
+  return data.ides;
+}
+
+export async function connectJetBrains(
+  socketPath: string,
+  body: ConnectJetBrainsRequest = {},
+): Promise<ConnectJetBrainsResponse> {
+  const { status, data } = await unixRequest<ConnectJetBrainsResponse>(
+    socketPath,
+    "POST",
+    "/v1/mcp/jetbrains/connect",
+    body,
+    10000,
+  );
+  if (status !== 200) {
+    throw new Error(`POST /v1/mcp/jetbrains/connect returned HTTP ${status}`);
   }
   return data;
 }

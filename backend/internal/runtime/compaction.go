@@ -78,11 +78,11 @@ func (s *structuredSummarizer) SummarizeEvents(ctx context.Context, events []*se
 				continue
 			}
 			if p.Text != "" {
-				fmt.Fprintf(&transcript, "[%s]: %s\n", author, p.Text)
+				_, _ = fmt.Fprintf(&transcript, "[%s]: %s\n", author, p.Text)
 			} else if p.FunctionCall != nil {
-				fmt.Fprintf(&transcript, "[%s tool_call]: %s\n", author, p.FunctionCall.Name)
+				_, _ = fmt.Fprintf(&transcript, "[%s tool_call]: %s\n", author, p.FunctionCall.Name)
 			} else if p.FunctionResponse != nil {
-				fmt.Fprintf(&transcript, "[%s tool_result]: %s\n", author, p.FunctionResponse.Name)
+				_, _ = fmt.Fprintf(&transcript, "[%s tool_result]: %s\n", author, p.FunctionResponse.Name)
 			}
 		}
 	}

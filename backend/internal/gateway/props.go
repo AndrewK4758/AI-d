@@ -80,7 +80,7 @@ func (s *Service) probePropsNCtx(ctx context.Context, primary routeCandidate) in
 	if err != nil {
 		return 0
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return 0
 	}
@@ -116,7 +116,7 @@ func (s *Service) probeModelsNCtx(ctx context.Context, primary routeCandidate) i
 	if err != nil {
 		return 0
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return 0
 	}

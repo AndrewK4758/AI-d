@@ -10,11 +10,13 @@ go_library(
     importpath = "github.com/ak/aid/backend/internal/control",
     visibility = ["//backend:__subpackages__"],
     deps = [
+        "//backend/internal/config",
         "//backend/internal/control/controlapi",
         "//backend/internal/eval",
         "//backend/internal/gateway",
         "//backend/internal/runtime",
         "//backend/internal/runtime/policy",
+        "//backend/internal/runtime/tools",
         "//backend/internal/store",
     ],
 )
@@ -28,5 +30,6 @@ go_test(
         "//backend/internal/control/controlapi",
         "//backend/internal/runtime",
         "//backend/internal/store/sqlite",
+        "@com_github_modelcontextprotocol_go_sdk//mcp",
     ],
 )

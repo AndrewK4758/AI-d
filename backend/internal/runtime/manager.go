@@ -253,7 +253,73 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 }
 
 func (m *Manager) SandboxProfile() string {
-	return m.sandbox.Profile()
+	m.mu.RLock()
+	drv := m.sandbox
+	m.mu.RUnlock()
+	return drv.Profile()
+}
+
+func (m *Manager) Config() config.Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg
+}
+
+func effectivePolicyRules(cfg config.Config) []config.PolicyRuleConfig {
+	out := make([]config.PolicyRuleConfig, 0, len(cfg.Policy.Rules)+len(cfg.MCPServers))
+	out = append(out, cfg.Policy.Rules...)
+	for _, srv := range cfg.MCPServers {
+		if !srv.IsEnabled() {
+			continue
+		}
+		action := strings.TrimSpace(srv.ToolPolicy)
+		if action == "" {
+			action = "ask_user"
+		}
+		tier := "unknown"
+		if action == "allow" {
+			tier = "read_only"
+		}
+		out = append(out, config.PolicyRuleConfig{
+			ToolPattern: "mcp_" + srv.Name + "_*",
+			Tier:        tier,
+			Action:      action,
+		})
+	}
+	return out
+}
+
+func (m *Manager) UpdateConfig(cfg config.Config) error {
+	if err := config.Validate(cfg); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	prevSandbox := m.cfg.Sandbox
+	m.mu.RUnlock()
+
+	var nextDrv sandbox.Driver
+	if cfg.Sandbox.Mode != prevSandbox.Mode ||
+		cfg.Sandbox.AllowNetwork != prevSandbox.AllowNetwork ||
+		cfg.Sandbox.BwrapPath != prevSandbox.BwrapPath {
+		var err error
+		if cfg.Sandbox.Mode == "policy-only" {
+			nextDrv, err = sandbox.NewPolicyOnlyDriver(false)
+		} else {
+			nextDrv, err = sandbox.NewBwrapDriver(cfg.Sandbox.BwrapPath, true, cfg.Sandbox.AllowNetwork)
+		}
+		if err != nil {
+			return fmt.Errorf("reinit sandbox driver: %w", err)
+		}
+	}
+
+	m.mu.Lock()
+	m.cfg = cfg
+	m.policyEngine = policy.NewEngine(effectivePolicyRules(cfg))
+	if nextDrv != nil {
+		m.sandbox = nextDrv
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) MemoryService() *adkstore.MemoryService {
@@ -887,9 +953,13 @@ func (m *Manager) executeRun(qr *queuedRun) {
 		entry.mu.Unlock()
 	}
 
+	cfg := m.Config()
+	m.mu.RLock()
+	activeSandbox := m.sandbox
+	m.mu.RUnlock()
 	builtInTools, err := tools.BuildWorkspaceTools(tools.PackOptions{
 		WorkspaceRoot:   qr.workspace,
-		Sandbox:         m.sandbox,
+		Sandbox:         activeSandbox,
 		ArtifactService: m.artifacts,
 		MemoryService:   m.memory,
 		Scanner:         m.scanner,
@@ -919,15 +989,19 @@ func (m *Manager) executeRun(qr *queuedRun) {
 		return
 	}
 
-	mcpSets, err := tools.BuildMCPToolsets(m.cfg.MCPServers)
-	if err != nil {
-		setStatus(RunStatusFailed, err.Error())
-		m.emitFailure(entry.rec.SessionID, entry.rec.RunID, err.Error())
-		return
+	mcpSets, mcpWarns := tools.BuildMCPToolsetsResilient(cfg.MCPServers)
+	defer tools.CloseToolsets(mcpSets)
+	for _, w := range mcpWarns {
+		if m.pub != nil {
+			m.pub.PublishEvent("mcp.server.warning", "", entry.rec.SessionID, entry.rec.RunID, map[string]any{
+				"server": w.Name,
+				"error":  w.Error,
+			})
+		}
 	}
 	allToolsets := append(mcpSets, m.extraToolsets...)
 
-	runPolicyEngine := policy.NewEngineForProfile(m.cfg.Policy.Rules, qr.policyProfile)
+	runPolicyEngine := policy.NewEngineForProfile(effectivePolicyRules(cfg), qr.policyProfile)
 	polPlugin, err := policy.NewPlugin(
 		runPolicyEngine,
 		m.broker,

@@ -20,10 +20,6 @@ import { AppButton, InlineSpinner, LoadStateBox, PaintedInput, ScrollRail } from
 
 export interface InstancesHomeProps {
   sessions: Session[];
-  proxyListen: string;
-  lanes: Array<{ name: string; driver: string; state: string; active_requests: number; queued_requests: number }>;
-  version?: string;
-  daemonStatus?: string;
   graphicsEnabled?: boolean;
   loading?: boolean;
   reloading?: boolean;
@@ -127,10 +123,6 @@ function parseSearchQuery(raw: string): {
 
 export function InstancesHome({
   sessions,
-  proxyListen,
-  lanes,
-  version = "0.1.0",
-  daemonStatus = "ok",
   graphicsEnabled = false,
   loading = false,
   reloading = false,

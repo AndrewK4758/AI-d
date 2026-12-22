@@ -102,7 +102,7 @@ func TestManagerMultiTurnMCPAndHITLApprovalPersistence(t *testing.T) {
 		t.Fatalf("mcptoolset.New: %v", err)
 	}
 	if closer, ok := mcpTS.(interface{ Close() error }); ok {
-		defer closer.Close()
+		defer func() { _ = closer.Close() }()
 	}
 
 	cfg := config.DefaultConfig()
@@ -181,7 +181,7 @@ func TestManagerMultiTurnMCPAndHITLApprovalPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen db: %v", err)
 	}
-	defer db2.Close()
+	defer func() { _ = db2.Close() }()
 	evs, err := db2.ListADKEvents(ctx, run.SessionID)
 	if err != nil || len(evs) < 3 {
 		t.Fatalf("expected >=3 persisted adk_events after reopen, got %d err=%v", len(evs), err)
@@ -199,7 +199,7 @@ func TestGatewayLLMOverPlane1MockLlamaSwap(t *testing.T) {
 	defer upstream.Close()
 
 	db, _ := sqlite.Open(ctx, filepath.Join(t.TempDir(), "gwllm.db"))
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	cfg := config.DefaultConfig()
 	cfg.Lanes = map[string]config.LaneConfig{
 		"local-gpu": {
@@ -280,7 +280,7 @@ func TestManagerPerSessionQueueFIFOAndCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.Mode = "policy-only"
@@ -357,7 +357,7 @@ func TestManagerCancelActiveRunPublishesCancelled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.Mode = "policy-only"
@@ -486,7 +486,7 @@ func TestManagerMidRunSteeringInjectAndInterrupt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.Mode = "policy-only"
 
@@ -579,7 +579,7 @@ func TestManagerSessionLiveSnapshotAndTurns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.Mode = "policy-only"
@@ -663,7 +663,7 @@ func TestManagerSmartAutoTitleAndRenameSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.Mode = "policy-only"
@@ -752,7 +752,7 @@ func TestManagerCompactSessionAndAutoCompactConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.Mode = "policy-only"

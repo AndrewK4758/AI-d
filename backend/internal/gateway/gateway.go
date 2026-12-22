@@ -115,7 +115,34 @@ func New(opts Options) (*Service, error) {
 }
 
 func (s *Service) LanesSnapshot() []scheduler.LaneStatus {
-	return s.scheduler.Snapshot()
+	s.mu.RLock()
+	sched := s.scheduler
+	s.mu.RUnlock()
+	return sched.Snapshot()
+}
+
+// UpdateConfig hot-reloads guardrails, lanes, routes, and budgets without
+// restarting the daemon or dropping in-flight trace buffers.
+func (s *Service) UpdateConfig(cfg config.Config) error {
+	if err := config.Validate(cfg); err != nil {
+		return err
+	}
+	custom := make([]guard.CustomRuleSpec, 0, len(cfg.Guardrails.CustomRules))
+	for _, r := range cfg.Guardrails.CustomRules {
+		custom = append(custom, guard.CustomRuleSpec{Name: r.Name, Pattern: r.Pattern})
+	}
+	sc, err := guard.NewScanner(guard.Mode(cfg.Guardrails.SecretMode), custom)
+	if err != nil {
+		return fmt.Errorf("reinit secret scanner: %w", err)
+	}
+	sched := scheduler.New(cfg.Lanes, nil)
+	s.mu.Lock()
+	s.cfg = cfg
+	s.scanner = sc
+	s.scheduler = sched
+	s.propsCache = nil
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Service) ProxyHandler() http.Handler {
@@ -172,10 +199,10 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 			lastErr = fmt.Sprintf("lane %s status %d: %s", cand.laneName, resp.StatusCode, strings.TrimSpace(string(body)))
 			continue
 		}
-		defer resp.Body.Close()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
+		_ = resp.Body.Close()
 		return
 	}
 	writeProxyError(w, http.StatusBadGateway, "upstream_unreachable", lastErr)
@@ -357,9 +384,6 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 		parsedReq, err = dialect.ParseOpenAIResponsesRequest(safeReqBody)
 	case ir.DialectGemini:
 		parsedReq, err = dialect.ParseGeminiRequest(modelOverride, safeReqBody)
-		if forceStream {
-			parsedReq.Stream = true
-		}
 	default:
 		parsedReq, err = dialect.ParseOpenAIChatRequest(safeReqBody)
 	}
@@ -514,7 +538,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 		writeProxyError(w, http.StatusBadGateway, "upstream_failed", msg)
 		return
 	}
-	defer upstreamResp.Body.Close()
+	defer func() { _ = upstreamResp.Body.Close() }()
 	defer func() {
 		if activeLease != nil {
 			activeLease.Release(upstreamResp.StatusCode < 500)
@@ -647,17 +671,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 			chunkSeq++
 			lastChunkAt = now
 
-			var rawEvents []ir.StreamEvent
-			switch egress {
-			case ir.DialectAnthropic:
-				rawEvents, _ = dialect.ParseAnthropicSSEEvent(eventName, data)
-			case ir.DialectOpenAIResponses:
-				rawEvents, _ = dialect.ParseOpenAIResponsesSSEEvent(eventName, data)
-			case ir.DialectGemini:
-				rawEvents, _ = dialect.ParseGeminiSSEData(data)
-			default:
-				rawEvents, _ = oaiParser.Feed(data)
-			}
+			rawEvents := parseDialectSSEEvents(egress, eventName, data, oaiParser)
 			for _, re := range rawEvents {
 				if re.Type == ir.EventTextDelta {
 					for _, pe := range fsm.Feed(re.Text) {
@@ -783,13 +797,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 		},
 	}
 
-	elapsedSec := time.Since(started).Seconds()
-	tokPerSec := 0.0
-	if usage.OutputTokens > 0 && elapsedSec > 0 {
-		tokPerSec = float64(usage.OutputTokens) / elapsedSec
-	}
-	usage.EstimatedCostUSD = EstimateCostUSD(chosen.laneCfg.Driver, chosen.model, usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens)
-	s.recordBudget(context.Background(), traceID, sessionID, usage.InputTokens+usage.OutputTokens, usage.EstimatedCostUSD)
+	tokPerSec := s.finalizeStreamMetrics(context.Background(), traceID, sessionID, chosen, &usage, started)
 
 	var cassetteSHA string
 	if mode == "record" {
@@ -872,7 +880,7 @@ func (s *Service) runShadow(
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	res := extractNonStreamResponse(rawResp, egress)
 	usage := res.Usage
@@ -1361,6 +1369,32 @@ func newTraceID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return "tr_" + hex.EncodeToString(b[:])
+}
+
+func parseDialectSSEEvents(egress ir.Dialect, eventName, data string, oaiParser *dialect.OpenAIStreamParser) []ir.StreamEvent {
+	var evs []ir.StreamEvent
+	switch egress {
+	case ir.DialectAnthropic:
+		evs, _ = dialect.ParseAnthropicSSEEvent(eventName, data)
+	case ir.DialectOpenAIResponses:
+		evs, _ = dialect.ParseOpenAIResponsesSSEEvent(eventName, data)
+	case ir.DialectGemini:
+		evs, _ = dialect.ParseGeminiSSEData(data)
+	default:
+		evs, _ = oaiParser.Feed(data)
+	}
+	return evs
+}
+
+func (s *Service) finalizeStreamMetrics(ctx context.Context, traceID, sessionID string, chosen routeCandidate, usage *ir.UsageMetrics, started time.Time) float64 {
+	elapsedSec := time.Since(started).Seconds()
+	tokPerSec := 0.0
+	if usage.OutputTokens > 0 && elapsedSec > 0 {
+		tokPerSec = float64(usage.OutputTokens) / elapsedSec
+	}
+	usage.EstimatedCostUSD = EstimateCostUSD(chosen.laneCfg.Driver, chosen.model, usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens)
+	s.recordBudget(ctx, traceID, sessionID, usage.InputTokens+usage.OutputTokens, usage.EstimatedCostUSD)
+	return tokPerSec
 }
 
 func writeProxyError(w http.ResponseWriter, status int, code, msg string) {

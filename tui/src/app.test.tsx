@@ -8,12 +8,16 @@ import React from "react";
 import { EventCoalescer } from "./client/coalescer.js";
 import type {
   ApprovalRequest,
+  ConfigResponse,
   EvalRunDetail,
   HealthResponse,
+  JetBrainsCandidate,
+  MCPServerSpec,
   ProxyModelInfo,
   ProxyTrace,
   ProxyTraceDetail,
   Session,
+  UpdateConfigRequest,
 } from "./client/uds-client.js";
 import {
   DEFAULT_SAMPLING_PREFS,
@@ -334,7 +338,7 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       const f0 = inst.lastFrame() ?? "";
       assert.match(f0, /Read\(b\.go\) \(\+1\)/);
       assert.match(f0, /Read \(failed\)/);
-      assert.match(f0, /\[QUEUE\]/);
+      assert.match(f0, /\[QUEUE]/);
 
       // ? on empty prompt opens Help
       inst.stdin.write("?");
@@ -369,7 +373,7 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       // Alt+M flips QUEUE -> STEER
       inst.stdin.write("\x1bm");
       await sleep(20);
-      assert.match(inst.lastFrame() ?? "", /\[STEER\]/);
+      assert.match(inst.lastFrame() ?? "", /\[STEER]/);
       inst.stdin.write("focus tests");
       await sleep(20);
       inst.stdin.write("\r");
@@ -869,22 +873,22 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     );
     try {
       await sleep(20);
-      // Open full / menu -> starts at 1/30 (/agents)
+      // Open full / menu -> starts at 1/32 (/agents)
       inst.stdin.write("/");
       await sleep(20);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/30/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/32/);
 
-      // Down arrow 5 times -> 6/30 (/steer, expects argument -> Enter fills "/steer ")
+      // Down arrow 5 times -> 6/32 (/steer, expects argument -> Enter fills "/steer ")
       for (let i = 0; i < 5; i++) {
         inst.stdin.write("\x1b[B");
         await sleep(10);
       }
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/30/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/32/);
       inst.stdin.write("\r");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/steer /);
 
-      // Clear and scroll past 6 items down to /models (index 11 -> 12/30), Tab completes highlighted item
+      // Clear and scroll past 6 items down to /models (index 11 -> 12/32), Tab completes highlighted item
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
@@ -894,20 +898,20 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
         await sleep(10);
       }
       const midFrame = stripAnsi(inst.lastFrame() ?? "");
-      assert.match(midFrame, /12\/30/);
+      assert.match(midFrame, /12\/32/);
       assert.match(midFrame, /▸ \/models/);
       inst.stdin.write("\t");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/models/);
 
-      // Up arrow wraps around from 1/30 -> 30/30 (/quit) and navigate /c -> /config to execute on Enter
+      // Up arrow wraps around from 1/32 -> 32/32 (/quit) and navigate /c -> /config to execute on Enter
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
       await sleep(15);
       inst.stdin.write("\x1b[A");
       await sleep(15);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /30\/30/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /32\/32/);
 
       inst.stdin.write("\x15");
       await sleep(15);
@@ -1342,26 +1346,19 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       await sleep(25);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /2 Model & Context/);
       // Toggle Auto-compact back on (row 0), step Compact at +5% (row 1 -> 85%), set Temp (row 2 -> 0.70), Top-P (row 3 -> 0.90), Top-K reset via Backspace (row 4)
-      inst.stdin.write(" "); // Auto-compact -> on
-      await sleep(10);
-      inst.stdin.write("j"); // Compact at (80%)
-      await sleep(10);
-      inst.stdin.write("l"); // -> 85%
-      await sleep(10);
-      inst.stdin.write("j"); // Temperature (default)
-      await sleep(10);
-      inst.stdin.write("l"); // -> 0.70
-      await sleep(10);
-      inst.stdin.write("j"); // Top-P (default)
-      await sleep(10);
-      inst.stdin.write("l"); // -> 0.90
-      await sleep(10);
-      inst.stdin.write("j"); // Top-K (40)
-      await sleep(10);
-      inst.stdin.write("\x7f"); // Backspace -> default (undefined)
+      const sendKey = async (seq: string) => {
+        inst.stdin.write(seq);
+        await sleep(10);
+      };
+      await sendKey(" "); // Auto-compact -> on
+      for (let step = 0; step < 3; step++) {
+        await sendKey("j");
+        await sendKey("l");
+      }
+      await sendKey("j"); // Top-K (40)
+      await sendKey("\x7f"); // Backspace -> default (undefined)
+      await sendKey("\x1b[13;5u"); // Ctrl+Enter Keep
       await sleep(15);
-      inst.stdin.write("\x1b[13;5u"); // Ctrl+Enter Keep
-      await sleep(25);
       assert.ok(savedPrefs, "expected Settings Ctrl+Enter Keep to invoke onSavePreferences");
       assert.deepEqual(savedPrefs![3], {
         autoCompact: true,
@@ -1369,6 +1366,157 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
         temperature: 0.7,
         topP: 0.9,
       });
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports Config Menu MCP & JetBrains tab, Daemon Config tab, and /mcp + /jetbrains slash commands", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const baseCfg: ConfigResponse = {
+      config_path: "/tmp/aid-config-test.yaml",
+      writable: true,
+      proxy_listen: "127.0.0.1:4000",
+      guardrails: {
+        secret_mode: "redact",
+        reversible_memory_map: true,
+        max_repair_buffer_bytes: 262144,
+        tag_lookahead_bytes: 32,
+        retry_on_malformed_tool: true,
+      },
+      sandbox: {
+        mode: "strict",
+        bwrap_path: "/usr/bin/bwrap",
+        allow_network: false,
+      },
+      budgets: {
+        per_session_usd: 2,
+        daily_usd: 15,
+        monthly_usd: 120,
+        per_session_max_tokens: 500000,
+        on_exceed: "deny_cloud_allow_local",
+      },
+      mcp_servers: [
+        {
+          name: "docs",
+          enabled: true,
+          transport: "streamable_http",
+          url: "http://127.0.0.1:9001/stream",
+          tool_policy: "ask_user",
+        },
+      ],
+      lane_count: 1,
+      route_count: 2,
+      policy_rule_count: 4,
+    };
+    const jbList: JetBrainsCandidate[] = [
+      {
+        ide: "intellij",
+        name: "jetbrains_intellij",
+        port: 64342,
+        url: "http://127.0.0.1:64342/stream",
+        transport: "streamable_http",
+        reachable: true,
+        already_configured: false,
+        tool_count: 14,
+      },
+    ];
+    const upserted: MCPServerSpec[] = [];
+    const deleted: string[] = [];
+    const tested: string[] = [];
+    let discoveredCount = 0;
+    const connectedJB: Array<JetBrainsCandidate | undefined> = [];
+    const savedDaemon: UpdateConfigRequest[] = [];
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        daemonConfig: baseCfg,
+        mcpProbes: { docs: { name: "docs", connected: true, transport: "streamable_http", tool_count: 3, latency_ms: 12 } },
+        jetbrainsCandidates: jbList,
+        socketPath: sampleHealth.control_socket,
+        onUpsertMCPServer: (s) => upserted.push(s),
+        onDeleteMCPServer: (n) => deleted.push(n),
+        onTestMCPServer: (n) => tested.push(n),
+        onDiscoverJetBrains: () => { discoveredCount++; },
+        onConnectJetBrains: (c) => connectedJB.push(c),
+        onSaveDaemonConfig: (patch) => savedDaemon.push(patch),
+      }),
+    );
+    try {
+      // /mcp opens tab 3 and scans JetBrains
+      inst.stdin.write("/mcp");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(25);
+      const mcpFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(mcpFrame, /3 MCP & JetBrains/);
+      assert.match(mcpFrame, /docs.*ok \(3t\)/);
+      assert.match(mcpFrame, /intellij :64342 \(14 tools\)/);
+      assert.equal(discoveredCount, 1);
+
+      // Test, toggle enabled, cycle policy, scan, connect JetBrains, delete
+      inst.stdin.write("t");
+      await sleep(10);
+      inst.stdin.write(" ");
+      await sleep(10);
+      inst.stdin.write("p");
+      await sleep(10);
+      inst.stdin.write("d");
+      await sleep(10);
+      inst.stdin.write("J");
+      await sleep(10);
+      inst.stdin.write("x");
+      await sleep(15);
+      assert.deepEqual(tested, ["docs"]);
+      assert.equal(upserted[0]?.enabled, false);
+      assert.equal(upserted[1]?.tool_policy, "allow");
+      assert.equal(discoveredCount, 2);
+      assert.equal(connectedJB[0]?.ide, "intellij");
+      assert.deepEqual(deleted, ["docs"]);
+
+      // Open inline Add MCP form and ensure digits 1..4 type into URL without switching tabs
+      inst.stdin.write("a");
+      await sleep(15);
+      inst.stdin.write("api2");
+      await sleep(10);
+      inst.stdin.write("\t"); // -> transport
+      await sleep(10);
+      inst.stdin.write("\t"); // -> URL
+      await sleep(10);
+      inst.stdin.write("http://127.0.0.1:64342/stream");
+      await sleep(15);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /Add MCP Server/);
+      inst.stdin.write("\x1b[13;5u"); // Ctrl+Enter Add
+      await sleep(20);
+      assert.equal(upserted[2]?.name, "api2");
+      assert.equal(upserted[2]?.url, "http://127.0.0.1:64342/stream");
+
+      // Switch to tab 4 Daemon Config, tweak secret_mode -> block, save via Ctrl+Enter
+      inst.stdin.write("4");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /4 Daemon Config/);
+      inst.stdin.write("l");
+      await sleep(15);
+      inst.stdin.write("\x1b[13;5u");
+      await sleep(20);
+      assert.equal(savedDaemon[0]?.guardrails?.secret_mode, "block");
+
+      // Slash commands: /mcp add, /mcp test, /mcp rm, /jetbrains connect
+      inst.stdin.write("/mcp add extra http://127.0.0.1:8123/sse");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(15);
+      inst.stdin.write("/jetbrains connect goland");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(15);
+      assert.equal(upserted[3]?.name, "extra");
+      assert.equal(upserted[3]?.transport, "sse");
+      assert.equal(connectedJB[1]?.ide, "goland");
     } finally {
       inst.unmount();
     }

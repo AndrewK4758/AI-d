@@ -508,7 +508,9 @@ export function MarkdownText({
   const lines = renderMarkdownLines(text, availW, th, baseColor, compact);
   return (
     <Box flexDirection="column" width={availW}>
-      {lines}
+      {lines.map((el, i) => (
+        <React.Fragment key={i}>{el}</React.Fragment>
+      ))}
     </Box>
   );
 }

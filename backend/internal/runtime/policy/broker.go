@@ -142,18 +142,18 @@ func (b *ApprovalBroker) Decide(ctx context.Context, approvalID, decision, reaso
 	return res, nil
 }
 
-// CancelSession denies and unblocks any pending approval waiters for sessionID
-// and drops session-scoped tool grants.
-func (b *ApprovalBroker) CancelSession(ctx context.Context, sessionID, reason string) {
+func (b *ApprovalBroker) cancelMatching(ctx context.Context, match func(*pendingWaiter) bool, clearSessionID, reason string) {
 	b.mu.Lock()
 	var waiters []*pendingWaiter
 	for id, pw := range b.pending {
-		if pw.approval.SessionID == sessionID {
+		if match(pw) {
 			waiters = append(waiters, pw)
 			delete(b.pending, id)
 		}
 	}
-	delete(b.grants, sessionID)
+	if clearSessionID != "" {
+		delete(b.grants, clearSessionID)
+	}
 	b.mu.Unlock()
 
 	if len(waiters) == 0 {
@@ -185,46 +185,20 @@ func (b *ApprovalBroker) CancelSession(ctx context.Context, sessionID, reason st
 	}
 }
 
+// CancelSession denies and unblocks any pending approval waiters for sessionID
+// and drops session-scoped tool grants.
+func (b *ApprovalBroker) CancelSession(ctx context.Context, sessionID, reason string) {
+	b.cancelMatching(ctx, func(pw *pendingWaiter) bool {
+		return pw.approval.SessionID == sessionID
+	}, sessionID, reason)
+}
+
 // CancelRun denies and unblocks any pending approval waiters for runID without
 // removing session-scoped tool grants.
 func (b *ApprovalBroker) CancelRun(ctx context.Context, runID, reason string) {
-	b.mu.Lock()
-	var waiters []*pendingWaiter
-	for id, pw := range b.pending {
-		if pw.approval.RunID == runID {
-			waiters = append(waiters, pw)
-			delete(b.pending, id)
-		}
-	}
-	b.mu.Unlock()
-
-	if len(waiters) == 0 {
-		return
-	}
-	now := time.Now().UnixNano()
-	for _, pw := range waiters {
-		if b.store != nil {
-			_ = b.store.UpdateApprovalAudit(ctx, pw.approval.ApprovalID, "deny", "system", reason, now)
-		}
-		if b.pub != nil {
-			b.pub.PublishEvent("run.approval.resolved", "", pw.approval.SessionID, pw.approval.RunID, map[string]any{
-				"approval_id": pw.approval.ApprovalID,
-				"decision":    "deny",
-				"reason":      reason,
-			})
-		}
-		res := ApprovalResolution{
-			ApprovalID:  pw.approval.ApprovalID,
-			Decision:    "deny",
-			Reason:      reason,
-			DecidedAtNS: now,
-		}
-		select {
-		case pw.ch <- res:
-		default:
-		}
-		close(pw.ch)
-	}
+	b.cancelMatching(ctx, func(pw *pendingWaiter) bool {
+		return pw.approval.RunID == runID
+	}, "", reason)
 }
 
 func (b *ApprovalBroker) RequestAndWait(ctx context.Context, sessionID, runID, toolName string, tier Tier, args map[string]any) (ApprovalResolution, error) {

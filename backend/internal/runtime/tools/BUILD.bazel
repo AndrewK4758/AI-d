@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "tools",
     srcs = [
+        "jetbrains.go",
         "mcp.go",
         "offload.go",
         "tools.go",
@@ -29,6 +30,7 @@ go_test(
     srcs = ["tools_test.go"],
     deps = [
         ":tools",
+        "//backend/internal/config",
         "//backend/internal/gateway/guard",
         "//backend/internal/runtime/adkstore",
         "//backend/internal/store/sqlite",
