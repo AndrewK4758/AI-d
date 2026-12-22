@@ -547,6 +547,23 @@ type ClearQueueResponse struct {
 	SessionId    string `json:"session_id"`
 }
 
+// CompactSessionRequest defines model for CompactSessionRequest.
+type CompactSessionRequest struct {
+	Instructions *string `json:"instructions,omitempty"`
+	Model        *string `json:"model,omitempty"`
+	RetainEvents *int64  `json:"retain_events,omitempty"`
+}
+
+// CompactSessionResponse defines model for CompactSessionResponse.
+type CompactSessionResponse struct {
+	ContextWindow    int64  `json:"context_window"`
+	EventsSummarized int64  `json:"events_summarized"`
+	SessionId        string `json:"session_id"`
+	Summary          string `json:"summary"`
+	TokensAfter      int64  `json:"tokens_after"`
+	TokensBefore     int64  `json:"tokens_before"`
+}
+
 // CreateSessionRequest defines model for CreateSessionRequest.
 type CreateSessionRequest struct {
 	AgentName     string  `json:"agent_name"`
@@ -639,6 +656,21 @@ type EventEnvelope struct {
 // ForkSessionRequest defines model for ForkSessionRequest.
 type ForkSessionRequest struct {
 	Title *string `json:"title,omitempty"`
+}
+
+// GenerationSettings defines model for GenerationSettings.
+type GenerationSettings struct {
+	AutoCompact      *bool    `json:"auto_compact,omitempty"`
+	CompactThreshold *float64 `json:"compact_threshold,omitempty"`
+	FrequencyPenalty *float64 `json:"frequency_penalty,omitempty"`
+	MaxTokens        *int64   `json:"max_tokens,omitempty"`
+	MinP             *float64 `json:"min_p,omitempty"`
+	PresencePenalty  *float64 `json:"presence_penalty,omitempty"`
+	RepeatPenalty    *float64 `json:"repeat_penalty,omitempty"`
+	Seed             *int64   `json:"seed,omitempty"`
+	Temperature      *float64 `json:"temperature,omitempty"`
+	TopK             *int64   `json:"top_k,omitempty"`
+	TopP             *float64 `json:"top_p,omitempty"`
 }
 
 // HealthResponse defines model for HealthResponse.
@@ -803,6 +835,8 @@ type Session struct {
 	ActiveRunId       *string        `json:"active_run_id,omitempty"`
 	ActiveStartedAtNs *int64         `json:"active_started_at_ns,omitempty"`
 	AgentName         string         `json:"agent_name"`
+	ContextTokens     *int64         `json:"context_tokens,omitempty"`
+	ContextWindow     *int64         `json:"context_window,omitempty"`
 	CreatedAtNs       int64          `json:"created_at_ns"`
 	LastPrompt        *string        `json:"last_prompt,omitempty"`
 	ParentId          *string        `json:"parent_id"`
@@ -858,12 +892,14 @@ type SessionTurnRole string
 
 // StartRunRequest defines model for StartRunRequest.
 type StartRunRequest struct {
-	AgentName     *string `json:"agent_name,omitempty"`
-	Model         *string `json:"model,omitempty"`
-	PolicyProfile *string `json:"policy_profile,omitempty"`
-	Prompt        string  `json:"prompt"`
-	SessionId     *string `json:"session_id,omitempty"`
-	WorkspaceRoot *string `json:"workspace_root,omitempty"`
+	AgentName     *string             `json:"agent_name,omitempty"`
+	Generation    *GenerationSettings `json:"generation,omitempty"`
+	Model         *string             `json:"model,omitempty"`
+	PolicyProfile *string             `json:"policy_profile,omitempty"`
+	Prompt        string              `json:"prompt"`
+	SessionId     *string             `json:"session_id,omitempty"`
+	Title         *string             `json:"title,omitempty"`
+	WorkspaceRoot *string             `json:"workspace_root,omitempty"`
 }
 
 // SteerRecord defines model for SteerRecord.
@@ -910,6 +946,12 @@ type StepItem struct {
 // StepItemStatus defines model for StepItem.Status.
 type StepItemStatus string
 
+// UpdateSessionRequest defines model for UpdateSessionRequest.
+type UpdateSessionRequest struct {
+	AutoGenerate *bool   `json:"auto_generate,omitempty"`
+	Title        *string `json:"title,omitempty"`
+}
+
 // ListApprovalAuditParams defines parameters for ListApprovalAudit.
 type ListApprovalAuditParams struct {
 	SessionId *string `form:"session_id,omitempty" json:"session_id,omitempty"`
@@ -948,6 +990,12 @@ type SteerRunJSONRequestBody = SteerRunRequest
 
 // CreateSessionJSONRequestBody defines body for CreateSession for application/json ContentType.
 type CreateSessionJSONRequestBody = CreateSessionRequest
+
+// UpdateSessionJSONRequestBody defines body for UpdateSession for application/json ContentType.
+type UpdateSessionJSONRequestBody = UpdateSessionRequest
+
+// CompactSessionJSONRequestBody defines body for CompactSession for application/json ContentType.
+type CompactSessionJSONRequestBody = CompactSessionRequest
 
 // ForkSessionJSONRequestBody defines body for ForkSession for application/json ContentType.
 type ForkSessionJSONRequestBody = ForkSessionRequest
@@ -1011,6 +1059,12 @@ type ServerInterface interface {
 	// DeleteSession Delete a session and cancel any active runs, queued runs, or pending approvals
 	// (DELETE /v1/sessions/{session_id})
 	DeleteSession(w http.ResponseWriter, r *http.Request, sessionId string)
+	// UpdateSession Rename a session explicitly or auto-generate a title from its first prompt
+	// (PATCH /v1/sessions/{session_id})
+	UpdateSession(w http.ResponseWriter, r *http.Request, sessionId string)
+	// CompactSession Manually compact older session events into a persisted checkpoint summary
+	// (POST /v1/sessions/{session_id}/compact)
+	CompactSession(w http.ResponseWriter, r *http.Request, sessionId string)
 	// ForkSession Fork a session copying its state and event history without duplicating artifacts
 	// (POST /v1/sessions/{session_id}/fork)
 	ForkSession(w http.ResponseWriter, r *http.Request, sessionId string)
@@ -1428,6 +1482,58 @@ func (siw *ServerInterfaceWrapper) DeleteSession(w http.ResponseWriter, r *http.
 	handler.ServeHTTP(w, r)
 }
 
+// UpdateSession operation middleware
+func (siw *ServerInterfaceWrapper) UpdateSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.UpdateSession(w, r, sessionId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CompactSession operation middleware
+func (siw *ServerInterfaceWrapper) CompactSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CompactSession(w, r, sessionId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ForkSession operation middleware
 func (siw *ServerInterfaceWrapper) ForkSession(w http.ResponseWriter, r *http.Request) {
 
@@ -1766,9 +1872,11 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/cancel", wrapper.CancelRun)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/steer", wrapper.SteerRun)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/sessions/{session_id}", wrapper.DeleteSession)
+	m.HandleFunc(http.MethodPatch+" "+options.BaseURL+"/v1/sessions/{session_id}", wrapper.UpdateSession)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/sessions/{session_id}/queue", wrapper.ClearSessionQueue)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/queue", wrapper.GetSessionQueue)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/snapshot", wrapper.GetSessionSnapshot)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/sessions/{session_id}/compact", wrapper.CompactSession)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/sessions/{session_id}/fork", wrapper.ForkSession)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/budgets", wrapper.GetBudgets)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/approvals/audit", wrapper.ListApprovalAudit)

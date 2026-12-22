@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/gateway"
@@ -79,12 +81,16 @@ type SessionLiveSummary struct {
 }
 
 type StartRunParams struct {
-	SessionID     string
-	AgentName     string
-	Prompt        string
-	WorkspaceRoot string
-	Model         string
-	PolicyProfile string
+	SessionID        string
+	AgentName        string
+	Title            string
+	Prompt           string
+	WorkspaceRoot    string
+	Model            string
+	PolicyProfile    string
+	Generation       GenerationOptions
+	AutoCompact      *bool
+	CompactThreshold *float64
 }
 
 type RunRecord struct {
@@ -142,14 +148,17 @@ func (e *runEntry) hasPendingSteers() bool {
 }
 
 type queuedRun struct {
-	entry         *runEntry
-	agentName     string
-	workspace     string
-	prompt        string
-	modelAlias    string
-	policyProfile string
-	runCtx        context.Context
-	cancel        context.CancelFunc
+	entry            *runEntry
+	agentName        string
+	workspace        string
+	prompt           string
+	modelAlias       string
+	policyProfile    string
+	generation       GenerationOptions
+	autoCompact      *bool
+	compactThreshold *float64
+	runCtx           context.Context
+	cancel           context.CancelFunc
 }
 
 type sessionQueue struct {
@@ -409,6 +418,46 @@ func (m *Manager) DeleteSession(ctx context.Context, sessionID string) error {
 	return nil
 }
 
+// RenameSession sets an explicit title or auto-generates a smart title from the
+// first user prompt (falling back to workspace basename + " session").
+func (m *Manager) RenameSession(ctx context.Context, sessionID, title string, autoGenerate bool) (store.SessionRecord, error) {
+	rec, err := m.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return store.SessionRecord{}, err
+	}
+	nextTitle := strings.TrimSpace(title)
+	if autoGenerate || nextTitle == "" {
+		nextTitle = ""
+		if turns, terr := m.ListSessionTurns(ctx, sessionID); terr == nil {
+			for _, t := range turns {
+				if t.Role == "user" && strings.TrimSpace(t.Text) != "" {
+					nextTitle = sessionTitleFromPrompt(t.Text)
+					break
+				}
+			}
+		}
+		if nextTitle == "" {
+			base := strings.TrimSpace(filepath.Base(rec.WorkspaceRoot))
+			if base == "" || base == "." || base == string(filepath.Separator) {
+				nextTitle = "Untitled session"
+			} else {
+				nextTitle = base + " session"
+			}
+		}
+	}
+	updated, err := m.store.UpdateSessionTitle(ctx, sessionID, nextTitle)
+	if err != nil {
+		return store.SessionRecord{}, err
+	}
+	if m.pub != nil {
+		m.pub.PublishEvent("session.updated", "", updated.SessionID, "", map[string]any{
+			"session_id": updated.SessionID,
+			"title":      updated.Title,
+		})
+	}
+	return updated, nil
+}
+
 func (m *Manager) CancelRun(runID string) (RunRecord, error) {
 	m.mu.Lock()
 	e, ok := m.runs[runID]
@@ -622,12 +671,16 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 
 	sessionID := strings.TrimSpace(params.SessionID)
 	autoTitle := sessionTitleFromPrompt(params.Prompt)
+	initialTitle := strings.TrimSpace(params.Title)
+	if initialTitle == "" {
+		initialTitle = autoTitle
+	}
 	if sessionID == "" {
 		cr, err := m.sessions.Create(ctx, &session.CreateRequest{
 			AppName: agentName,
 			UserID:  defaultUserID,
 			State: map[string]any{
-				"title":          autoTitle,
+				"title":          initialTitle,
 				"workspace_root": ws,
 				"policy_profile": policyProfile,
 			},
@@ -641,13 +694,28 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 			if params.WorkspaceRoot == "" && rec.WorkspaceRoot != "" {
 				ws = rec.WorkspaceRoot
 			}
+			if explicitTitle := strings.TrimSpace(params.Title); explicitTitle != "" {
+				if updated, uerr := m.store.UpdateSessionTitle(ctx, sessionID, explicitTitle); uerr == nil && m.pub != nil {
+					m.pub.PublishEvent("session.updated", "", sessionID, "", map[string]any{
+						"session_id": updated.SessionID,
+						"title":      updated.Title,
+					})
+				}
+			} else if strings.TrimSpace(rec.Title) == "" && autoTitle != "" {
+				if updated, uerr := m.store.UpdateSessionTitle(ctx, sessionID, autoTitle); uerr == nil && m.pub != nil {
+					m.pub.PublishEvent("session.updated", "", sessionID, "", map[string]any{
+						"session_id": updated.SessionID,
+						"title":      updated.Title,
+					})
+				}
+			}
 		} else if errors.Is(err, store.ErrNotFound) {
 			if _, cerr := m.sessions.Create(ctx, &session.CreateRequest{
 				AppName:   agentName,
 				UserID:    defaultUserID,
 				SessionID: sessionID,
 				State: map[string]any{
-					"title":          autoTitle,
+					"title":          initialTitle,
 					"workspace_root": ws,
 					"policy_profile": policyProfile,
 				},
@@ -674,14 +742,17 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 		cancel: cancel,
 	}
 	qr := &queuedRun{
-		entry:         entry,
-		agentName:     agentName,
-		workspace:     ws,
-		prompt:        params.Prompt,
-		modelAlias:    modelAlias,
-		policyProfile: policyProfile,
-		runCtx:        runCtx,
-		cancel:        cancel,
+		entry:            entry,
+		agentName:        agentName,
+		workspace:        ws,
+		prompt:           params.Prompt,
+		modelAlias:       modelAlias,
+		policyProfile:    policyProfile,
+		generation:       params.Generation,
+		autoCompact:      params.AutoCompact,
+		compactThreshold: params.CompactThreshold,
+		runCtx:           runCtx,
+		cancel:           cancel,
 	}
 
 	var startLoop bool
@@ -896,6 +967,9 @@ func (m *Manager) executeRun(qr *queuedRun) {
 	}
 
 	modelLLM := m.modelFactory(qr.modelAlias, entry.rec.SessionID)
+	if gwLLM, ok := modelLLM.(*GatewayLLM); ok {
+		gwLLM.SetOptions(qr.generation)
+	}
 	ag, err := llmagent.New(llmagent.Config{
 		Name:        qr.agentName,
 		Description: "aid workspace engineering agent",
@@ -910,7 +984,15 @@ func (m *Manager) executeRun(qr *queuedRun) {
 		return
 	}
 
-	compCfg := buildWatermarkedCompaction(ctx, m.gw, m.scanner, m.pub, modelLLM, qr.modelAlias, entry.rec.SessionID, entry.rec.RunID, m.compactionNCtxOverride)
+	autoCompact := true
+	if qr.autoCompact != nil {
+		autoCompact = *qr.autoCompact
+	}
+	compactThreshold := compactionHighWatermark
+	if qr.compactThreshold != nil && *qr.compactThreshold > 0 {
+		compactThreshold = *qr.compactThreshold
+	}
+	compCfg := buildWatermarkedCompaction(ctx, m.gw, m.scanner, m.pub, modelLLM, qr.modelAlias, entry.rec.SessionID, entry.rec.RunID, m.compactionNCtxOverride, autoCompact, compactThreshold, "")
 	r, err := runner.New(runner.Config{
 		AppName:           qr.agentName,
 		Agent:             ag,
@@ -1220,13 +1302,65 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 	return turns, nil
 }
 
+var titleFillerPrefixes = []string{
+	"please ",
+	"can you ",
+	"could you ",
+	"would you ",
+	"help me ",
+	"i want to ",
+	"i need to ",
+	"i need ",
+	"let's ",
+	"lets ",
+	"hey, ",
+	"hey ",
+	"hi, ",
+	"hi ",
+	"hello, ",
+	"hello ",
+}
+
 func sessionTitleFromPrompt(prompt string) string {
-	s := strings.Join(strings.Fields(prompt), " ")
-	runes := []rune(s)
-	if len(runes) > 64 {
-		return string(runes[:63]) + "…"
+	raw := strings.Join(strings.Fields(prompt), " ")
+	if raw == "" {
+		return ""
 	}
-	return s
+	s := strings.TrimLeft(raw, "#>-*` \t")
+	for {
+		low := strings.ToLower(s)
+		stripped := false
+		for _, pfx := range titleFillerPrefixes {
+			if strings.HasPrefix(low, pfx) {
+				s = strings.TrimSpace(s[len(pfx):])
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			break
+		}
+	}
+	s = strings.TrimRight(s, "?!.:")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		s = raw
+	}
+	runes := []rune(s)
+	if len(runes) > 0 && unicode.IsLower(runes[0]) {
+		runes[0] = unicode.ToUpper(runes[0])
+	}
+	if len(runes) > 52 {
+		cut := 51
+		for cut > 20 && !unicode.IsSpace(runes[cut]) {
+			cut--
+		}
+		if cut <= 20 {
+			cut = 51
+		}
+		return strings.TrimSpace(string(runes[:cut])) + "…"
+	}
+	return string(runes)
 }
 
 func newRunID() string {

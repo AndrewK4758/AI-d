@@ -1,4 +1,4 @@
-import { Box, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput, useStdout } from "ink";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRequest,
@@ -13,17 +13,27 @@ import type {
   StepItem,
 } from "../client/uds-client.js";
 import {
+  DEFAULT_SAMPLING_PREFS,
+  type ModelSamplingPrefs,
+} from "../client/ui-store.js";
+import {
   AgentWorkspace,
   type ComposerState,
   type PolicyProfile,
   type QueuedRunView,
   type TurnItem,
 } from "./AgentWorkspace.js";
+import {
+  extractLastCodeBlock,
+  formatTranscriptForCopy,
+  writeClipboard,
+} from "./clipboard.js";
+import { shortenHome } from "./columns.js";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette.js";
 import { EvalRunner } from "./EvalRunner.js";
 import { HelpModal } from "./HelpModal.js";
 import { InstancesHome } from "./InstancesHome.js";
-import { isAltBracketLeft, isAltBracketRight, useRawSpecialKeys } from "./keys.js";
+import { isAltBracketLeft, isAltBracketRight, isAltH } from "./keys.js";
 import type { GraphicsMode } from "./kittyGraphics.js";
 import { useTerminalSize } from "./layout.js";
 import { MessagesDialog } from "./MessagesDialog.js";
@@ -35,7 +45,8 @@ import {
   type TaggedMouseEvent,
 } from "./mouse.js";
 import { ProxyInspector } from "./ProxyInspector.js";
-import { SettingsDialog } from "./SettingsDialog.js";
+import { RenameDialog } from "./RenameDialog.js";
+import { SettingsDialog, type SettingsTab } from "./SettingsDialog.js";
 import {
   activeStatusEntry,
   createStatusLog,
@@ -49,6 +60,7 @@ import {
 import {
   IconContext,
   ThemeContext,
+  formatCtx,
   getTheme,
   iconGlyph,
   truncateText,
@@ -68,6 +80,7 @@ type ModalKind =
   | "models"
   | "settings"
   | "messages"
+  | "rename"
   | "stop_confirm"
   | "delete_confirm"
   | "quit_confirm"
@@ -127,6 +140,7 @@ export interface AppProps {
   initialTheme?: ThemeId;
   initialIconStyle?: IconStyle;
   initialGraphicsMode?: GraphicsMode;
+  initialSampling?: ModelSamplingPrefs;
   graphicsSupported?: boolean;
   graphicsReason?: string;
   mouseEnabled?: boolean;
@@ -138,9 +152,19 @@ export interface AppProps {
   onOpenSession?: (sessionId: string) => void;
   onForkSession?: (sessionId: string) => void;
   onStopSession?: (session: Session) => void;
+  onRenameSession?: (sessionId: string | undefined, title: string, autoGenerate: boolean) => void;
   onDeleteSession?: (session: Session) => void;
+  onCopyText?: (text: string, label: string) => void;
+  onReadClipboard?: () => Promise<string | null>;
   onRefreshSessions?: () => void;
-  onSavePreferences?: (theme: ThemeId, iconStyle: IconStyle, graphicsMode: GraphicsMode) => void;
+  onSavePreferences?: (
+    theme: ThemeId,
+    iconStyle: IconStyle,
+    graphicsMode: GraphicsMode,
+    sampling?: ModelSamplingPrefs,
+  ) => void;
+  onCompactSession?: (sessionId: string | undefined, instructions: string) => void;
+  onUpdateSampling?: (next: ModelSamplingPrefs) => void;
   onSubmitPrompt?: (prompt: string, sessionId?: string) => void;
   onSteerRun?: (message: string, mode: "inject" | "interrupt", sessionId?: string) => void;
   onPopQueued?: (sessionId?: string) => QueuedRunView | string | void;
@@ -174,7 +198,9 @@ const GLOBAL_HELP: Array<[string, string]> = [
   ["Ctrl+N", "New instance"],
   ["Ctrl+L", "Refresh screen"],
   ["Ctrl+C x2", "Detach (keeps daemon)"],
-  ["F1 / ?", "Help shortcuts & mouse"],
+  ["Alt+H / ? / /help", "Help shortcuts & mouse"],
+  ["Alt+C / Ctrl+Y", "Copy last reply"],
+  ["Ctrl+V / Shift+Drag", "Paste / select text"],
   ["Click / Wheel", "Nav, select, open, scroll"],
 ];
 
@@ -213,6 +239,7 @@ export function App({
   initialTheme = "solar-forge",
   initialIconStyle = "plain",
   initialGraphicsMode = "auto",
+  initialSampling,
   graphicsSupported = false,
   graphicsReason = "",
   mouseEnabled = true,
@@ -224,9 +251,14 @@ export function App({
   onOpenSession,
   onForkSession,
   onStopSession,
+  onRenameSession,
   onDeleteSession,
+  onCopyText,
+  onReadClipboard,
   onRefreshSessions,
   onSavePreferences,
+  onCompactSession,
+  onUpdateSampling,
   onSubmitPrompt,
   onSteerRun,
   onPopQueued,
@@ -252,6 +284,11 @@ export function App({
   const [themeId, setThemeId] = useState<ThemeId>(initialTheme);
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
   const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
+  const [sampling, setSampling] = useState<ModelSamplingPrefs>(() => ({
+    ...DEFAULT_SAMPLING_PREFS,
+    ...(initialSampling ?? {}),
+  }));
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("appearance");
   const graphicsEnabled =
     graphicsMode === "on" || (graphicsMode === "auto" && graphicsSupported);
   const [localProfile, setLocalProfile] = useState<PolicyProfile>(policyProfile);
@@ -259,6 +296,7 @@ export function App({
   const [helpOpen, setHelpOpen] = useState(false);
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{ sessionId?: string; currentTitle: string } | null>(null);
   const [clearDraftSignal, setClearDraftSignal] = useState(0);
   const [statusLog, setStatusLog] = useState<StatusLogState>(createStatusLog);
   const [homeFiltering, setHomeFiltering] = useState(false);
@@ -277,6 +315,7 @@ export function App({
   const slashTabConsumedRef = useRef(false);
 
   const { exit } = useApp();
+  const { stdout } = useStdout();
   const { termWidth, termHeight, contentWidth, bodyHeight } = useTerminalSize();
   const th = getTheme(themeId);
 
@@ -494,6 +533,10 @@ export function App({
       cmds.push({ id: "refresh_sessions", label: "Refresh instances", keys: "r" });
     }
     if (route.page === "agent") {
+      cmds.push({ id: "compact_context", label: "Compact context", keys: "/compact" });
+      cmds.push({ id: "tune_params", label: "Model & context settings", keys: "/params" });
+      cmds.push({ id: "rename_instance", label: "Rename instance", keys: "/rename" });
+      cmds.push({ id: "copy_last", label: "Copy last reply", keys: "Alt+C / /copy" });
       cmds.push({ id: "clear_transcript", label: "Clear transcript", keys: "/clear" });
       cmds.push({ id: "cycle_mode", label: "Cycle autonomy mode", keys: "Shift+Tab" });
       if (effectiveStatus === "running") {
@@ -502,11 +545,74 @@ export function App({
       if ((currentAgentState?.queuedRuns ?? queuedRuns).length > 0) {
         cmds.push({ id: "clear_queue", label: "Clear queued runs", keys: "/clearqueue" });
       }
+    } else if (sessions.length > 0 && route.page === "home") {
+      cmds.push({ id: "rename_instance", label: "Rename selected instance", keys: "R" });
     }
-    cmds.push({ id: "open_help", label: "Help shortcuts & mouse", keys: "F1 / ?" });
+    cmds.push({ id: "open_help", label: "Help shortcuts & mouse", keys: "Alt+H / /help" });
     cmds.push({ id: "quit", label: "Detach AI-d", keys: "Ctrl+C x2" });
     return cmds;
-  }, [route.page, effectiveStatus, currentAgentState?.queuedRuns, queuedRuns]);
+  }, [route.page, effectiveStatus, currentAgentState?.queuedRuns, queuedRuns, sessions.length]);
+
+  const handleCopy = useCallback(
+    (target: "last" | "code" | "all" | "draft", draftText = "") => {
+      const activeTurns = currentAgentState ? currentAgentState.turns : turns;
+      const streaming = currentAgentState ? currentAgentState.activeText : activeText;
+      let payload = "";
+      let label = "reply";
+      if (target === "draft") {
+        payload = draftText;
+        label = "draft";
+      } else if (target === "all") {
+        payload = formatTranscriptForCopy(activeTurns, streaming);
+        label = "transcript";
+      } else if (target === "code") {
+        let code = streaming ? extractLastCodeBlock(streaming) : null;
+        if (!code) {
+          for (let i = activeTurns.length - 1; i >= 0; i--) {
+            const t = activeTurns[i]!;
+            if (t.role === "assistant") {
+              code = extractLastCodeBlock(t.text);
+              if (code) break;
+            }
+          }
+        }
+        if (!code) {
+          addMessage("reply", "info", "No code block found to copy");
+          return;
+        }
+        payload = code;
+        label = "code block";
+      } else {
+        if (streaming.trim()) {
+          payload = streaming.trim();
+        } else {
+          for (let i = activeTurns.length - 1; i >= 0; i--) {
+            const t = activeTurns[i]!;
+            if (t.role === "assistant" && t.text.trim()) {
+              payload = t.text.trim();
+              break;
+            }
+          }
+        }
+      }
+      if (!payload) {
+        addMessage("reply", "info", `Nothing in ${label} to copy`);
+        return;
+      }
+      if (onCopyText) {
+        onCopyText(payload, label);
+        addMessage("reply", "info", `Copied ${label} (${payload.length} chars)`);
+        return;
+      }
+      writeClipboard(payload, stdout)
+        .then((res) => {
+          if (res.ok) addMessage("reply", "info", `Copied ${label} (${payload.length} chars)`);
+          else addMessage("reply", "error", "Clipboard unavailable");
+        })
+        .catch(() => addMessage("reply", "error", "Clipboard write failed"));
+    },
+    [currentAgentState, turns, activeText, onCopyText, stdout, addMessage],
+  );
 
   const runPaletteCommand = useCallback(
     (id: string) => {
@@ -526,6 +632,16 @@ export function App({
         case "new_instance":
           openNewInstance();
           break;
+        case "rename_instance": {
+          const sid = route.page === "agent" ? route.sessionId : sessions[0]?.session_id;
+          const title = route.page === "agent" ? activeTitle : (sessions[0]?.title || "");
+          setRenameTarget({ sessionId: sid, currentTitle: title });
+          setModal("rename");
+          break;
+        }
+        case "copy_last":
+          handleCopy("last");
+          break;
         case "select_model":
           onRefreshModels?.();
           setModal("models");
@@ -534,7 +650,16 @@ export function App({
           openMessages();
           break;
         case "open_settings":
+          setSettingsTab("appearance");
           setModal("settings");
+          break;
+        case "tune_params":
+          setSettingsTab("model");
+          setModal("settings");
+          break;
+        case "compact_context":
+          if (onCompactSession) onCompactSession(route.page === "agent" ? route.sessionId : undefined, "");
+          else addMessage("reply", "info", "Compacting context");
           break;
         case "refresh_sessions":
           onRefreshSessions?.();
@@ -576,13 +701,26 @@ export function App({
       onCancelRun,
       onClearQueue,
       onClearTurns,
+      onCompactSession,
       onCyclePolicyProfile,
       onRefreshModels,
       onRefreshSessions,
       openMessages,
       openNewInstance,
       route,
+      sessions,
+      activeTitle,
+      handleCopy,
     ],
+  );
+
+  const applySamplingUpdate = useCallback(
+    (next: ModelSamplingPrefs, note: string) => {
+      setSampling(next);
+      onUpdateSampling?.(next);
+      addMessage("reply", "info", note);
+    },
+    [onUpdateSampling, addMessage],
   );
 
   const handleSlashOrPrompt = useCallback(
@@ -598,6 +736,150 @@ export function App({
         setHelpOpen(true);
         return;
       }
+      if (lower === "/compact" || lower.startsWith("/compact ")) {
+        const focus = trimmed.slice(8).trim();
+        if (onCompactSession) {
+          onCompactSession(sessionId, focus);
+        } else {
+          addMessage("reply", "info", focus ? `Compacting context (${focus})` : "Compacting context");
+        }
+        return;
+      }
+      if (lower === "/autocompact" || lower.startsWith("/autocompact ")) {
+        const arg = lower.slice(12).trim();
+        if (!arg) {
+          addMessage(
+            "reply",
+            "info",
+            sampling.autoCompact
+              ? `Auto-compact: ON at ${Math.round(sampling.compactThreshold * 100)}%`
+              : "Auto-compact: OFF",
+          );
+          return;
+        }
+        if (arg === "on" || arg === "true") {
+          const next = { ...sampling, autoCompact: true };
+          applySamplingUpdate(next, `Auto-compact: ON at ${Math.round(next.compactThreshold * 100)}%`);
+          return;
+        }
+        if (arg === "off" || arg === "false") {
+          applySamplingUpdate({ ...sampling, autoCompact: false }, "Auto-compact: OFF");
+          return;
+        }
+        const pctRaw = arg.endsWith("%") ? Number(arg.slice(0, -1)) : Number(arg);
+        if (!Number.isFinite(pctRaw)) {
+          addMessage("reply", "error", "Usage: /autocompact on | off | 30%-95%");
+          return;
+        }
+        const ratio = pctRaw > 1 ? pctRaw / 100 : pctRaw;
+        if (ratio < 0.3 || ratio > 0.95) {
+          addMessage("reply", "error", "Compact threshold must be between 30% and 95%");
+          return;
+        }
+        const rounded = Number(ratio.toFixed(2));
+        applySamplingUpdate(
+          { ...sampling, autoCompact: true, compactThreshold: rounded },
+          `Auto-compact: ON at ${Math.round(rounded * 100)}%`,
+        );
+        return;
+      }
+      if (lower === "/params" || lower === "/sampling") {
+        setSettingsTab("model");
+        setModal("settings");
+        return;
+      }
+      if (lower === "/set" || lower.startsWith("/set ")) {
+        const parts = trimmed.slice(4).trim().split(/\s+/).filter(Boolean);
+        if (parts.length < 2) {
+          addMessage("reply", "error", "Usage: /set <temp|top_p|top_k|min_p|repeat|presence|frequency|max_tokens|seed|auto_compact|compact_threshold> <value|default>");
+          return;
+        }
+        const key = parts[0]!.toLowerCase();
+        const rawVal = parts[1]!.toLowerCase();
+        const isReset = rawVal === "default" || rawVal === "reset" || rawVal === "unset" || rawVal === "clear";
+        const numVal = Number(rawVal);
+        const next: ModelSamplingPrefs = { ...sampling };
+        const reject = (msg: string) => {
+          addMessage("reply", "error", msg);
+        };
+        if (key === "temp" || key === "temperature") {
+          if (isReset) delete next.temperature;
+          else if (!Number.isFinite(numVal) || numVal < 0 || numVal > 2) return reject("temperature must be 0..2");
+          else next.temperature = Number(numVal.toFixed(2));
+        } else if (key === "top_p" || key === "topp") {
+          if (isReset) delete next.topP;
+          else if (!Number.isFinite(numVal) || numVal <= 0 || numVal > 1) return reject("top_p must be (0..1]");
+          else next.topP = Number(numVal.toFixed(2));
+        } else if (key === "top_k" || key === "topk") {
+          if (isReset) delete next.topK;
+          else if (!Number.isFinite(numVal) || !Number.isInteger(numVal) || numVal < 0) return reject("top_k must be integer >= 0");
+          else next.topK = numVal;
+        } else if (key === "min_p" || key === "minp") {
+          if (isReset) delete next.minP;
+          else if (!Number.isFinite(numVal) || numVal < 0 || numVal > 1) return reject("min_p must be 0..1");
+          else next.minP = Number(numVal.toFixed(2));
+        } else if (key === "repeat_penalty" || key === "repeat") {
+          if (isReset) delete next.repeatPenalty;
+          else if (!Number.isFinite(numVal) || numVal <= 0 || numVal > 5) return reject("repeat_penalty must be (0..5]");
+          else next.repeatPenalty = Number(numVal.toFixed(2));
+        } else if (key === "presence_penalty" || key === "presence") {
+          if (isReset) delete next.presencePenalty;
+          else if (!Number.isFinite(numVal) || numVal < -2 || numVal > 2) return reject("presence_penalty must be -2..2");
+          else next.presencePenalty = Number(numVal.toFixed(2));
+        } else if (key === "frequency_penalty" || key === "frequency") {
+          if (isReset) delete next.frequencyPenalty;
+          else if (!Number.isFinite(numVal) || numVal < -2 || numVal > 2) return reject("frequency_penalty must be -2..2");
+          else next.frequencyPenalty = Number(numVal.toFixed(2));
+        } else if (key === "max_tokens" || key === "max") {
+          if (isReset) delete next.maxTokens;
+          else if (!Number.isFinite(numVal) || !Number.isInteger(numVal) || numVal < 1) return reject("max_tokens must be integer >= 1");
+          else next.maxTokens = numVal;
+        } else if (key === "seed") {
+          if (isReset) delete next.seed;
+          else if (!Number.isFinite(numVal) || !Number.isInteger(numVal)) return reject("seed must be an integer");
+          else next.seed = numVal;
+        } else if (key === "auto_compact" || key === "autocompact") {
+          if (isReset || rawVal === "on" || rawVal === "true") next.autoCompact = true;
+          else if (rawVal === "off" || rawVal === "false") next.autoCompact = false;
+          else return reject("auto_compact must be on | off");
+        } else if (key === "compact_threshold" || key === "compact") {
+          if (isReset) {
+            next.compactThreshold = DEFAULT_SAMPLING_PREFS.compactThreshold;
+          } else {
+            const p = rawVal.endsWith("%") ? Number(rawVal.slice(0, -1)) : numVal;
+            const ratio = p > 1 ? p / 100 : p;
+            if (!Number.isFinite(ratio) || ratio < 0.3 || ratio > 0.95) return reject("compact_threshold must be 30%-95%");
+            next.compactThreshold = Number(ratio.toFixed(2));
+          }
+        } else {
+          return reject(`Unknown parameter "${key}"`);
+        }
+        applySamplingUpdate(next, isReset ? `Reset ${key} to default` : `Set ${key} = ${parts[1]}`);
+        return;
+      }
+      if (lower === "/rename") {
+        setRenameTarget({ sessionId, currentTitle: activeTitle });
+        setModal("rename");
+        return;
+      }
+      if (lower.startsWith("/rename ")) {
+        const arg = trimmed.slice(8).trim();
+        if (!arg || arg.toLowerCase() === "auto") {
+          onRenameSession?.(sessionId, "", true);
+          if (!onRenameSession) addMessage("reply", "info", "Auto-naming session");
+        } else {
+          onRenameSession?.(sessionId, arg, false);
+          if (!onRenameSession) addMessage("reply", "info", `Renamed to "${arg}"`);
+        }
+        return;
+      }
+      if (lower === "/copy" || lower.startsWith("/copy ")) {
+        const arg = lower.slice(5).trim();
+        const target: "last" | "code" | "all" | "draft" =
+          arg === "code" ? "code" : arg === "all" ? "all" : arg === "draft" ? "draft" : "last";
+        handleCopy(target);
+        return;
+      }
       if (lower === "/home" || lower === "/agents") {
         navigate({ page: "home" });
         return;
@@ -611,6 +893,7 @@ export function App({
         return;
       }
       if (lower === "/settings" || lower === "/config") {
+        setSettingsTab("appearance");
         setModal("settings");
         return;
       }
@@ -681,17 +964,23 @@ export function App({
     },
     [
       addMessage,
+      applySamplingUpdate,
       exit,
       navigate,
       onClearQueue,
       onClearTurns,
+      onCompactSession,
       onForkSession,
       onPopQueued,
       onRefreshModels,
+      onRenameSession,
       onSteerRun,
       onSubmitPrompt,
       openMessages,
       openNewInstance,
+      activeTitle,
+      handleCopy,
+      sampling,
     ],
   );
 
@@ -700,16 +989,16 @@ export function App({
     else exit();
   }, [exit]);
 
-  useRawSpecialKeys({
-    isActive: true,
-    onF1: () => {
-      setHelpOpen((open) => !open);
-    },
-  });
-
   useInput(
     (input, key) => {
-      if (helpOpen || isMouseSequence(input)) {
+      if (isMouseSequence(input)) {
+        return;
+      }
+      if (isAltH(input, key)) {
+        setHelpOpen((open) => !open);
+        return;
+      }
+      if (helpOpen) {
         return;
       }
 
@@ -828,9 +1117,10 @@ export function App({
         dialogMode: true,
         areaTitle: "Settings",
         areaEntries: [
-          ["Up/Down", "Preview theme"],
-          ["Left/Right", "Preview icons / graphics"],
-          ["Tab", "Move focus"],
+          ["1 / 2", "Appearance / Model & Context"],
+          ["Up/Down", "Move focus / preview theme"],
+          ["Left/Right", "Tweak value / icons"],
+          ["Backspace / R", "Reset row / reset all"],
           ["Ctrl+Enter", "Keep settings"],
           ["Esc", "Cancel & revert"],
         ] as Array<[string, string]>,
@@ -874,7 +1164,7 @@ export function App({
           ["1 / 2 (in dock)", "Allow once / deny"],
           ["Enter", "Open instance"],
           ["n / p / s / F", "New / pin / stop / fork"],
-          ["d / Del", "Delete instance"],
+          ["R / d / Del", "Rename / delete instance"],
           ["/  s:needs w:dir", "Search & filter"],
           ["Left / Right", "Switch page"],
         ] as Array<[string, string]>,
@@ -889,8 +1179,9 @@ export function App({
           ["Shift+Enter/Ctrl+J", "Insert newline"],
           ["Shift+Tab", "Cycle mode"],
           ["Alt+M", "Queue / steer / now"],
-          ["Ctrl+A / Ctrl+E", "Start / end of line"],
-          ["Ctrl+D / Ctrl+Z", "Fwd-del or exit / undo"],
+          ["Alt+C / /copy", "Copy reply (code | all)"],
+          ["Ctrl+V / /paste", "Paste clipboard"],
+          ["/rename [auto]", "Rename session"],
           ["Ctrl+O / Ctrl+T", "Tools / thinking"],
           ["PgUp/PgDn / Wheel", "Scroll transcript"],
           ["y/1 s n/2 Esc", "Allow / session / deny"],
@@ -927,6 +1218,7 @@ export function App({
     if (modal === "models") return "Models";
     if (modal === "settings") return "Settings";
     if (modal === "messages") return "Messages";
+    if (modal === "rename") return "Rename";
     if (modal === "stop_confirm") return "Stop instance";
     if (modal === "delete_confirm") return "Delete instance";
     if (modal === "quit_confirm") return "Confirm";
@@ -938,14 +1230,60 @@ export function App({
   })();
 
   const activeEntry = activeStatusEntry(statusLog);
+  const agentWs = shortenHome(effectiveSession?.workspace_root ?? workspaceRoot);
   const restingText =
     route.page === "home"
-      ? `${sessions.length} instance${sessions.length === 1 ? "" : "s"}`
+      ? "Enter open · n new · R rename · d delete · F fork · s stop · Space info"
       : route.page === "agent"
-        ? activeTitle || route.sessionId || "New instance"
+        ? `${agentWs}${termWidth >= 92 ? ` • http://${health.proxy_listen}` : ""}${termWidth >= 118 ? " • Shift+Tab mode · Alt+C copy · /rename" : ""}`
         : route.page === "proxy"
-          ? `${traces.length} trace${traces.length === 1 ? "" : "s"}`
-          : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"}`;
+          ? `${traces.length} trace${traces.length === 1 ? "" : "s"} · / filter · c cassette · r replay`
+          : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"} · Enter diffs · f failing · R run`;
+
+  const agentModelMeta = models.find((m) => m.id === effectiveModel);
+  const effectiveCtxWindow =
+    effectiveSession?.context_window && effectiveSession.context_window > 0
+      ? effectiveSession.context_window
+      : agentModelMeta?.contextWindow ?? 0;
+  const hasCtxTokens = typeof effectiveSession?.context_tokens === "number";
+  const effectiveCtxTokens = hasCtxTokens ? effectiveSession!.context_tokens! : 0;
+  const ctxMeterText =
+    hasCtxTokens && effectiveCtxWindow > 0
+      ? `${effectiveCtxTokens > 0 ? formatCtx(effectiveCtxTokens) : "0"}/${formatCtx(effectiveCtxWindow)}`
+      : formatCtx(effectiveCtxWindow);
+  const ctxRatio =
+    hasCtxTokens && effectiveCtxWindow > 0 ? effectiveCtxTokens / effectiveCtxWindow : 0;
+  const ctxColor =
+    ctxRatio >= sampling.compactThreshold
+      ? th.error
+      : ctxRatio >= sampling.compactThreshold * 0.8
+        ? th.warning
+        : th.readOnly;
+  const tempTag =
+    sampling.temperature !== undefined && termWidth >= 120 ? `T=${sampling.temperature}` : "";
+  const agentModelName = effectiveModel || "default";
+  const agentModelText = `${agentModelName}${ctxMeterText ? ` (${ctxMeterText})` : ""}`;
+  const agentPolicyLabel =
+    effectiveProfile === "plan-readonly"
+      ? "◎ plan"
+      : effectiveProfile === "auto-edit"
+        ? "◐ auto-edit"
+        : "● strict";
+  const agentPolicyColor =
+    effectiveProfile === "plan-readonly"
+      ? th.info
+      : effectiveProfile === "auto-edit"
+        ? th.warning
+        : th.success;
+  const agentCompacted = currentAgentState ? currentAgentState.compactedCount : compactedCount;
+  const agentBudget = currentAgentState ? currentAgentState.budgetSummary : budgetSummary;
+  const showAgentExtras = route.page === "agent" && termWidth >= 108;
+  const rightHeaderPlain =
+    route.page === "agent"
+      ? `${agentModelText}${tempTag ? `  •  ${tempTag}` : ""}  •  ${agentPolicyLabel}${showAgentExtras && agentCompacted > 0 ? `  •  c:${agentCompacted}` : ""}${showAgentExtras && agentBudget ? `  •  ${agentBudget}` : ""}  •  ● ${health.status}`
+      : `${termWidth >= 78 ? `http://${health.proxy_listen}  •  ` : ""}● ${health.status}${termWidth >= 64 ? `  •  v${health.version}` : ""}`;
+  const leftHeaderMax = Math.max(12, termWidth - rightHeaderPlain.length - 7);
+  const breadcrumbMax = Math.max(8, leftHeaderMax - brandLabel.length - instLabel.length - 5);
 
   const bodyActive = modal === null && !helpOpen;
 
@@ -953,12 +1291,13 @@ export function App({
     <ThemeContext.Provider value={th}>
       <IconContext.Provider value={iconStyle}>
         <Box flexDirection="column" width={termWidth} height={termHeight}>
-          {/* Full-width 1-row top navigation header (clickable tabs/breadcrumb) */}
+          {/* Full-width 1-row top navigation header (all status/mode/model metadata lives here) */}
           <Box
             width={termWidth}
             height={2}
             flexShrink={0}
-            paddingX={1}
+            paddingLeft={1}
+            paddingRight={2}
             justifyContent="space-between"
             borderStyle="single"
             borderBottom
@@ -976,7 +1315,7 @@ export function App({
                   <Text color={th.readOnly}>{instLabel}</Text>
                   <Text color={th.muted}> › </Text>
                   <Text color={th.text} bold>
-                    {truncateText(activeTitle || route.sessionId || "New instance", Math.max(10, termWidth - 34))}
+                    {truncateText(activeTitle || route.sessionId || "New instance", breadcrumbMax)}
                   </Text>
                 </Text>
               ) : (
@@ -994,10 +1333,38 @@ export function App({
               )}
             </Box>
             <Box flexShrink={0}>
-              <Text color={health.status === "ok" ? th.success : th.error}>
-                ● {health.status}
-                {termWidth >= 60 ? <Text color={th.readOnly}>  •  v{health.version}</Text> : null}
-              </Text>
+              {route.page === "agent" ? (
+                <Text>
+                  <Text color={th.readOnly}>{agentModelName}</Text>
+                  {ctxMeterText ? (
+                    <Text color={ctxColor}>{` (${ctxMeterText})`}</Text>
+                  ) : null}
+                  {tempTag ? (
+                    <>
+                      <Text color={th.muted}>{"  •  "}</Text>
+                      <Text color={th.gold}>{tempTag}</Text>
+                    </>
+                  ) : null}
+                  <Text color={th.muted}>{"  •  "}</Text>
+                  <Text color={agentPolicyColor}>{agentPolicyLabel}</Text>
+                  {showAgentExtras && agentCompacted > 0 ? (
+                    <Text color={th.violet}>{`  •  c:${agentCompacted}`}</Text>
+                  ) : null}
+                  {showAgentExtras && agentBudget ? (
+                    <Text color={th.success}>{`  •  ${agentBudget}`}</Text>
+                  ) : null}
+                  <Text color={th.muted}>{"  •  "}</Text>
+                  <Text color={health.status === "ok" ? th.success : th.error}>● {health.status}</Text>
+                </Text>
+              ) : (
+                <Text color={health.status === "ok" ? th.success : th.error}>
+                  {termWidth >= 78 ? (
+                    <Text color={th.readOnly}>{`http://${health.proxy_listen}  •  `}</Text>
+                  ) : null}
+                  ● {health.status}
+                  {termWidth >= 64 ? <Text color={th.readOnly}>  •  v{health.version}</Text> : null}
+                </Text>
+              )}
             </Box>
           </Box>
 
@@ -1049,6 +1416,8 @@ export function App({
                 initialTheme={themeId}
                 initialIconStyle={iconStyle}
                 initialGraphicsMode={graphicsMode}
+                initialSampling={sampling}
+                initialTab={settingsTab}
                 graphicsReason={graphicsReason}
                 maxWidth={termWidth}
                 isActive={modal === "settings"}
@@ -1057,11 +1426,12 @@ export function App({
                   setIconStyle(ic);
                   setGraphicsMode(gm);
                 }}
-                onKeep={(t, ic, gm) => {
+                onKeep={(t, ic, gm, nextSampling) => {
                   setThemeId(t);
                   setIconStyle(ic);
                   setGraphicsMode(gm);
-                  onSavePreferences?.(t, ic, gm);
+                  setSampling(nextSampling);
+                  onSavePreferences?.(t, ic, gm, nextSampling);
                   addMessage("reply", "info", "Settings kept");
                   setModal(null);
                 }}
@@ -1080,6 +1450,30 @@ export function App({
                 mouseEvent={mouseEvent}
                 isActive={modal === "messages"}
                 onClose={() => setModal(null)}
+              />
+            ) : modal === "rename" && renameTarget ? (
+              <RenameDialog
+                initialTitle={renameTarget.currentTitle}
+                canAutoGenerate={Boolean(renameTarget.sessionId)}
+                maxWidth={termWidth}
+                isActive={modal === "rename"}
+                onReadClipboard={onReadClipboard}
+                onSave={(nextTitle) => {
+                  onRenameSession?.(renameTarget.sessionId, nextTitle, false);
+                  if (!onRenameSession) addMessage("reply", "info", `Renamed to "${nextTitle}"`);
+                  setRenameTarget(null);
+                  setModal(null);
+                }}
+                onAutoName={() => {
+                  onRenameSession?.(renameTarget.sessionId, "", true);
+                  if (!onRenameSession) addMessage("reply", "info", "Auto-naming session");
+                  setRenameTarget(null);
+                  setModal(null);
+                }}
+                onCancel={() => {
+                  setRenameTarget(null);
+                  setModal(null);
+                }}
               />
             ) : modal === "stop_confirm" && stopTarget ? (
               <ConfirmDialog
@@ -1180,10 +1574,18 @@ export function App({
                     addMessage("reply", "info", "Instance is not running");
                   }
                 }}
+                onRenameSession={(ses) => {
+                  setRenameTarget({
+                    sessionId: ses.session_id,
+                    currentTitle: ses.title || "",
+                  });
+                  setModal("rename");
+                }}
                 onDeleteSession={(ses) => {
                   setDeleteTarget(ses);
                   setModal("delete_confirm");
                 }}
+                onReadClipboard={onReadClipboard}
                 onQuickDecideApproval={handleQuickDecideApproval}
                 onStepPage={stepPage}
                 onOpenHelp={() => setHelpOpen(true)}
@@ -1273,13 +1675,15 @@ export function App({
                   setModal("models");
                 }}
                 onOpenHelp={() => setHelpOpen(true)}
+                onCopy={handleCopy}
+                onRequestPaste={onReadClipboard}
                 onBackHome={() => navigate({ page: "home" })}
                 onRequestExit={requestExit}
               />
             )}
           </Box>
 
-          {/* Full-width bottom status bar (clickable ⚠ n, theme, F1 help) */}
+          {/* Full-width bottom status bar (clickable ⚠ n, theme, ? /help) */}
           <AppStatusBar
             width={termWidth}
             focusRegion={focusRegion}

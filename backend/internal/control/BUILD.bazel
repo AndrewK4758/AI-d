@@ -24,7 +24,9 @@ go_test(
     srcs = ["server_test.go"],
     deps = [
         ":control",
+        "//backend/internal/config",
         "//backend/internal/control/controlapi",
+        "//backend/internal/runtime",
         "//backend/internal/store/sqlite",
     ],
 )

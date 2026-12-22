@@ -297,6 +297,28 @@ func (s *DB) UpdateSessionState(ctx context.Context, sessionID, stateJSON string
 	return nil
 }
 
+func (s *DB) UpdateSessionTitle(ctx context.Context, sessionID, title string) (store.SessionRecord, error) {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return store.SessionRecord{}, errors.New("session title cannot be empty")
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET title = ?, updated_at_ns = ? WHERE session_id = ?`,
+		trimmed, time.Now().UnixNano(), sessionID,
+	)
+	if err != nil {
+		return store.SessionRecord{}, fmt.Errorf("update session title: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return store.SessionRecord{}, err
+	}
+	if n == 0 {
+		return store.SessionRecord{}, store.ErrNotFound
+	}
+	return s.GetSession(ctx, sessionID)
+}
+
 func (s *DB) DeleteSession(ctx context.Context, sessionID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

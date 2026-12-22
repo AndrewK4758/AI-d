@@ -375,6 +375,46 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
   /v1/sessions/{session_id}:
+    patch:
+      operationId: updateSession
+      summary: Rename a session explicitly or auto-generate a title from its first prompt
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSessionRequest"
+      responses:
+        "200":
+          description: Updated session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "400":
+          description: Invalid rename request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal storage error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
     delete:
       operationId: deleteSession
       summary: Delete a session and cancel any active runs, queued runs, or pending approvals
@@ -455,6 +495,47 @@ paths:
                 $ref: "#/components/schemas/SessionSnapshotResponse"
         "404":
           description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/sessions/{session_id}/compact:
+    post:
+      operationId: compactSession
+      summary: Manually compact older session events into a persisted checkpoint summary
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompactSessionRequest"
+      responses:
+        "200":
+          description: Session compaction outcome
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompactSessionResponse"
+        "404":
+          description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Runtime unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Compaction error
           content:
             application/json:
               schema:
@@ -714,6 +795,12 @@ components:
           format: int64
         last_prompt:
           type: string
+        context_tokens:
+          type: integer
+          format: int64
+        context_window:
+          type: integer
+          format: int64
 
     SessionTurn:
       type: object
@@ -1139,6 +1226,83 @@ components:
           type: number
           format: double
 
+    GenerationSettings:
+      type: object
+      additionalProperties: false
+      properties:
+        temperature:
+          type: number
+          format: double
+        top_p:
+          type: number
+          format: double
+        top_k:
+          type: integer
+          format: int64
+        min_p:
+          type: number
+          format: double
+        repeat_penalty:
+          type: number
+          format: double
+        presence_penalty:
+          type: number
+          format: double
+        frequency_penalty:
+          type: number
+          format: double
+        max_tokens:
+          type: integer
+          format: int64
+        seed:
+          type: integer
+          format: int64
+        auto_compact:
+          type: boolean
+        compact_threshold:
+          type: number
+          format: double
+
+    CompactSessionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        model:
+          type: string
+        instructions:
+          type: string
+        retain_events:
+          type: integer
+          format: int64
+
+    CompactSessionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - events_summarized
+        - tokens_before
+        - tokens_after
+        - context_window
+        - summary
+      properties:
+        session_id:
+          type: string
+        events_summarized:
+          type: integer
+          format: int64
+        tokens_before:
+          type: integer
+          format: int64
+        tokens_after:
+          type: integer
+          format: int64
+        context_window:
+          type: integer
+          format: int64
+        summary:
+          type: string
+
     StartRunRequest:
       type: object
       additionalProperties: false
@@ -1149,6 +1313,8 @@ components:
           type: string
         agent_name:
           type: string
+        title:
+          type: string
         prompt:
           type: string
         workspace_root:
@@ -1157,6 +1323,8 @@ components:
           type: string
         policy_profile:
           type: string
+        generation:
+          $ref: "#/components/schemas/GenerationSettings"
 
     RunSummary:
       type: object
@@ -1306,6 +1474,15 @@ components:
         session_id:
           type: string
         deleted:
+          type: boolean
+
+    UpdateSessionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+        auto_generate:
           type: boolean
 
     RunDetail:

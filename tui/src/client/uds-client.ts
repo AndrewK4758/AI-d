@@ -41,6 +41,10 @@ export type SteerRunResponse = components["schemas"]["SteerRunResponse"];
 export type SessionQueueResponse = components["schemas"]["SessionQueueResponse"];
 export type ClearQueueResponse = components["schemas"]["ClearQueueResponse"];
 export type DeleteSessionResponse = components["schemas"]["DeleteSessionResponse"];
+export type UpdateSessionRequest = components["schemas"]["UpdateSessionRequest"];
+export type GenerationSettings = components["schemas"]["GenerationSettings"];
+export type CompactSessionRequest = components["schemas"]["CompactSessionRequest"];
+export type CompactSessionResponse = components["schemas"]["CompactSessionResponse"];
 export type SessionTurn = components["schemas"]["SessionTurn"];
 export type SessionSnapshotResponse = components["schemas"]["SessionSnapshotResponse"];
 
@@ -475,6 +479,41 @@ export async function deleteSession(
   );
   if (status !== 200) {
     throw new Error(`DELETE /v1/sessions/${sessionId} returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function updateSession(
+  socketPath: string,
+  sessionId: string,
+  req: UpdateSessionRequest,
+): Promise<Session> {
+  const { status, data } = await unixRequest<Session>(
+    socketPath,
+    "PATCH",
+    `/v1/sessions/${encodeURIComponent(sessionId)}`,
+    req,
+  );
+  if (status !== 200) {
+    throw new Error(`PATCH /v1/sessions/${sessionId} returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function compactSession(
+  socketPath: string,
+  sessionId: string,
+  req: CompactSessionRequest = {},
+): Promise<CompactSessionResponse> {
+  const { status, data } = await unixRequest<CompactSessionResponse>(
+    socketPath,
+    "POST",
+    `/v1/sessions/${encodeURIComponent(sessionId)}/compact`,
+    req,
+    30000,
+  );
+  if (status !== 200) {
+    throw new Error(`POST /v1/sessions/${sessionId}/compact returned HTTP ${status}`);
   }
   return data;
 }

@@ -154,6 +154,7 @@ type Store interface {
 	CreateSession(ctx context.Context, params CreateSessionParams) (SessionRecord, error)
 	GetSession(ctx context.Context, sessionID string) (SessionRecord, error)
 	UpdateSessionState(ctx context.Context, sessionID, stateJSON string) error
+	UpdateSessionTitle(ctx context.Context, sessionID, title string) (SessionRecord, error)
 	DeleteSession(ctx context.Context, sessionID string) error
 	ForkSession(ctx context.Context, parentSessionID, title string) (SessionRecord, error)
 	AppendADKEvent(ctx context.Context, rec ADKEventRecord) (int64, error)

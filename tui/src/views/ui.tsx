@@ -361,14 +361,14 @@ export function computeStatusBarLayout(
   unreadErrors: number,
   themeName: string,
 ): { showTheme: boolean; showWarn: boolean; helpLabel: string; zones: StatusBarHitZones } {
-  const helpLabel = width < 52 ? "F1 help" : "Press F1 for help";
+  const helpLabel = width < 52 ? "? help" : "? /help";
   const showTheme = width >= 54;
   const showWarn = unreadErrors > 0;
   const warnText = showWarn ? `⚠ ${unreadErrors}` : "";
   const sepLen = 5; // "  •  "
 
-  // Right edge sits at column (width - 1) because paddingX=1 puts 1 blank cell on the right.
-  let rightCursor = width - 1;
+  // Right edge sits at column (width - 2) because paddingRight=2 leaves a safety margin.
+  let rightCursor = Math.max(1, width - 2);
   const helpStart = Math.max(1, rightCursor - helpLabel.length + 1);
   const zones: StatusBarHitZones = { help: [helpStart, rightCursor] };
   rightCursor = helpStart - 1;
@@ -412,7 +412,7 @@ export function AppStatusBar({
     (layout.showTheme ? `${themeName}  •  ` : "") +
     layout.helpLabel;
 
-  const leftBudget = Math.max(6, width - rightPlain.length - 4);
+  const leftBudget = Math.max(6, width - rightPlain.length - 5);
   const body = messageText || (width >= 64 ? restingText : "");
   const maxBody = Math.max(0, leftBudget - focusRegion.length - 5);
   const clippedBody = body && maxBody > 3 ? truncateText(body, maxBody) : "";
@@ -423,7 +423,15 @@ export function AppStatusBar({
     : th.statusFg;
 
   return (
-    <Box width={width} height={1} flexShrink={0} backgroundColor={th.statusBg} justifyContent="space-between" paddingX={1}>
+    <Box
+      width={width}
+      height={1}
+      flexShrink={0}
+      backgroundColor={th.statusBg}
+      justifyContent="space-between"
+      paddingLeft={1}
+      paddingRight={2}
+    >
       <Box flexShrink={1}>
         <Text color={th.text} backgroundColor={th.statusBg} bold>
           {truncateText(focusRegion, Math.max(4, leftBudget))}

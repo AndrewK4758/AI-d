@@ -8,14 +8,13 @@ import type {
   SteerRecord,
   StepItem,
 } from "../client/uds-client.js";
-import { isCtrlEnterKey, isNewlineKey, useRawSpecialKeys } from "./keys.js";
+import { normalizePastedText, readClipboard } from "./clipboard.js";
+import { isAltC, isCtrlEnterKey, isNewlineKey, usePasteListener, useRawSpecialKeys } from "./keys.js";
 import { renderMarkdownLines } from "./MarkdownText.js";
-import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
+import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import { formatJsonPreview, proseMeasure, wrapText } from "./textFormat.js";
 import {
-  Divider,
   deriveAppSchemes,
-  formatCtx,
   iconGlyph,
   progressBar,
   truncateText,
@@ -91,6 +90,8 @@ export interface AgentWorkspaceProps {
   onDecideApproval?: (approvalId: string, decision: "approve_once" | "approve_session" | "deny") => void;
   onOpenModelPicker?: () => void;
   onOpenHelp?: () => void;
+  onCopy?: (target: "last" | "code" | "all" | "draft", draft: string) => void;
+  onRequestPaste?: () => Promise<string | null>;
   onBackHome?: () => void;
   onRequestExit?: () => void;
 }
@@ -98,6 +99,9 @@ export interface AgentWorkspaceProps {
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
   { cmd: "/agents", desc: "Open Instances list", complete: "/agents" },
   { cmd: "/home", desc: "Return to Instances list", complete: "/home" },
+  { cmd: "/rename", desc: "Rename session (or /rename auto)", complete: "/rename " },
+  { cmd: "/copy", desc: "Copy last reply (/copy code | all | draft)", complete: "/copy" },
+  { cmd: "/paste", desc: "Paste clipboard into prompt", complete: "/paste" },
   { cmd: "/steer", desc: "Inject steering into active run", complete: "/steer " },
   { cmd: "/now", desc: "Interrupt turn & redirect run", complete: "/now " },
   { cmd: "/queue", desc: "Enqueue follow-up run", complete: "/queue " },
@@ -116,6 +120,10 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
   { cmd: "/new", desc: "Start a new instance", complete: "/new" },
   { cmd: "/clear", desc: "Clear visible transcript", complete: "/clear" },
   { cmd: "/help", desc: "Show shortcuts & mouse", complete: "/help" },
+  { cmd: "/compact", desc: "Compact context (/compact [focus])", complete: "/compact" },
+  { cmd: "/autocompact", desc: "Auto-compact (on | off | 75%)", complete: "/autocompact " },
+  { cmd: "/params", desc: "Model & context settings", complete: "/params" },
+  { cmd: "/set", desc: "Set param (/set temp 0.3 | default)", complete: "/set " },
   { cmd: "/detach", desc: "Detach (daemon keeps running)", complete: "/detach" },
   { cmd: "/exit", desc: "Detach TUI", complete: "/exit" },
   { cmd: "/quit", desc: "Detach TUI", complete: "/quit" },
@@ -309,6 +317,8 @@ export function AgentWorkspace({
   onDecideApproval,
   onOpenModelPicker,
   onOpenHelp,
+  onCopy,
+  onRequestPaste,
   onBackHome,
   onRequestExit,
 }: AgentWorkspaceProps): React.ReactElement {
@@ -415,9 +425,6 @@ export function AgentWorkspace({
     }
   }, [isActive, mouseEvent, pendingApproval, typing]);
 
-  const modelMeta = useMemo(() => models.find((m) => m.id === activeModel), [models, activeModel]);
-  const modelCtx = formatCtx(modelMeta?.contextWindow);
-
   const pushUndo = () => {
     const stk = undoStackRef.current;
     stk.push({ draft, cursor });
@@ -441,6 +448,24 @@ export function AgentWorkspace({
     });
     setDraft(nextDraft);
     setCursor(clamped);
+  };
+
+  usePasteListener(isActive && typing && !pendingApproval, (raw) => {
+    const clean = normalizePastedText(raw);
+    if (!clean) return;
+    setDraftAndCursor(draft.slice(0, cursor) + clean + draft.slice(cursor), cursor + clean.length);
+  });
+
+  const handlePasteFromClipboard = () => {
+    const reader = onRequestPaste ?? readClipboard;
+    reader()
+      .then((clip) => {
+        if (!clip) return;
+        const clean = normalizePastedText(clip);
+        if (!clean) return;
+        setDraftAndCursor(draft.slice(0, cursor) + clean + draft.slice(cursor), cursor + clean.length);
+      })
+      .catch(() => {});
   };
 
   const triggerApprovalAction = (idx: number) => {
@@ -497,6 +522,10 @@ export function AgentWorkspace({
       }
 
       // Antigravity global prompt/view shortcuts
+      if (isAltC(input, key) || (key.ctrl && input === "y")) {
+        onCopy?.("last", draft);
+        return;
+      }
       if (key.ctrl && input === "t") {
         setShowThinking((v) => !v);
         return;
@@ -593,9 +622,23 @@ export function AgentWorkspace({
           if (prev) setDraftAndCursor(prev.draft, prev.cursor, false);
           return;
         }
+        if (key.ctrl && input === "v") {
+          handlePasteFromClipboard();
+          return;
+        }
         if (key.return) {
           if (slashCompleting && slashMatches[clampedSlashIdx]) {
             const target = slashMatches[clampedSlashIdx]!;
+            if (target.cmd === "/paste") {
+              setDraftAndCursor("", 0, false);
+              handlePasteFromClipboard();
+              return;
+            }
+            if (target.cmd === "/copy") {
+              setDraftAndCursor("", 0, false);
+              onCopy?.("last", "");
+              return;
+            }
             if (target.complete.endsWith(" ") && draft.trim().toLowerCase() !== target.cmd) {
               setDraftAndCursor(target.complete, target.complete.length);
               return;
@@ -609,6 +652,19 @@ export function AgentWorkspace({
             return;
           }
           const text = draft.trim();
+          if (text.toLowerCase() === "/paste") {
+            setDraftAndCursor("", 0, false);
+            handlePasteFromClipboard();
+            return;
+          }
+          if (text.toLowerCase() === "/copy" || text.toLowerCase().startsWith("/copy ")) {
+            const arg = text.slice(5).trim().toLowerCase();
+            setDraftAndCursor("", 0, false);
+            const target: "last" | "code" | "all" | "draft" =
+              arg === "code" ? "code" : arg === "all" ? "all" : arg === "draft" ? "draft" : "last";
+            onCopy?.(target, "");
+            return;
+          }
           setDraftAndCursor("", 0, false);
           setHistoryIdx(-1);
           savedDraftRef.current = "";
@@ -707,7 +763,7 @@ export function AgentWorkspace({
           return;
         }
         if (input && !key.ctrl && !key.meta) {
-          const clean = stripMouseSequences(input).replace(/\r/g, "");
+          const clean = normalizePastedText(input);
           if (clean) {
             setDraftAndCursor(draft.slice(0, cursor) + clean + draft.slice(cursor), cursor + clean.length);
           }
@@ -746,28 +802,12 @@ export function AgentWorkspace({
     );
   };
 
-  const profileLabel =
-    policyProfile === "plan-readonly"
-      ? "◎ plan"
-      : policyProfile === "auto-edit"
-        ? "◐ auto-edit"
-        : "● strict";
-  const profileColor =
-    policyProfile === "plan-readonly"
-      ? th.info
-      : policyProfile === "auto-edit"
-        ? th.warning
-        : th.success;
-
   const sendBadgeColor =
     sendMode === "interrupt" ? th.error : sendMode === "steer" ? th.gold : th.info;
 
-  const isEmpty =
-    displayEntries.length === 0 && !activeThinking && !activeText && !pendingApproval && steps.length === 0;
   const diffLines = pendingApproval?.diff_preview ? pendingApproval.diff_preview.split("\n") : [];
   const shownDiffLines = showFullDiff ? diffLines : diffLines.slice(0, 6);
   const doneSteps = steps.filter((s) => s.status === "done").length;
-  const displayTitle = sessionTitle || sessionId || "New instance";
   const approvalArgsLines = pendingApproval
     ? formatJsonPreview(pendingApproval.args_summary, Math.max(20, innerWidth - 10), 5)
     : [];
@@ -780,7 +820,7 @@ export function AgentWorkspace({
       : 1;
   const composerBoxHeight = Math.max(3, composerContentLines + 2);
 
-  // Exact row budgets for locked non-transcript chrome
+  // Exact row budgets for locked non-transcript chrome (metadata moved to App header/footer)
   const showSpinner = activeStatus === "running" && !pendingApproval;
   const stepsRows = steps.length > 0 ? Math.min(steps.length, 8) + 4 : 0;
   const approvalDiffRows =
@@ -799,7 +839,6 @@ export function AgentWorkspace({
     : 0;
   const spinnerRows = showSpinner ? 1 : 0;
   const fixedChromeRows =
-    2 + // metadata strip + Divider
     1 + // transcript top margin
     stepsRows +
     approvalRows +
@@ -978,26 +1017,6 @@ export function AgentWorkspace({
 
   return (
     <Box flexDirection="column" width={innerWidth} height={viewportRows} flexGrow={1}>
-      {/* Locked 2-row metadata strip + divider */}
-      <Box flexDirection="column" flexShrink={0} height={2} width={innerWidth}>
-        <Box justifyContent="space-between" width={innerWidth}>
-          <Box gap={1} flexShrink={1}>
-            <Text bold color={th.text}>
-              {truncateText(displayTitle, Math.max(12, Math.floor(innerWidth * 0.45)))}
-            </Text>
-            <Text color={th.readOnly}>
-              {truncateText(`${activeModel || "default"}${modelCtx ? ` (${modelCtx})` : ""}`, Math.max(8, Math.floor(innerWidth * 0.25)))}
-            </Text>
-          </Box>
-          <Box gap={2} flexShrink={0}>
-            <Text color={profileColor}>{profileLabel}</Text>
-            {compactedCount > 0 && innerWidth >= 68 && <Text color={th.violet}>compacted {compactedCount}</Text>}
-            {budgetSummary && innerWidth >= 78 ? <Text color={th.success}>{budgetSummary}</Text> : null}
-          </Box>
-        </Box>
-        <Divider width={innerWidth} />
-      </Box>
-
       {/* Scrollable 1-row virtualized transcript area (strictly bounded height, never shrinks composer) */}
       <Box
         marginTop={1}
@@ -1008,23 +1027,6 @@ export function AgentWorkspace({
         overflowY="hidden"
         width={innerWidth}
       >
-        {isEmpty && (
-          <Box flexDirection="column" paddingX={1}>
-            <Text color={th.subtext}>
-              Ready on <Text color={th.gold} bold>{activeModel || "default (config route)"}</Text>
-              {modelCtx ? <Text color={th.readOnly}> ({modelCtx} ctx)</Text> : null}
-            </Text>
-            <Text color={th.readOnly}>
-              http://{proxyListen}
-              {workspaceRoot && innerWidth >= 56 ? `  •  ${truncateText(workspaceRoot, Math.max(12, innerWidth - 36))}` : ""}
-              {`  •  ${sessions.length} instance${sessions.length === 1 ? "" : "s"}`}
-            </Text>
-            <Box marginTop={1}>
-              <Text color={th.muted}>Shift+Tab mode  •  / commands  •  ? shortcuts</Text>
-            </Box>
-          </Box>
-        )}
-
         {transcriptRows.length > 0 && (
           <Box flexDirection="row" width={innerWidth} height={availableTranscriptRows}>
             <Box flexDirection="column" flexGrow={1} flexShrink={1} paddingRight={hasScrollbar ? 1 : 0}>
@@ -1227,7 +1229,7 @@ export function AgentWorkspace({
           <PaintedInput
             value={draft}
             cursor={cursor}
-            placeholder={activeStatus === "running" ? "Follow-up or steer…" : "Ask AI-d or type / for commands (? shortcuts)"}
+            placeholder={activeStatus === "running" ? "Follow-up or steer…" : "Ask AI-d (/help commands · Ctrl+V paste)"}
             focused={isActive && typing}
             prefix={composerPrefix}
             prefixColor={activeStatus === "running" ? sendBadgeColor : th.gold}

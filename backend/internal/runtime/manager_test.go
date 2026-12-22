@@ -2,6 +2,7 @@ package runtime_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"iter"
 	"net/http"
@@ -654,4 +655,259 @@ func TestManagerSessionLiveSnapshotAndTurns(t *testing.T) {
 	if !sawUser || !sawTool {
 		t.Fatalf("expected user and tool turns in snapshot, got %+v", turns)
 	}
+}
+
+func TestManagerSmartAutoTitleAndRenameSession(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "rename.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	bm := &blockingModel{
+		started: make(chan string, 4),
+		release: make(chan struct{}),
+		order:   make(chan string, 4),
+	}
+	close(bm.release)
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return bm },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ws := t.TempDir()
+	// 1. Conversational filler stripped and first letter capitalized.
+	r1, err := mgr.StartRun(ctx, runtime.StartRunParams{
+		Prompt:        "Hey, please can you fix the gateway retry loop?",
+		WorkspaceRoot: ws,
+	})
+	if err != nil {
+		t.Fatalf("StartRun r1: %v", err)
+	}
+	<-bm.started
+	ses1, _ := db.GetSession(ctx, r1.SessionID)
+	if !strings.Contains(ses1.Title, "Fix the gateway retry loop") {
+		t.Fatalf("smart auto-title = %q, expected stripped prompt", ses1.Title)
+	}
+
+	// 2. Explicit rename works and persists.
+	renamed, err := mgr.RenameSession(ctx, r1.SessionID, "Gateway Retry Fix", false)
+	if err != nil || renamed.Title != "Gateway Retry Fix" {
+		t.Fatalf("RenameSession explicit: rec=%+v err=%v", renamed, err)
+	}
+
+	// 3. Auto-generate on empty session falls back to workspace basename + " session".
+	emptySes, err := db.CreateSession(ctx, store.CreateSessionParams{
+		SessionID:     "ses_empty_rename",
+		AgentName:     "aid",
+		WorkspaceRoot: filepath.Join(ws, "my-app"),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession empty: %v", err)
+	}
+	autoEmpty, err := mgr.RenameSession(ctx, emptySes.SessionID, "", true)
+	if err != nil || autoEmpty.Title != "my-app session" {
+		t.Fatalf("RenameSession auto on empty: rec=%+v err=%v", autoEmpty, err)
+	}
+
+	// 4. Backfill untitled existing session when StartRun runs on it.
+	if _, err := mgr.StartRun(ctx, runtime.StartRunParams{
+		SessionID:     "ses_untitled",
+		Prompt:        "## help me audit token usage!",
+		WorkspaceRoot: ws,
+	}); err != nil {
+		t.Fatalf("StartRun untitled: %v", err)
+	}
+	<-bm.started
+	untitled, _ := db.GetSession(ctx, "ses_untitled")
+	if untitled.Title != "Audit token usage" {
+		t.Fatalf("backfilled title = %q, want Audit token usage", untitled.Title)
+	}
+}
+
+func TestManagerCompactSessionAndAutoCompactConfig(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Capture outbound OpenAI Chat request to confirm GenerationOptions propagation.
+	var capturedBody atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBody.Store(string(raw))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Compact ok.\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "compact.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	cfg.Lanes = map[string]config.LaneConfig{
+		"local-gpu": {
+			Driver: "llamacpp", BaseURL: upstream.URL, MaxConcurrent: 1, QueueTimeout: 2 * time.Second,
+			CircuitBreaker: config.CircuitBreakerConfig{FailureThreshold: 3, OpenDuration: time.Second, HalfOpenMaxProbes: 1},
+			Retries:        config.RetryConfig{MaxAttempts: 1},
+		},
+	}
+	gw, err := gateway.New(gateway.Options{Config: cfg, Store: db, CassettesDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+
+	temp := 0.25
+	topP := 0.85
+	topK := 32
+	minP := 0.08
+	repPen := 1.12
+	presPen := 0.15
+	freqPen := 0.05
+	maxTok := 512
+	seed := 99
+	gwLLM := runtime.NewGatewayLLM(gw, "aid/local-gpu/qwen3", "ses_opts")
+	gwLLM.SetOptions(runtime.GenerationOptions{
+		Temperature:      &temp,
+		TopP:             &topP,
+		TopK:             &topK,
+		MinP:             &minP,
+		RepeatPenalty:    &repPen,
+		PresencePenalty:  &presPen,
+		FrequencyPenalty: &freqPen,
+		MaxTokens:        &maxTok,
+		Seed:             &seed,
+	})
+	for _, err := range gwLLM.GenerateContent(ctx, &model.LLMRequest{
+		Contents: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "ping"}}}},
+	}, true) {
+		if err != nil {
+			t.Fatalf("GatewayLLM.GenerateContent: %v", err)
+		}
+	}
+	bodyStr, _ := capturedBody.Load().(string)
+	for _, want := range []string{`"temperature":0.25`, `"top_p":0.85`, `"top_k":32`, `"min_p":0.08`, `"repeat_penalty":1.12`, `"presence_penalty":0.15`, `"frequency_penalty":0.05`, `"max_tokens":512`, `"seed":99`} {
+		if !strings.Contains(bodyStr, want) {
+			t.Fatalf("expected %s in outbound payload: %s", want, bodyStr)
+		}
+	}
+
+	// 2. Seed a multi-turn session with long history and verify CompactSession persists checkpoint and reduces tokens.
+	ses, err := db.CreateSession(ctx, store.CreateSessionParams{
+		SessionID:     "ses_compact_1",
+		AgentName:     "aid",
+		WorkspaceRoot: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	baseTS := time.Now().Add(-10 * time.Minute)
+	longChunk := strings.Repeat("Detailed technical note about gateway retry backoff and sqlite checkpointing. ", 18)
+	for i := 0; i < 6; i++ {
+		author := "user"
+		if i%2 == 1 {
+			author = "aid"
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"id":        "evt_seed_" + string(rune('a'+i)),
+			"author":    author,
+			"timestamp": baseTS.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+			"content": map[string]any{
+				"role":  author,
+				"parts": []map[string]any{{"text": longChunk}},
+			},
+		})
+		if _, err := db.AppendADKEvent(ctx, store.ADKEventRecord{
+			SessionID:    ses.SessionID,
+			InvocationID: "inv_seed",
+			Author:       author,
+			Kind:         author,
+			PayloadJSON:  string(payload),
+			TokenCount:   int64(len(payload) / 4),
+			CreatedAtNS:  baseTS.Add(time.Duration(i) * time.Second).UnixNano(),
+		}); err != nil {
+			t.Fatalf("AppendADKEvent %d: %v", i, err)
+		}
+	}
+
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:                 cfg,
+		Store:                  db,
+		Gateway:                gw,
+		ArtifactsDir:           t.TempDir(),
+		CompactionNCtxOverride: 4096,
+		ModelFactory:           func(alias, sid string) model.LLM { return runtime.NewGatewayLLM(gw, alias, sid) },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	compRes, err := mgr.CompactSession(ctx, ses.SessionID, "aid/local-gpu/qwen3", "Keep retry decisions", 2)
+	if err != nil {
+		t.Fatalf("CompactSession: %v", err)
+	}
+	if compRes.EventsSummarized != 4 {
+		t.Fatalf("EventsSummarized = %d, want 4", compRes.EventsSummarized)
+	}
+	if compRes.TokensAfter >= compRes.TokensBefore {
+		t.Fatalf("expected TokensAfter (%d) < TokensBefore (%d)", compRes.TokensAfter, compRes.TokensBefore)
+	}
+	if compRes.ContextWindow != 4096 {
+		t.Fatalf("ContextWindow = %d, want 4096", compRes.ContextWindow)
+	}
+	rows, err := db.ListADKEvents(ctx, ses.SessionID)
+	if err != nil {
+		t.Fatalf("ListADKEvents: %v", err)
+	}
+	var sawCP bool
+	for _, r := range rows {
+		if r.IsCheckpoint {
+			sawCP = true
+		}
+	}
+	if !sawCP {
+		t.Fatalf("expected persisted checkpoint event with IsCheckpoint=true")
+	}
+	statsTok, statsCtx := mgr.SessionContextStats(ctx, ses.SessionID, "aid/local-gpu/qwen3")
+	if statsCtx != 4096 || statsTok <= 0 || statsTok >= compRes.TokensBefore {
+		t.Fatalf("unexpected SessionContextStats tokens=%d nCtx=%d (before=%d)", statsTok, statsCtx, compRes.TokensBefore)
+	}
+
+	// 3. AutoCompact=false skips automatic compaction on StartRun without failing.
+	autoOff := false
+	thresh := 0.50
+	run, err := mgr.StartRun(ctx, runtime.StartRunParams{
+		SessionID:        ses.SessionID,
+		Prompt:           "Say done",
+		WorkspaceRoot:    t.TempDir(),
+		Model:            "aid/local-gpu/qwen3",
+		Generation:       runtime.GenerationOptions{Temperature: &temp, TopK: &topK},
+		AutoCompact:      &autoOff,
+		CompactThreshold: &thresh,
+	})
+	if err != nil {
+		t.Fatalf("StartRun with autoCompact=false: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := mgr.GetRun(run.RunID)
+		if got.Status == runtime.RunStatusCompleted {
+			return
+		}
+		if got.Status == runtime.RunStatusFailed {
+			t.Fatalf("run failed: %+v", got)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("run with autoCompact=false did not complete")
 }

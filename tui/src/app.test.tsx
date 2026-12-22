@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { render } from "ink-testing-library";
 import React from "react";
@@ -12,10 +15,21 @@ import type {
   ProxyTraceDetail,
   Session,
 } from "./client/uds-client.js";
+import {
+  DEFAULT_SAMPLING_PREFS,
+  loadUIState,
+  saveUIState,
+  type ModelSamplingPrefs,
+} from "./client/ui-store.js";
 import { App } from "./views/App.js";
 import { layoutColumns, truncatePathStart } from "./views/columns.js";
+import {
+  buildOsc52Sequence,
+  extractLastCodeBlock,
+  formatTranscriptForCopy,
+  normalizePastedText,
+} from "./views/clipboard.js";
 import { BRAND_COLS, BRAND_ROWS, renderAidBrandPNG } from "./views/homeGraphics.js";
-import { isF1Sequence } from "./views/keys.js";
 import {
   KITTY_DIACRITICS,
   buildKittyDeleteSequence,
@@ -241,7 +255,7 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     try {
       const f0 = inst.lastFrame() ?? "";
       assert.match(f0, /AI-d/);
-      assert.match(f0, /Press F1 for help/);
+      assert.match(f0, /\? \/help/);
       const iApr = f0.indexOf("Edit main config");
       const iRun = f0.indexOf("RefactorRouterPage");
       const iIdle = f0.indexOf("Cleanup old docs");
@@ -539,14 +553,14 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       await sleep(25);
       const narrowFrame = inst.lastFrame() ?? "";
       assert.match(narrowFrame, /AI-d/);
-      assert.match(narrowFrame, /F1 help/);
+      assert.match(narrowFrame, /\? help/);
 
       Object.defineProperty(tty, "columns", { value: 180, configurable: true });
       Object.defineProperty(tty, "rows", { value: 40, configurable: true });
       tty.emit("resize");
       await sleep(25);
       const wideFrame = inst.lastFrame() ?? "";
-      assert.match(wideFrame, /Press F1 for help/);
+      assert.match(wideFrame, /\? \/help/);
       const queryTopLine = stripAnsi(wideFrame)
         .split("\n")
         .find((line) => line.includes("╭") && line.includes("╮"));
@@ -855,49 +869,51 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     );
     try {
       await sleep(20);
-      // Open full / menu -> starts at 1/23 (/agents)
+      // Open full / menu -> starts at 1/30 (/agents)
       inst.stdin.write("/");
       await sleep(20);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/23/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/30/);
 
-      // Down arrow twice -> 3/23 (/steer, expects argument -> Enter fills "/steer ")
-      inst.stdin.write("\x1b[B");
-      await sleep(15);
-      inst.stdin.write("\x1b[B");
-      await sleep(15);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /3\/23/);
+      // Down arrow 5 times -> 6/30 (/steer, expects argument -> Enter fills "/steer ")
+      for (let i = 0; i < 5; i++) {
+        inst.stdin.write("\x1b[B");
+        await sleep(10);
+      }
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/30/);
       inst.stdin.write("\r");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/steer /);
 
-      // Clear and scroll past 6 items down to /models, Tab completes highlighted item
+      // Clear and scroll past 6 items down to /models (index 11 -> 12/30), Tab completes highlighted item
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
       await sleep(15);
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 11; i++) {
         inst.stdin.write("\x1b[B");
         await sleep(10);
       }
       const midFrame = stripAnsi(inst.lastFrame() ?? "");
-      assert.match(midFrame, /9\/23/);
+      assert.match(midFrame, /12\/30/);
       assert.match(midFrame, /▸ \/models/);
       inst.stdin.write("\t");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/models/);
 
-      // Up arrow wraps around from 1/23 -> 23/23 (/quit) and navigate to /config to execute on Enter
+      // Up arrow wraps around from 1/30 -> 30/30 (/quit) and navigate /c -> /config to execute on Enter
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
       await sleep(15);
       inst.stdin.write("\x1b[A");
       await sleep(15);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /23\/23/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /30\/30/);
 
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/c");
+      await sleep(15);
+      inst.stdin.write("\x1b[B"); // /copy -> /clearqueue
       await sleep(15);
       inst.stdin.write("\x1b[B"); // /clearqueue -> /config
       await sleep(15);
@@ -957,23 +973,8 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     }
   });
 
-  it("toggles F1 Help across Kitty and legacy sequences, cancels in-flight runs on Esc, and syncs forcedRoute", async () => {
-    for (const seq of [
-      "\x1bOP",
-      "\x1b[P",
-      "\x1b[1P",
-      "\x1b[1;1P",
-      "\x1b[1;1:1P",
-      "\x1b[11~",
-      "\x1b[11;1~",
-      "\x1b[[A",
-    ]) {
-      assert.equal(isF1Sequence(seq), true, `expected F1 match for ${JSON.stringify(seq)}`);
-    }
-    assert.equal(isF1Sequence("\x1b[1;1:3P"), false);
-    assert.equal(isF1Sequence("\x1b[1;5P"), false);
-    assert.equal(isF1Sequence("\x1bOQ"), false);
-
+  it("toggles Help via Alt+H and /help (zero F1), cancels in-flight runs on Esc, and syncs forcedRoute", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
     const cancelled: Array<string | undefined> = [];
     const routesSeen: Array<{ page: string; sessionId?: string }> = [];
     const inst = render(
@@ -990,14 +991,22 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     );
     try {
       await sleep(20);
-      // F1 opens and toggles closed across Kitty \x1b[1P, \x1b[P, and legacy \x1bOP
-      inst.stdin.write("\x1b[1P");
+      const baseFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.doesNotMatch(baseFrame, /\bF1\b/);
+
+      // Alt+H opens and toggles Help closed
+      inst.stdin.write("\x1bh");
       await sleep(20);
       assert.match(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
-      inst.stdin.write("\x1b[P");
+      assert.doesNotMatch(stripAnsi(inst.lastFrame() ?? ""), /\bF1\b/);
+      inst.stdin.write("\x1bh");
       await sleep(20);
       assert.doesNotMatch(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
-      inst.stdin.write("\x1bOP");
+
+      // /help opens Help as well
+      inst.stdin.write("/help");
+      await sleep(15);
+      inst.stdin.write("\r");
       await sleep(20);
       assert.match(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
       inst.stdin.write("\x1b");
@@ -1032,6 +1041,334 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       inst.stdin.write("\x1b");
       await sleep(20);
       assert.equal(cancelled[2], "ses_run");
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports clipboard helpers, header/footer-only agent chrome, copy/paste, and session rename", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+    // Pure clipboard helpers
+    assert.equal(normalizePastedText("a\r\nb\x1b[<0;1;1Mc\rd"), "a\nbc\nd");
+    assert.equal(normalizePastedText("hello\n  world\t!", true), "hello world !");
+    assert.equal(
+      extractLastCodeBlock("intro\n```ts\nconst a = 1;\n```\nmid\n```sh\necho hi\n```"),
+      "echo hi",
+    );
+    assert.equal(extractLastCodeBlock("no code here"), null);
+    assert.equal(
+      formatTranscriptForCopy([
+        { role: "user", text: "hi" },
+        { role: "tool", text: "fs_read {}" },
+        { role: "assistant", text: "hello back" },
+      ]),
+      "> User\n> hi\n\nAI-d\nhello back",
+    );
+    const osc = buildOsc52Sequence("ok");
+    assert.equal(osc, `\x1b]52;c;${Buffer.from("ok", "utf8").toString("base64")}\x07`);
+
+    // AgentWorkspace: header/footer-only chrome + copy/paste + /rename
+    const copied: Array<[string, string]> = [];
+    const renamed: Array<[string | undefined, string, boolean]> = [];
+    const submitted: string[] = [];
+    const agentTurns = [
+      { id: "u1", role: "user" as const, text: "Show snippet" },
+      { id: "a1", role: "assistant" as const, text: "Here:\n```go\nfmt.Println(1)\n```" },
+    ];
+    const instAgent = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        turns: agentTurns,
+        activeModel: "qwen",
+        workspaceRoot: "/home/ak/projects/aid",
+        initialRoute: { page: "agent", sessionId: undefined },
+        socketPath: sampleHealth.control_socket,
+        onCopyText: (t, lbl) => copied.push([lbl, t]),
+        onReadClipboard: async () => "pasted line",
+        onRenameSession: (sid, title, autoGen) => renamed.push([sid, title, autoGen]),
+        onSubmitPrompt: (p) => submitted.push(p),
+      }),
+    );
+    try {
+      const tty = instAgent.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 110, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 24, configurable: true });
+      tty.emit("resize");
+      await sleep(25);
+
+      const frame = stripAnsi(instAgent.lastFrame() ?? "");
+      const lines = frame.split("\n");
+      assert.ok(lines[0]!.length <= 110, `header row wrapped/exceeded 110 cols: ${lines[0]!.length}`);
+      assert.match(lines[0]!, /qwen/);
+      assert.match(lines[0]!, /strict/);
+      assert.match(lines[lines.length - 1]!, /aid/);
+      assert.doesNotMatch(frame, /Ready on/);
+
+      // Alt+C copies last reply
+      instAgent.stdin.write("\x1bc");
+      await sleep(20);
+      assert.equal(copied[0]?.[0], "reply");
+      assert.match(copied[0]?.[1] ?? "", /fmt\.Println\(1\)/);
+
+      // /copy code copies last code block
+      instAgent.stdin.write("/copy code");
+      await sleep(15);
+      instAgent.stdin.write("\r");
+      await sleep(20);
+      assert.deepEqual(copied[1], ["code block", "fmt.Println(1)"]);
+
+      // /copy all copies formatted transcript
+      instAgent.stdin.write("/copy all");
+      await sleep(15);
+      instAgent.stdin.write("\r");
+      await sleep(20);
+      assert.equal(copied[2]?.[0], "transcript");
+      assert.match(copied[2]?.[1] ?? "", /> User/);
+
+      // Ctrl+V pastes clipboard text
+      instAgent.stdin.write("\x16");
+      await sleep(25);
+      assert.match(stripAnsi(instAgent.lastFrame() ?? ""), /pasted line/);
+      instAgent.stdin.write("\x15");
+      await sleep(15);
+
+      // Bracketed paste inserts multi-line text atomically without submitting
+      instAgent.stdin.write("\x1b[200~line one\nline two\x1b[201~");
+      await sleep(25);
+      assert.deepEqual(submitted, []);
+      assert.match(stripAnsi(instAgent.lastFrame() ?? ""), /line one/);
+      assert.match(stripAnsi(instAgent.lastFrame() ?? ""), /line two/);
+      instAgent.stdin.write("\x15");
+      await sleep(15);
+
+      // /rename Custom Name and /rename auto
+      instAgent.stdin.write("/rename Custom Name");
+      await sleep(15);
+      instAgent.stdin.write("\r");
+      await sleep(20);
+      instAgent.stdin.write("/rename auto");
+      await sleep(15);
+      instAgent.stdin.write("\r");
+      await sleep(20);
+      assert.deepEqual(renamed, [
+        [undefined, "Custom Name", false],
+        [undefined, "", true],
+      ]);
+    } finally {
+      instAgent.unmount();
+    }
+
+    // Home screen: R opens RenameDialog, Enter saves, Alt+A triggers auto-name
+    const homeRenamed: Array<[string | undefined, string, boolean]> = [];
+    const instHome = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        socketPath: sampleHealth.control_socket,
+        onRenameSession: (sid, title, autoGen) => homeRenamed.push([sid, title, autoGen]),
+      }),
+    );
+    try {
+      await sleep(20);
+      assert.match(instHome.lastFrame() ?? "", /R rename/);
+      instHome.stdin.write("R");
+      await sleep(20);
+      assert.match(instHome.lastFrame() ?? "", /Rename session/);
+      instHome.stdin.write("\x15");
+      await sleep(15);
+      instHome.stdin.write("New Title");
+      await sleep(15);
+      instHome.stdin.write("\r");
+      await sleep(25);
+      assert.deepEqual(homeRenamed[0], ["ses_apr", "New Title", false]);
+
+      instHome.stdin.write("R");
+      await sleep(20);
+      instHome.stdin.write("\x1ba");
+      await sleep(25);
+      assert.deepEqual(homeRenamed[1], ["ses_apr", "", true]);
+    } finally {
+      instHome.unmount();
+    }
+  });
+
+  it("persists ModelSamplingPrefs, supports Settings Model & Context tab, compact/sampling slash commands, and live context meter", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+    // 1. ui-store sampling round-trip & sanitization
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aid-uistore-"));
+    try {
+      const stateFile = path.join(tmpDir, "ui-state.json");
+      saveUIState(
+        {
+          version: 2,
+          theme: "ollie",
+          iconStyle: "nerd",
+          graphicsMode: "off",
+          sampling: {
+            autoCompact: false,
+            compactThreshold: 0.85,
+            temperature: 0.35,
+            topP: 0.9,
+            topK: 40,
+            minP: 0.05,
+            repeatPenalty: 1.1,
+            maxTokens: 2048,
+            seed: 42,
+          },
+          lastRoute: "agent",
+          lastSessionId: "ses_ctx",
+        },
+        stateFile,
+      );
+      const loaded = loadUIState(stateFile);
+      assert.ok(loaded && loaded.sampling);
+      assert.deepEqual(loaded.sampling, {
+        autoCompact: false,
+        compactThreshold: 0.85,
+        temperature: 0.35,
+        topP: 0.9,
+        topK: 40,
+        minP: 0.05,
+        repeatPenalty: 1.1,
+        maxTokens: 2048,
+        seed: 42,
+      });
+
+      // Out-of-range values sanitized cleanly
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 2,
+          theme: "solar-forge",
+          iconStyle: "plain",
+          lastRoute: "home",
+          sampling: { autoCompact: true, compactThreshold: 0.99, temperature: 9, topP: 0, topK: -5, maxTokens: 0 },
+        }),
+      );
+      const sanitized = loadUIState(stateFile);
+      assert.deepEqual(sanitized?.sampling, { autoCompact: true, compactThreshold: 0.95 });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 2. Agent top header live context meter + /compact + /autocompact + /set + Settings tab 2
+    const ctxSessions: Session[] = [
+      {
+        ...sampleSessions[1]!,
+        session_id: "ses_ctx",
+        context_tokens: 12288,
+        context_window: 131072,
+      },
+    ];
+    const compacted: Array<[string | undefined, string]> = [];
+    const samplingUpdates: ModelSamplingPrefs[] = [];
+    let savedPrefs: [string, string, string, ModelSamplingPrefs | undefined] | null = null;
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: ctxSessions,
+        models: sampleModels,
+        activeModel: "qwen3.5",
+        initialSampling: DEFAULT_SAMPLING_PREFS,
+        initialRoute: { page: "agent", sessionId: "ses_ctx" },
+        socketPath: sampleHealth.control_socket,
+        onCompactSession: (sid, focus) => compacted.push([sid, focus]),
+        onUpdateSampling: (next) => samplingUpdates.push(next),
+        onSavePreferences: (t, ic, gm, s) => {
+          savedPrefs = [t, ic, gm, s];
+        },
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 124, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 28, configurable: true });
+      tty.emit("resize");
+      await sleep(25);
+
+      const headerLine = stripAnsi(inst.lastFrame() ?? "").split("\n")[0] ?? "";
+      assert.ok(headerLine.length <= 124, `header exceeded 124 cols: ${headerLine.length}`);
+      assert.match(headerLine, /qwen3\.5 \(12K\/128K\)/);
+
+      // /compact focus on tests
+      inst.stdin.write("/compact focus on tests");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.deepEqual(compacted, [["ses_ctx", "focus on tests"]]);
+
+      // /autocompact 80% and /autocompact off
+      inst.stdin.write("/autocompact 80%");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(20);
+      inst.stdin.write("/autocompact off");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.equal(samplingUpdates[0]?.compactThreshold, 0.8);
+      assert.equal(samplingUpdates[0]?.autoCompact, true);
+      assert.equal(samplingUpdates[1]?.autoCompact, false);
+
+      // /set temp 0.35, /set top_k 40, then header shows T=0.35, then /set temp default
+      inst.stdin.write("/set temp 0.35");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(20);
+      inst.stdin.write("/set top_k 40");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.equal(samplingUpdates[2]?.temperature, 0.35);
+      assert.equal(samplingUpdates[3]?.topK, 40);
+      assert.match(stripAnsi(inst.lastFrame() ?? "").split("\n")[0] ?? "", /T=0\.35/);
+
+      inst.stdin.write("/set temp default");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.equal(samplingUpdates[4]?.temperature, undefined);
+
+      // /params opens Settings directly on Model & Context tab (tab 2)
+      inst.stdin.write("/params");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(25);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /2 Model & Context/);
+      // Toggle Auto-compact back on (row 0), step Compact at +5% (row 1 -> 85%), set Temp (row 2 -> 0.70), Top-P (row 3 -> 0.90), Top-K reset via Backspace (row 4)
+      inst.stdin.write(" "); // Auto-compact -> on
+      await sleep(10);
+      inst.stdin.write("j"); // Compact at (80%)
+      await sleep(10);
+      inst.stdin.write("l"); // -> 85%
+      await sleep(10);
+      inst.stdin.write("j"); // Temperature (default)
+      await sleep(10);
+      inst.stdin.write("l"); // -> 0.70
+      await sleep(10);
+      inst.stdin.write("j"); // Top-P (default)
+      await sleep(10);
+      inst.stdin.write("l"); // -> 0.90
+      await sleep(10);
+      inst.stdin.write("j"); // Top-K (40)
+      await sleep(10);
+      inst.stdin.write("\x7f"); // Backspace -> default (undefined)
+      await sleep(15);
+      inst.stdin.write("\x1b[13;5u"); // Ctrl+Enter Keep
+      await sleep(25);
+      assert.ok(savedPrefs, "expected Settings Ctrl+Enter Keep to invoke onSavePreferences");
+      assert.deepEqual(savedPrefs![3], {
+        autoCompact: true,
+        compactThreshold: 0.85,
+        temperature: 0.7,
+        topP: 0.9,
+      });
     } finally {
       inst.unmount();
     }

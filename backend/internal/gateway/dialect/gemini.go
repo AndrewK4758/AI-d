@@ -38,18 +38,24 @@ type geminiToolDecl struct {
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
 }
 
+type geminiGenerationConfig struct {
+	Temperature      *float64 `json:"temperature,omitempty"`
+	TopP             *float64 `json:"topP,omitempty"`
+	TopK             *int     `json:"topK,omitempty"`
+	PresencePenalty  *float64 `json:"presencePenalty,omitempty"`
+	FrequencyPenalty *float64 `json:"frequencyPenalty,omitempty"`
+	MaxOutputTokens  *int     `json:"maxOutputTokens,omitempty"`
+	Seed             *int     `json:"seed,omitempty"`
+	StopSequences    []string `json:"stopSequences,omitempty"`
+}
+
 type geminiRequest struct {
 	SystemInstruction *geminiContent `json:"systemInstruction,omitempty"`
 	Contents          []geminiContent `json:"contents"`
 	Tools             []struct {
 		FunctionDeclarations []geminiToolDecl `json:"functionDeclarations,omitempty"`
 	} `json:"tools,omitempty"`
-	GenerationConfig *struct {
-		Temperature     *float64 `json:"temperature,omitempty"`
-		TopP            *float64 `json:"topP,omitempty"`
-		MaxOutputTokens *int     `json:"maxOutputTokens,omitempty"`
-		StopSequences   []string `json:"stopSequences,omitempty"`
-	} `json:"generationConfig,omitempty"`
+	GenerationConfig *geminiGenerationConfig `json:"generationConfig,omitempty"`
 }
 
 // ParseGeminiRequest parses a Gemini :generateContent / :streamGenerateContent JSON body.
@@ -61,10 +67,14 @@ func ParseGeminiRequest(model string, raw []byte) (*ir.Request, error) {
 	req := &ir.Request{Model: model}
 	if in.GenerationConfig != nil {
 		req.Params = ir.GenerationParams{
-			Temperature: in.GenerationConfig.Temperature,
-			TopP:        in.GenerationConfig.TopP,
-			MaxTokens:   in.GenerationConfig.MaxOutputTokens,
-			Stop:        in.GenerationConfig.StopSequences,
+			Temperature:      in.GenerationConfig.Temperature,
+			TopP:             in.GenerationConfig.TopP,
+			TopK:             in.GenerationConfig.TopK,
+			PresencePenalty:  in.GenerationConfig.PresencePenalty,
+			FrequencyPenalty: in.GenerationConfig.FrequencyPenalty,
+			MaxTokens:        in.GenerationConfig.MaxOutputTokens,
+			Seed:             in.GenerationConfig.Seed,
+			Stop:             in.GenerationConfig.StopSequences,
 		}
 	}
 	if in.SystemInstruction != nil {
@@ -152,17 +162,23 @@ func EncodeGeminiRequest(req *ir.Request) ([]byte, error) {
 			FunctionDeclarations []geminiToolDecl `json:"functionDeclarations,omitempty"`
 		}{FunctionDeclarations: decls})
 	}
-	if req.Params.Temperature != nil || req.Params.TopP != nil || req.Params.MaxTokens != nil || len(req.Params.Stop) > 0 {
-		out.GenerationConfig = &struct {
-			Temperature     *float64 `json:"temperature,omitempty"`
-			TopP            *float64 `json:"topP,omitempty"`
-			MaxOutputTokens *int     `json:"maxOutputTokens,omitempty"`
-			StopSequences   []string `json:"stopSequences,omitempty"`
-		}{
-			Temperature:     req.Params.Temperature,
-			TopP:            req.Params.TopP,
-			MaxOutputTokens: req.Params.MaxTokens,
-			StopSequences:   req.Params.Stop,
+	if req.Params.Temperature != nil ||
+		req.Params.TopP != nil ||
+		req.Params.TopK != nil ||
+		req.Params.PresencePenalty != nil ||
+		req.Params.FrequencyPenalty != nil ||
+		req.Params.MaxTokens != nil ||
+		req.Params.Seed != nil ||
+		len(req.Params.Stop) > 0 {
+		out.GenerationConfig = &geminiGenerationConfig{
+			Temperature:      req.Params.Temperature,
+			TopP:             req.Params.TopP,
+			TopK:             req.Params.TopK,
+			PresencePenalty:  req.Params.PresencePenalty,
+			FrequencyPenalty: req.Params.FrequencyPenalty,
+			MaxOutputTokens:  req.Params.MaxTokens,
+			Seed:             req.Params.Seed,
+			StopSequences:    req.Params.Stop,
 		}
 	}
 	for _, m := range req.Messages {

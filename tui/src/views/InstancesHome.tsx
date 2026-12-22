@@ -8,9 +8,11 @@ import {
   BRAND_ROWS,
   renderAidBrandPNG,
 } from "./homeGraphics.js";
+import { normalizePastedText, readClipboard } from "./clipboard.js";
+import { usePasteListener } from "./keys.js";
 import { KittyImage } from "./KittyImage.js";
 import { filterAndRank } from "./listFilter.js";
-import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
+import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import { wrapText } from "./textFormat.js";
 import { Divider, iconGlyph, truncateText, useIcons, useTheme, type IconKind } from "./theme.js";
 import { formatAge, formatLocalAt, formatRunning } from "./times.js";
@@ -36,7 +38,9 @@ export interface InstancesHomeProps {
   onNewInstance: () => void;
   onForkSession: (sessionId: string) => void;
   onStopSession: (session: Session) => void;
+  onRenameSession?: (session: Session) => void;
   onDeleteSession?: (session: Session) => void;
+  onReadClipboard?: () => Promise<string | null>;
   onQuickDecideApproval?: (session: Session, decision: "approve_once" | "deny") => void;
   onStepPage?: (delta: -1 | 1) => void;
   onOpenHelp?: () => void;
@@ -141,7 +145,9 @@ export function InstancesHome({
   onNewInstance,
   onForkSession,
   onStopSession,
+  onRenameSession,
   onDeleteSession,
+  onReadClipboard,
   onQuickDecideApproval,
   onStepPage,
   onOpenHelp,
@@ -240,7 +246,7 @@ export function InstancesHome({
 
   const showHero = innerWidth >= 58;
   const heroOverhead = showHero ? 4 : 3;
-  const digestOverhead = digestOpen && selected ? 6 : 2;
+  const digestOverhead = digestOpen && selected ? 6 : 0;
   const listRows = Math.max(3, viewportRows - heroOverhead - (filterOpen ? 2 : 0) - digestOverhead - 3);
   const scrollTop = Math.max(0, Math.min(visibleSessions.length - listRows, clampedIdx - Math.floor(listRows / 2)));
   const pageItems = visibleSessions.slice(scrollTop, scrollTop + listRows);
@@ -347,6 +353,15 @@ export function InstancesHome({
   const approvalCount = sessions.filter((s) => s.status === "waiting_approval").length;
   const queuedCount = sessions.filter((s) => s.status === "queued" || (s.queued_count ?? 0) > 0).length;
 
+  usePasteListener(isActive && filterOpen && filterFocused, (raw) => {
+    const clean = normalizePastedText(raw, true);
+    if (!clean) return;
+    setFilterQuery((q) => q.slice(0, filterCursor) + clean + q.slice(filterCursor));
+    setFilterCursor((c) => c + clean.length);
+    setSelectedIdx(0);
+    setSelectedId(null);
+  });
+
   useInput(
     (input, key) => {
       if (!isActive || isMouseSequence(input)) return;
@@ -392,8 +407,23 @@ export function InstancesHome({
           }
           return;
         }
+        if (key.ctrl && input === "v") {
+          const reader = onReadClipboard ?? readClipboard;
+          reader()
+            .then((clip) => {
+              if (!clip) return;
+              const clean = normalizePastedText(clip, true);
+              if (!clean) return;
+              setFilterQuery((q) => q.slice(0, filterCursor) + clean + q.slice(filterCursor));
+              setFilterCursor((c) => c + clean.length);
+              setSelectedIdx(0);
+              setSelectedId(null);
+            })
+            .catch(() => {});
+          return;
+        }
         if (input && !key.ctrl && !key.meta) {
-          const clean = stripMouseSequences(input).replace(/\r|\n/g, "");
+          const clean = normalizePastedText(input, true);
           if (clean) {
             const next = filterQuery.slice(0, filterCursor) + clean + filterQuery.slice(filterCursor);
             setFilterQuery(next);
@@ -497,7 +527,9 @@ export function InstancesHome({
         onDeleteSession(selected);
       } else if (input === "F" && selected) {
         onForkSession(selected.session_id);
-      } else if (input === "r" || input === "R") {
+      } else if (input === "R" && selected && onRenameSession) {
+        onRenameSession(selected);
+      } else if (input === "r") {
         onRefresh();
       }
     },
@@ -550,25 +582,7 @@ export function InstancesHome({
             }
           />
           <Box flexDirection="column" justifyContent="center" flexShrink={1}>
-            <Text>
-              <Text bold color={th.gold}>AI-d</Text>
-              <Text color={th.readOnly}>  Local AI Daemon  •  v{version}  •  </Text>
-              <Text color={daemonStatus === "ok" ? th.success : th.error}>● {daemonStatus}</Text>
-            </Text>
-            <Box gap={1} flexWrap="wrap">
-              {lanes.slice(0, 3).map((l) => {
-                const dotColor = l.state === "closed" ? th.success : l.state === "half_open" ? th.warning : th.error;
-                return (
-                  <Text key={l.name}>
-                    <Text color={dotColor}>● </Text>
-                    <Text color={th.subtext}>{l.name}</Text>
-                  </Text>
-                );
-              })}
-              <Text color={th.readOnly}>
-                {innerWidth >= 72 ? `  •  http://${proxyListen}` : ""}
-              </Text>
-            </Box>
+            <Text bold color={th.gold}>AI-d</Text>
             <Box gap={2}>
               <Text color={th.readOnly}>
                 {runningCount} running
@@ -582,11 +596,7 @@ export function InstancesHome({
         </Box>
       ) : (
         <Box flexDirection="column" width={innerWidth}>
-          <Text>
-            <Text bold color={th.gold}>◆ AI-d</Text>
-            <Text color={th.readOnly}> · v{version} · </Text>
-            <Text color={daemonStatus === "ok" ? th.success : th.error}>● {daemonStatus}</Text>
-          </Text>
+          <Text bold color={th.gold}>◆ AI-d</Text>
           <Text color={th.readOnly}>
             {runningCount} running
             {approvalCount > 0 ? ` · ${approvalCount} need you` : ""}
@@ -732,7 +742,7 @@ export function InstancesHome({
           ) : null}
           {selected.status === "waiting_approval" ? (
             <Box marginTop={1} justifyContent="space-between" alignItems="center">
-              <Text color={th.readOnly}>d delete · s stop · F fork</Text>
+              <Text color={th.readOnly}>R rename · d delete · s stop · F fork</Text>
               <Box gap={2}>
                 <AppButton label="1 Allow once" variant="primary" />
                 <AppButton label="2 Deny" variant="secondary" />
@@ -740,26 +750,9 @@ export function InstancesHome({
             </Box>
           ) : (
             <Box marginTop={1}>
-              <Text color={th.readOnly}>Enter open · d delete · F fork · s stop</Text>
+              <Text color={th.readOnly}>Enter open · R rename · d delete · F fork · s stop</Text>
             </Box>
           )}
-        </Box>
-      ) : selected ? (
-        <Box marginTop={1} width={innerWidth} justifyContent="space-between">
-          <Text color={th.readOnly}>
-            {truncateText(
-              "Enter open · n new · d delete · F fork · s stop · Space info",
-              innerWidth >= 82 ? Math.min(60, innerWidth - 24) : innerWidth,
-            )}
-          </Text>
-          {innerWidth >= 82 ? (
-            <Text color={th.muted}>
-              {truncateText(
-                `${selected.session_id} · ${shortenHome(selected.workspace_root)}`,
-                Math.max(12, innerWidth - 62),
-              )}
-            </Text>
-          ) : null}
         </Box>
       ) : null}
     </Box>

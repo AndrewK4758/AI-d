@@ -225,3 +225,99 @@ func TestExtractOpenAINonStreamPreservesReasoningAndToolCalls(t *testing.T) {
 		t.Fatalf("unexpected usage: %+v", res.Usage)
 	}
 }
+
+func TestGenerationParamsRoundTripAndOmitNil(t *testing.T) {
+	oaiRaw := []byte(`{
+		"model": "qwen3.5",
+		"messages": [{"role":"user","content":"hi"}],
+		"temperature": 0.3,
+		"top_p": 0.9,
+		"top_k": 40,
+		"min_p": 0.05,
+		"repeat_penalty": 1.1,
+		"presence_penalty": 0.2,
+		"frequency_penalty": 0.15,
+		"max_tokens": 256,
+		"seed": 42
+	}`)
+	oaiReq, err := dialect.ParseOpenAIChatRequest(oaiRaw)
+	if err != nil {
+		t.Fatalf("ParseOpenAIChatRequest: %v", err)
+	}
+	if oaiReq.Params.TopK == nil || *oaiReq.Params.TopK != 40 ||
+		oaiReq.Params.MinP == nil || *oaiReq.Params.MinP != 0.05 ||
+		oaiReq.Params.RepeatPenalty == nil || *oaiReq.Params.RepeatPenalty != 1.1 ||
+		oaiReq.Params.PresencePenalty == nil || *oaiReq.Params.PresencePenalty != 0.2 ||
+		oaiReq.Params.FrequencyPenalty == nil || *oaiReq.Params.FrequencyPenalty != 0.15 ||
+		oaiReq.Params.Seed == nil || *oaiReq.Params.Seed != 42 {
+		t.Fatalf("unexpected openai parsed params: %+v", oaiReq.Params)
+	}
+	oaiEnc, err := dialect.EncodeOpenAIChatRequest(oaiReq, nil, nil)
+	if err != nil {
+		t.Fatalf("EncodeOpenAIChatRequest: %v", err)
+	}
+	for _, want := range []string{`"top_k":40`, `"min_p":0.05`, `"repeat_penalty":1.1`, `"presence_penalty":0.2`, `"frequency_penalty":0.15`, `"seed":42`} {
+		if !strings.Contains(string(oaiEnc), want) {
+			t.Fatalf("missing %s in %s", want, string(oaiEnc))
+		}
+	}
+
+	minimalOAI, err := dialect.EncodeOpenAIChatRequest(&ir.Request{
+		Model:    "qwen3.5",
+		Messages: []ir.Message{{Role: "user", Content: []ir.ContentBlock{{Type: "text", Text: "hi"}}}},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("EncodeOpenAIChatRequest minimal: %v", err)
+	}
+	for _, forbid := range []string{`"top_k"`, `"min_p"`, `"repeat_penalty"`, `"presence_penalty"`, `"frequency_penalty"`, `"seed"`} {
+		if strings.Contains(string(minimalOAI), forbid) {
+			t.Fatalf("expected nil field %s omitted in %s", forbid, string(minimalOAI))
+		}
+	}
+
+	anthReq, err := dialect.ParseAnthropicRequest([]byte(`{"model":"claude","max_tokens":128,"top_k":32,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("ParseAnthropicRequest: %v", err)
+	}
+	if anthReq.Params.TopK == nil || *anthReq.Params.TopK != 32 {
+		t.Fatalf("expected anthropic top_k=32, got %+v", anthReq.Params.TopK)
+	}
+	anthEnc, err := dialect.EncodeAnthropicRequest(anthReq)
+	if err != nil || !strings.Contains(string(anthEnc), `"top_k":32`) {
+		t.Fatalf("EncodeAnthropicRequest: %s err=%v", string(anthEnc), err)
+	}
+	anthMin, err := dialect.EncodeAnthropicRequest(&ir.Request{Model: "claude"})
+	if err != nil || strings.Contains(string(anthMin), `"top_k"`) {
+		t.Fatalf("expected anthropic top_k omitted: %s err=%v", string(anthMin), err)
+	}
+
+	gemReq, err := dialect.ParseGeminiRequest("gemini-2.5", []byte(`{
+		"contents": [{"role":"user","parts":[{"text":"hi"}]}],
+		"generationConfig": {"topK": 24, "presencePenalty": 0.4, "frequencyPenalty": 0.25, "seed": 7}
+	}`))
+	if err != nil {
+		t.Fatalf("ParseGeminiRequest: %v", err)
+	}
+	if gemReq.Params.TopK == nil || *gemReq.Params.TopK != 24 ||
+		gemReq.Params.PresencePenalty == nil || *gemReq.Params.PresencePenalty != 0.4 ||
+		gemReq.Params.FrequencyPenalty == nil || *gemReq.Params.FrequencyPenalty != 0.25 ||
+		gemReq.Params.Seed == nil || *gemReq.Params.Seed != 7 {
+		t.Fatalf("unexpected gemini parsed params: %+v", gemReq.Params)
+	}
+	gemEnc, err := dialect.EncodeGeminiRequest(gemReq)
+	if err != nil {
+		t.Fatalf("EncodeGeminiRequest: %v", err)
+	}
+	for _, want := range []string{`"topK":24`, `"presencePenalty":0.4`, `"frequencyPenalty":0.25`, `"seed":7`} {
+		if !strings.Contains(string(gemEnc), want) {
+			t.Fatalf("missing %s in %s", want, string(gemEnc))
+		}
+	}
+	gemMin, err := dialect.EncodeGeminiRequest(&ir.Request{
+		Model:    "gemini-2.5",
+		Messages: []ir.Message{{Role: "user", Content: []ir.ContentBlock{{Type: "text", Text: "hi"}}}},
+	})
+	if err != nil || strings.Contains(string(gemMin), `"generationConfig"`) {
+		t.Fatalf("expected gemini generationConfig omitted: %s err=%v", string(gemMin), err)
+	}
+}
