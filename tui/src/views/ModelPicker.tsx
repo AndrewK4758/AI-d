@@ -1,7 +1,7 @@
 import { Box, Text, useInput } from "ink";
 import React, { useEffect, useState } from "react";
 import type { ProxyModelInfo } from "../client/uds-client.js";
-import { Badge, Divider, formatCtx, padCol, palette } from "./theme.js";
+import { Badge, Divider, formatCtx, padCol, useTheme } from "./theme.js";
 
 export interface ModelPickerProps {
   models: ProxyModelInfo[];
@@ -30,6 +30,7 @@ export function ModelPicker({
   onRefresh,
   onClose,
 }: ModelPickerProps): React.ReactElement {
+  const th = useTheme();
   const entries: PickerEntry[] = [
     { id: "", label: "default (config route)" },
     ...models.map((m) => ({
@@ -80,15 +81,15 @@ export function ModelPicker({
     <Box
       flexDirection="column"
       borderStyle="round"
-      borderColor={palette.accent}
+      borderColor={th.gold}
       paddingX={2}
       paddingY={1}
     >
       <Box justifyContent="space-between">
-        <Text bold color={palette.accent}>
+        <Text bold color={th.gold}>
           ⚡ Select Model
         </Text>
-        <Text color={palette.muted}>
+        <Text color={th.muted}>
           {models.length} discovered on proxy
         </Text>
       </Box>
@@ -99,38 +100,38 @@ export function ModelPicker({
           const selected = idx === selectedIdx;
           const isCurrent = entry.id === activeModel;
           const dot = entry.id === "" ? "◆" : entry.loaded ? "●" : "○";
-          const dotColor = entry.id === "" ? palette.accent : entry.loaded ? palette.emerald : palette.muted;
+          const dotColor = entry.id === "" ? th.gold : entry.loaded ? th.emerald : th.muted;
           const ctx = formatCtx(entry.contextWindow);
           return (
             <Box key={entry.id || "__default__"} gap={1}>
-              <Text color={selected ? palette.accent : palette.muted} bold={selected}>
+              <Text color={selected ? th.gold : th.muted} bold={selected}>
                 {selected ? "▸" : " "}
               </Text>
               <Text color={dotColor}>{dot}</Text>
               <Text
-                color={selected ? palette.text : palette.subtext}
-                backgroundColor={selected ? palette.activeBg : undefined}
+                color={selected ? th.text : th.subtext}
+                backgroundColor={selected ? th.activeBg : undefined}
                 bold={selected || isCurrent}
               >
                 {padCol(entry.label, 24)}
               </Text>
-              {ctx ? <Badge label={ctx} color={palette.accent} bg={palette.pillBg} /> : <Text>{"      "}</Text>}
-              {entry.tools && <Badge label="tools" color={palette.emerald} bg={palette.pillBg} />}
-              {entry.vision && <Badge label="vision" color={palette.violet} bg={palette.pillBg} />}
-              {entry.embedding && <Badge label="embed" color={palette.amber} bg={palette.pillBg} />}
-              {isCurrent && <Text color={palette.emerald} bold>✓ active</Text>}
+              {ctx ? <Badge label={ctx} color={th.accent} bg={th.pillBg} /> : <Text>{"      "}</Text>}
+              {entry.tools && <Badge label="tools" color={th.emerald} bg={th.pillBg} />}
+              {entry.vision && <Badge label="vision" color={th.teal} bg={th.pillBg} />}
+              {entry.embedding && <Badge label="embed" color={th.amber} bg={th.pillBg} />}
+              {isCurrent && <Text color={th.emerald} bold>✓ active</Text>}
             </Box>
           );
         })}
         {models.length === 0 && (
-          <Text color={palette.amber}>
+          <Text color={th.amber}>
             No live models returned from proxy yet. Press [r] to retry or type /model &lt;name&gt;.
           </Text>
         )}
       </Box>
 
       <Box marginTop={1}>
-        <Text color={palette.muted}>
+        <Text color={th.muted}>
           [↑/↓ or j/k] move  [Enter] select  [r] refresh /v1/models  [Esc] close
         </Text>
       </Box>

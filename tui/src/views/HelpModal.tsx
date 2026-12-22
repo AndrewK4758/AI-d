@@ -1,6 +1,6 @@
 import { Box, Text, useInput } from "ink";
 import React from "react";
-import { Divider, padCol, palette } from "./theme.js";
+import { Divider, padCol, useTheme } from "./theme.js";
 
 export interface HelpModalProps {
   proxyListen: string;
@@ -9,29 +9,33 @@ export interface HelpModalProps {
 }
 
 const KEYBINDS: Array<[string, string]> = [
-  ["Tab / Shift+Tab", "Cycle Agent, Proxy, and Eval views"],
-  ["1 / 2 / 3", "Jump to view (nav mode or Proxy/Eval tabs)"],
-  ["Ctrl+M", "Open live llama-swap Model Picker"],
+  ["Ctrl+P", "Pane/Tab leader (ghostty-union splits & tabs)"],
+  ["Tab / Shift+Tab", "Cycle tabs (when not autocompleting)"],
+  ["Shift+Tab (Agent)", "Cycle autonomy: strict / auto-edit / plan"],
+  ["Ctrl+G (Running)", "Cycle Enter mode: QUEUE / STEER / INTERRUPT"],
+  ["Ctrl+S (Running)", "Send draft immediately as inject steer"],
+  ["Ctrl+K", "Pop latest queued prompt back to composer"],
+  ["Ctrl+O", "Toggle compact vs verbose tool timeline"],
   ["Ctrl+T", "Toggle collapsible Thinking block"],
-  ["Ctrl+N", "Start a fresh Agent session"],
-  ["↑ / ↓ (in prompt)", "Browse submitted prompt history"],
-  ["← / → / Ctrl+A/E", "Move cursor inside prompt"],
-  ["Ctrl+U / Ctrl+W", "Clear prompt line / delete previous word"],
+  ["Ctrl+M", "Open live llama-swap Model Picker"],
+  ["Ctrl+N", "Start a fresh session in active pane"],
+  ["Esc", "Cancel active run, or blur prompt to nav"],
   ["PgUp / PgDn", "Scroll transcript history"],
-  ["Esc", "Cancel active run, or blur prompt to nav mode"],
-  ["Ctrl+C", "Clear draft, cancel active run, or detach"],
-  ["?", "Toggle this help overlay"],
 ];
 
 const COMMANDS: Array<[string, string]> = [
-  ["/model <name>", "Switch active model (or /model default)"],
-  ["/models", "Open live Model Picker overlay"],
-  ["/new", "Start a fresh session"],
-  ["/clear", "Clear visible transcript"],
-  ["/proxy", "Switch to Proxy Inspector tab"],
-  ["/eval", "Switch to Eval Runner tab"],
-  ["/help", "Open this help overlay"],
-  ["/quit", "Detach TUI (daemon keeps running)"],
+  ["/steer <msg>", "Inject steering update into active run"],
+  ["/now <msg>", "Interrupt current turn & redirect run"],
+  ["/queue <msg>", "Explicitly enqueue follow-up run"],
+  ["/pop", "Pop latest queued prompt into composer"],
+  ["/clearqueue", "Clear all queued runs for this session"],
+  ["/mode <prof>", "strict | auto-edit | plan"],
+  ["/split <r|d>", "Split pane right or down"],
+  ["/pane <cmd>", "zoom | close | swap | rotate | equal | detach"],
+  ["/tab <cmd>", "new | dup | close | rename <name>"],
+  ["/layout <cmd>", "save | single | cockpit | dual | trio"],
+  ["/theme <id>", "solar-forge | ollie"],
+  ["/model <name>", "Switch model (/models opens picker)"],
 ];
 
 export function HelpModal({
@@ -39,6 +43,8 @@ export function HelpModal({
   isActive,
   onClose,
 }: HelpModalProps): React.ReactElement {
+  const th = useTheme();
+
   useInput(
     (input, key) => {
       if (!isActive) return;
@@ -53,46 +59,51 @@ export function HelpModal({
     <Box
       flexDirection="column"
       borderStyle="round"
-      borderColor={palette.accent}
+      borderColor={th.gold}
       paddingX={2}
       paddingY={1}
     >
-      <Box justifyContent="space-between">
-        <Text bold color={palette.accent}>
-          ? Keyboard Shortcuts &amp; Commands
+      <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
+        <Text bold color={th.gold}>
+          ? Shortcuts, Queue/Steer &amp; Pane Controls
         </Text>
-        <Text color={palette.muted}>Proxy: http://{proxyListen}</Text>
+        <Text color={th.muted}>Proxy: http://{proxyListen}</Text>
       </Box>
-      <Divider width={68} />
+      <Divider width={76} />
 
-      <Box marginTop={1} gap={3}>
+      <Box marginTop={1} gap={3} flexWrap="wrap">
         <Box flexDirection="column">
-          <Text bold color={palette.text}>
-            Navigation &amp; Agent
+          <Text bold color={th.text}>
+            Agent, Queue &amp; Steering
           </Text>
           {KEYBINDS.map(([k, desc]) => (
             <Text key={k}>
-              <Text color={palette.accent}>{padCol(k, 19)}</Text>
-              <Text color={palette.subtext}>{desc}</Text>
+              <Text color={th.gold}>{padCol(k, 19)}</Text>
+              <Text color={th.subtext}>{desc}</Text>
             </Text>
           ))}
         </Box>
 
         <Box flexDirection="column">
-          <Text bold color={palette.text}>
+          <Text bold color={th.text}>
             Slash Commands
           </Text>
           {COMMANDS.map(([cmd, desc]) => (
             <Text key={cmd}>
-              <Text color={palette.emerald}>{padCol(cmd, 15)}</Text>
-              <Text color={palette.subtext}>{desc}</Text>
+              <Text color={th.emerald}>{padCol(cmd, 15)}</Text>
+              <Text color={th.subtext}>{desc}</Text>
             </Text>
           ))}
         </Box>
       </Box>
 
       <Box marginTop={1}>
-        <Text color={palette.muted}>Press [Esc], [Enter], [?], or [q] to close</Text>
+        <Text color={th.muted}>
+          Leader (Ctrl+P): <Text color={th.gold}>|/-</Text> split  <Text color={th.gold}>hjkl</Text> focus  <Text color={th.gold}>HJKL</Text> resize  <Text color={th.gold}>s/r/=/z/d/x</Text> layout  <Text color={th.accent}>t/D/[/]/1-9</Text> tabs  <Text color={th.teal}>v/c</Text> view  <Text color={th.emerald}>w</Text> save  <Text color={th.amber}>T</Text> theme
+        </Text>
+      </Box>
+      <Box marginTop={1}>
+        <Text color={th.muted}>Press [Esc], [Enter], [?], or [q] to close</Text>
       </Box>
     </Box>
   );

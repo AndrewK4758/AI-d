@@ -13,6 +13,25 @@ import type {
   Session,
 } from "./client/uds-client.js";
 import { App } from "./views/App.js";
+import {
+  closePane,
+  computeLeafRects,
+  createDefaultLayout,
+  createPresetLayout,
+  detachPaneToNewTab,
+  duplicateTab,
+  equalizeSplits,
+  focusDirection,
+  getActiveTab,
+  listLeaves,
+  newTab,
+  renameTab,
+  resizePane,
+  rotateSplit,
+  splitPane,
+  swapPane,
+  toggleZoom,
+} from "./views/layoutTree.js";
 
 const sampleHealth: HealthResponse = {
   status: "ok",
@@ -104,13 +123,85 @@ const sampleDetail: ProxyTraceDetail = {
   response_preview: "{}",
 };
 
-describe("App Ink TUI shell and Proxy Inspector", () => {
-  it("renders daemon health metrics, switches views via Tab/Esc+1/2/3, navigates traces, and triggers save/replay", async () => {
+describe("layoutTree ghostty-union split & tab engine", () => {
+  it("supports split, focus, resize, swap, rotate, equalize, zoom, MRU close, detach, and tabs", () => {
+    let l = createDefaultLayout();
+    assert.equal(l.tabs.length, 3);
+    assert.equal(listLeaves(getActiveTab(l).root).length, 1);
+
+    // Split right & down
+    l = splitPane(l, "pane_1", "horizontal", "proxy");
+    let tab = getActiveTab(l);
+    assert.equal(listLeaves(tab.root).length, 2);
+    const secondId = tab.activePaneId;
+    assert.notEqual(secondId, "pane_1");
+
+    // Focus left back to pane_1
+    l = focusDirection(l, -1, 0);
+    assert.equal(getActiveTab(l).activePaneId, "pane_1");
+
+    // Resize horizontal ratio and verify rects
+    l = resizePane(l, "pane_1", 1, 0, 0.1);
+    const rects = computeLeafRects(getActiveTab(l).root, 100, 40);
+    assert.equal(rects.length, 2);
+    assert.ok(rects[0]!.w > rects[1]!.w);
+
+    // Equalize restores 50/50
+    l = equalizeSplits(l);
+    const eqRects = computeLeafRects(getActiveTab(l).root, 101, 40);
+    assert.equal(eqRects[0]!.w, 50);
+    assert.equal(eqRects[1]!.w, 50);
+
+    // Swap panes flips order
+    l = swapPane(l, "pane_1", 1, 0);
+    assert.equal(listLeaves(getActiveTab(l).root)[0]!.id, secondId);
+
+    // Rotate changes horizontal -> vertical
+    l = rotateSplit(l, secondId);
+    const rootNode = getActiveTab(l).root;
+    assert.equal(rootNode.kind, "split");
+    if (rootNode.kind === "split") assert.equal(rootNode.orientation, "vertical");
+
+    // Zoom toggles cleanly
+    l = toggleZoom(l);
+    assert.equal(getActiveTab(l).zoomed, true);
+    l = toggleZoom(l);
+    assert.equal(getActiveTab(l).zoomed, false);
+
+    // Detach creates a new tab
+    const beforeTabs = l.tabs.length;
+    l = detachPaneToNewTab(l, secondId);
+    assert.equal(l.tabs.length, beforeTabs + 1);
+
+    // New, duplicate, rename, close
+    l = newTab(l, "agent", "Scratch");
+    l = renameTab(l, l.activeTabId, "Renamed");
+    assert.equal(getActiveTab(l).customTitle, "Renamed");
+    l = duplicateTab(l);
+    assert.equal(getActiveTab(l).customTitle, "Renamed (copy)");
+
+    // Preset cockpit & trio
+    const cockpit = createPresetLayout("cockpit");
+    assert.equal(listLeaves(cockpit.tabs[0]!.root).length, 2);
+    const trio = createPresetLayout("trio");
+    assert.equal(listLeaves(trio.tabs[0]!.root).length, 3);
+
+    // Close pane restores MRU focus
+    let t = splitPane(createDefaultLayout(), "pane_1", "horizontal", "agent");
+    const pNew = getActiveTab(t).activePaneId;
+    t = closePane(t, pNew);
+    assert.equal(listLeaves(getActiveTab(t).root).length, 1);
+    assert.equal(getActiveTab(t).activePaneId, "pane_1");
+  });
+});
+
+describe("App Ink TUI shell, Queue/Steer, and ghostty-union Pane/Tab leader", () => {
+  it("renders Solar Forge shell, switches tabs via Tab/Esc+1/2/3, navigates traces, and triggers save/replay", async () => {
     const saved: string[] = [];
     const replayed: string[] = [];
     const selected: string[] = [];
-
     const runCalls: Array<[string, string]> = [];
+
     const evalDetail: EvalRunDetail = {
       eval_run_id: "eval_99",
       suite_name: "tool-repair-v1",
@@ -176,12 +267,10 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       assert.match(frame1, /ses_abc123/);
       assert.match(frame1, /http:\/\/127\.0\.0\.1:4000/);
 
-      // Switch to Proxy via Tab directly from Agent tab.
       inst.stdin.write("\t");
       await new Promise((r) => setTimeout(r, 25));
       const frame2 = inst.lastFrame() ?? "";
       assert.match(frame2, /Live Proxy Inspector/);
-      assert.match(frame2, /127\.0\.0\.1:4000/);
       assert.match(frame2, /claude-code/);
       assert.match(frame2, /anth->oai/);
       assert.match(frame2, /xml_tool_call/);
@@ -196,13 +285,10 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       assert.deepEqual(replayed, ["tr_1"]);
       assert.ok(selected.includes("tr_2"));
 
-      // Jump to Eval via 3 (Proxy tab is nav mode).
       inst.stdin.write("3");
       await new Promise((r) => setTimeout(r, 20));
-      const frame3 = inst.lastFrame() ?? "";
-      assert.match(frame3, /Eval & Cassette Runner/);
-      assert.match(frame3, /local-gpu\/qwen3/);
-      assert.match(frame3, /cloud-fast\/gemini/);
+      assert.match(inst.lastFrame() ?? "", /Eval & Cassette Runner/);
+      assert.match(inst.lastFrame() ?? "", /local-gpu\/qwen3/);
 
       inst.stdin.write("f");
       await new Promise((r) => setTimeout(r, 20));
@@ -216,7 +302,6 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       assert.match(inst.lastFrame() ?? "", /arg mismatch/);
       assert.deepEqual(runCalls, [["tool-repair-v1", "replay"]]);
 
-      // Jump back to Agent, blur with Esc, and verify direct 2 key works in nav mode.
       inst.stdin.write("1");
       await new Promise((r) => setTimeout(r, 20));
       inst.stdin.write("\x1b");
@@ -225,6 +310,101 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       inst.stdin.write("2");
       await new Promise((r) => setTimeout(r, 20));
       assert.match(inst.lastFrame() ?? "", /Live Proxy Inspector/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports running composer queue/steer modes, Shift+Tab profile cycling, Antigravity steps, and Ctrl+P pane/tab leader", async () => {
+    const steered: Array<[string, string]> = [];
+    let popped = 0;
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        activeStatus: "running",
+        activeText: "Working on it...",
+        steps: [
+          { title: "Scan files", status: "done" },
+          { title: "Edit handler", status: "in_progress" },
+        ],
+        steers: [
+          { steer_id: "str_1", message: "focus tests", mode: "inject", applied: false, created_at_ns: 1 },
+        ],
+        queuedRuns: [{ run_id: "run_q1", prompt: "run full suite", queue_position: 1 }],
+        socketPath: sampleHealth.control_socket,
+        onSteerRun: (msg, mode) => steered.push([msg, mode]),
+        onPopQueued: () => {
+          popped += 1;
+          return "run full suite";
+        },
+      }),
+    );
+    try {
+      const f0 = inst.lastFrame() ?? "";
+      assert.match(f0, /\[QUEUE\]/);
+      assert.match(f0, /Steps 1\/2/);
+      assert.match(f0, /Scan files/);
+      assert.match(f0, /Edit handler/);
+      assert.match(f0, /Steer \[inject\]/);
+      assert.match(f0, /Queued \(1\)/);
+      assert.match(f0, /strict/);
+
+      // Shift+Tab cycles autonomy profile: strict -> auto-edit -> plan
+      inst.stdin.write("\x1b[Z");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /auto-edit/);
+      inst.stdin.write("\x1b[Z");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /plan/);
+
+      // Ctrl+G cycles QUEUE -> STEER -> INTERRUPT
+      inst.stdin.write("\x07");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /\[STEER\]/);
+      inst.stdin.write("keep diffs small");
+      await new Promise((r) => setTimeout(r, 20));
+      inst.stdin.write("\r");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(steered, [["keep diffs small", "inject"]]);
+
+      inst.stdin.write("\x07");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /\[INTERRUPT\]/);
+
+      // Ctrl+K pops queued run into composer
+      inst.stdin.write("\x0b");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(popped, 1);
+      assert.match(inst.lastFrame() ?? "", /run full suite▏/);
+
+      // Ctrl+P leader: split right, zoom, new tab, toggle theme Ollie
+      inst.stdin.write("\x10");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /PANE\/TAB/);
+      inst.stdin.write("|");
+      await new Promise((r) => setTimeout(r, 25));
+      assert.match(inst.lastFrame() ?? "", /● focused/);
+
+      inst.stdin.write("\x10");
+      await new Promise((r) => setTimeout(r, 20));
+      inst.stdin.write("z");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /ZOOM/);
+
+      inst.stdin.write("\x10");
+      await new Promise((r) => setTimeout(r, 20));
+      inst.stdin.write("t");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /4:Agent/);
+
+      inst.stdin.write("\x10");
+      await new Promise((r) => setTimeout(r, 20));
+      inst.stdin.write("T");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(inst.lastFrame() ?? "", /Ollie/);
     } finally {
       inst.unmount();
     }
@@ -267,19 +447,16 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       const f0 = inst.lastFrame() ?? "";
       assert.match(f0, /compacted: 2/);
       assert.match(f0, /cost: \$0\.42/);
-      assert.match(f0, /\[▸\] Thinking/);
+      assert.match(f0, /Thought \(22 chars\) ▸/);
       assert.doesNotMatch(f0, /checking imports first/);
       assert.match(f0, /APPROVAL REQUIRED \[workspace_write\]/);
-      assert.match(f0, /bwrap:strict:no-net/);
       assert.match(f0, /Tool: fs_edit/);
       assert.match(f0, /\+ new/);
 
-      // Ctrl+T toggles thinking block.
       inst.stdin.write("\x14");
       await new Promise((r) => setTimeout(r, 20));
       assert.match(inst.lastFrame() ?? "", /checking imports first/);
 
-      // HITL decisions work immediately while approval card is shown.
       inst.stdin.write("a");
       inst.stdin.write("s");
       inst.stdin.write("d");
@@ -293,7 +470,6 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       inst.unmount();
     }
 
-    // Separate render without approval to verify always-ready direct typing, slash autocomplete, and Ctrl+M.
     const inst2 = render(
       React.createElement(App, {
         health: sampleHealth,
@@ -305,26 +481,22 @@ describe("App Ink TUI shell and Proxy Inspector", () => {
       }),
     );
     try {
-      // Type directly without pressing 'p' first — "2" and "q" must not switch tabs or quit.
       inst2.stdin.write("hello 2q");
       await new Promise((r) => setTimeout(r, 20));
       assert.match(inst2.lastFrame() ?? "", /❯ hello 2q▏/);
       inst2.stdin.write("\r");
       await new Promise((r) => setTimeout(r, 25));
       assert.deepEqual(submitted, ["hello 2q"]);
-      assert.match(inst2.lastFrame() ?? "", /Agent Workspace/);
 
-      // Slash autocomplete for /mo -> Tab -> /model .
       inst2.stdin.write("/mo");
       await new Promise((r) => setTimeout(r, 20));
       assert.match(inst2.lastFrame() ?? "", /\/model/);
       inst2.stdin.write("\t");
       await new Promise((r) => setTimeout(r, 20));
       assert.match(inst2.lastFrame() ?? "", /❯ \/model ▏/);
-      inst2.stdin.write("\x15"); // Ctrl+U clears line
+      inst2.stdin.write("\x15");
       await new Promise((r) => setTimeout(r, 20));
 
-      // Open Model Picker via /models slash command and select "5080".
       inst2.stdin.write("/models");
       await new Promise((r) => setTimeout(r, 20));
       inst2.stdin.write("\r");

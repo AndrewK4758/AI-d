@@ -34,6 +34,12 @@ export type EvalCaseResult = components["schemas"]["EvalCaseResult"];
 export type EvalRunSummary = components["schemas"]["EvalRunSummary"];
 export type EvalRunListResponse = components["schemas"]["EvalRunListResponse"];
 export type EvalRunDetail = components["schemas"]["EvalRunDetail"];
+export type StepItem = components["schemas"]["StepItem"];
+export type SteerRecord = components["schemas"]["SteerRecord"];
+export type SteerRunRequest = components["schemas"]["SteerRunRequest"];
+export type SteerRunResponse = components["schemas"]["SteerRunResponse"];
+export type SessionQueueResponse = components["schemas"]["SessionQueueResponse"];
+export type ClearQueueResponse = components["schemas"]["ClearQueueResponse"];
 
 export interface ProxyModelInfo {
   id: string;
@@ -343,6 +349,54 @@ export async function cancelRun(socketPath: string, runId: string): Promise<RunS
   );
   if (status !== 200) {
     throw new Error(`POST /v1/runs/${runId}/cancel returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function steerRun(
+  socketPath: string,
+  runId: string,
+  message: string,
+  mode: "inject" | "interrupt" = "inject",
+): Promise<SteerRunResponse> {
+  const { status, data } = await unixRequest<SteerRunResponse>(
+    socketPath,
+    "POST",
+    `/v1/runs/${encodeURIComponent(runId)}/steer`,
+    { message, mode },
+  );
+  if (status !== 200) {
+    throw new Error(`POST /v1/runs/${runId}/steer returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function getSessionQueue(
+  socketPath: string,
+  sessionId: string,
+): Promise<SessionQueueResponse> {
+  const { status, data } = await unixRequest<SessionQueueResponse>(
+    socketPath,
+    "GET",
+    `/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/sessions/${sessionId}/queue returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function clearSessionQueue(
+  socketPath: string,
+  sessionId: string,
+): Promise<ClearQueueResponse> {
+  const { status, data } = await unixRequest<ClearQueueResponse>(
+    socketPath,
+    "DELETE",
+    `/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
+  );
+  if (status !== 200) {
+    throw new Error(`DELETE /v1/sessions/${sessionId}/queue returned HTTP ${status}`);
   }
   return data;
 }
