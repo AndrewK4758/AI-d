@@ -210,6 +210,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/runs/{run_id}/steer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Steer an active managed run via cooperative injection or turn interrupt */
+        post: operations["steerRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{session_id}/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get active run ID and queued follow-up runs for a session */
+        get: operations["getSessionQueue"];
+        put?: never;
+        post?: never;
+        /** Cancel and clear all queued follow-up runs for a session */
+        delete: operations["clearSessionQueue"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{session_id}/fork": {
         parameters: {
             query?: never;
@@ -510,23 +545,72 @@ export interface components {
             run_id: string;
             session_id: string;
             /** @enum {string} */
-            status: "running" | "waiting_approval" | "completed" | "failed" | "cancelled";
+            status: "queued" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled";
+            /** Format: int64 */
+            queue_position?: number;
+            policy_profile?: string;
             model: string;
             /** Format: int64 */
             created_at_ns: number;
             /** Format: int64 */
             finished_at_ns?: number;
         };
+        StepItem: {
+            title: string;
+            /** @enum {string} */
+            status: "pending" | "in_progress" | "done" | "skipped" | "failed";
+        };
+        SteerRecord: {
+            steer_id: string;
+            message: string;
+            /** @enum {string} */
+            mode: "inject" | "interrupt";
+            applied: boolean;
+            /** Format: int64 */
+            created_at_ns: number;
+        };
+        SteerRunRequest: {
+            message: string;
+            /** @enum {string} */
+            mode?: "inject" | "interrupt";
+        };
+        SteerRunResponse: {
+            steer_id: string;
+            run_id: string;
+            session_id: string;
+            /** @enum {string} */
+            mode: "inject" | "interrupt";
+            applied: boolean;
+            /** Format: int64 */
+            pending_count: number;
+            /** Format: int64 */
+            created_at_ns: number;
+        };
+        SessionQueueResponse: {
+            session_id: string;
+            active_run_id?: string;
+            queued: components["schemas"]["RunSummary"][];
+        };
+        ClearQueueResponse: {
+            session_id: string;
+            /** Format: int64 */
+            cleared_count: number;
+        };
         RunDetail: {
             run_id: string;
             session_id: string;
             /** @enum {string} */
-            status: "running" | "waiting_approval" | "completed" | "failed" | "cancelled";
+            status: "queued" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled";
+            /** Format: int64 */
+            queue_position?: number;
+            policy_profile?: string;
             model: string;
             prompt: string;
             response_text: string;
             thinking_text: string;
             error?: string;
+            steps?: components["schemas"]["StepItem"][];
+            steers?: components["schemas"]["SteerRecord"][];
             /** Format: int64 */
             created_at_ns: number;
             /** Format: int64 */
@@ -1090,6 +1174,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    steerRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SteerRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Steering message accepted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SteerRunResponse"];
+                };
+            };
+            /** @description Invalid steering request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Run is no longer active */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getSessionQueue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Session run queue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionQueueResponse"];
+                };
+            };
+        };
+    };
+    clearSessionQueue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cleared queued runs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClearQueueResponse"];
                 };
             };
         };

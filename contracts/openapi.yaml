@@ -333,6 +333,80 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /v1/runs/{run_id}/steer:
+    post:
+      operationId: steerRun
+      summary: Steer an active managed run via cooperative injection or turn interrupt
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SteerRunRequest"
+      responses:
+        "200":
+          description: Steering message accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SteerRunResponse"
+        "400":
+          description: Invalid steering request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Run not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Run is no longer active
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/sessions/{session_id}/queue:
+    get:
+      operationId: getSessionQueue
+      summary: Get active run ID and queued follow-up runs for a session
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Session run queue
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionQueueResponse"
+    delete:
+      operationId: clearSessionQueue
+      summary: Cancel and clear all queued follow-up runs for a session
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cleared queued runs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClearQueueResponse"
   /v1/sessions/{session_id}/fork:
     post:
       operationId: forkSession
@@ -976,13 +1050,125 @@ components:
           type: string
         status:
           type: string
-          enum: ["running", "waiting_approval", "completed", "failed", "cancelled"]
+          enum: ["queued", "running", "waiting_approval", "completed", "failed", "cancelled"]
+        queue_position:
+          type: integer
+          format: int64
+        policy_profile:
+          type: string
         model:
           type: string
         created_at_ns:
           type: integer
           format: int64
         finished_at_ns:
+          type: integer
+          format: int64
+
+    StepItem:
+      type: object
+      additionalProperties: false
+      required:
+        - title
+        - status
+      properties:
+        title:
+          type: string
+        status:
+          type: string
+          enum: ["pending", "in_progress", "done", "skipped", "failed"]
+
+    SteerRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - steer_id
+        - message
+        - mode
+        - applied
+        - created_at_ns
+      properties:
+        steer_id:
+          type: string
+        message:
+          type: string
+        mode:
+          type: string
+          enum: ["inject", "interrupt"]
+        applied:
+          type: boolean
+        created_at_ns:
+          type: integer
+          format: int64
+
+    SteerRunRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - message
+      properties:
+        message:
+          type: string
+        mode:
+          type: string
+          enum: ["inject", "interrupt"]
+
+    SteerRunResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - steer_id
+        - run_id
+        - session_id
+        - mode
+        - applied
+        - pending_count
+        - created_at_ns
+      properties:
+        steer_id:
+          type: string
+        run_id:
+          type: string
+        session_id:
+          type: string
+        mode:
+          type: string
+          enum: ["inject", "interrupt"]
+        applied:
+          type: boolean
+        pending_count:
+          type: integer
+          format: int64
+        created_at_ns:
+          type: integer
+          format: int64
+
+    SessionQueueResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - queued
+      properties:
+        session_id:
+          type: string
+        active_run_id:
+          type: string
+        queued:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunSummary"
+
+    ClearQueueResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - cleared_count
+      properties:
+        session_id:
+          type: string
+        cleared_count:
           type: integer
           format: int64
 
@@ -1005,7 +1191,12 @@ components:
           type: string
         status:
           type: string
-          enum: ["running", "waiting_approval", "completed", "failed", "cancelled"]
+          enum: ["queued", "running", "waiting_approval", "completed", "failed", "cancelled"]
+        queue_position:
+          type: integer
+          format: int64
+        policy_profile:
+          type: string
         model:
           type: string
         prompt:
@@ -1016,6 +1207,14 @@ components:
           type: string
         error:
           type: string
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/StepItem"
+        steers:
+          type: array
+          items:
+            $ref: "#/components/schemas/SteerRecord"
         created_at_ns:
           type: integer
           format: int64

@@ -135,6 +135,20 @@ type MemorySearchResult struct {
 	Matches []string `json:"matches"`
 }
 
+type StepItem struct {
+	Title  string `json:"title"`
+	Status string `json:"status"`
+}
+
+type UpdateStepsArgs struct {
+	Steps []StepItem `json:"steps"`
+}
+
+type UpdateStepsResult struct {
+	Count  int    `json:"count"`
+	Status string `json:"status"`
+}
+
 type PackOptions struct {
 	WorkspaceRoot   string
 	Sandbox         sandbox.Driver
@@ -144,6 +158,7 @@ type PackOptions struct {
 	AppName         string
 	UserID          string
 	SessionID       string
+	OnStepsUpdated  func(steps []StepItem)
 }
 
 // BuildWorkspaceTools constructs the M2 native tool pack confined to WorkspaceRoot.
@@ -411,5 +426,40 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 		}
 		out = append(out, memTool)
 	}
+	stepsTool, err := functiontool.New(functiontool.Config{
+		Name:        "update_steps",
+		Description: "Publish a concise live progress checklist (up to 12 steps) with status pending, in_progress, done, skipped, or failed.",
+	}, func(_ agent.Context, args UpdateStepsArgs) (UpdateStepsResult, error) {
+		valid := map[string]bool{
+			"pending":     true,
+			"in_progress": true,
+			"done":        true,
+			"skipped":     true,
+			"failed":      true,
+		}
+		if len(args.Steps) > 12 {
+			return UpdateStepsResult{}, errors.New("update_steps accepts at most 12 steps")
+		}
+		cleaned := make([]StepItem, 0, len(args.Steps))
+		for _, st := range args.Steps {
+			title := strings.TrimSpace(st.Title)
+			status := strings.TrimSpace(strings.ToLower(st.Status))
+			if title == "" {
+				return UpdateStepsResult{}, errors.New("step title cannot be empty")
+			}
+			if !valid[status] {
+				return UpdateStepsResult{}, fmt.Errorf("invalid step status %q", st.Status)
+			}
+			cleaned = append(cleaned, StepItem{Title: title, Status: status})
+		}
+		if opts.OnStepsUpdated != nil {
+			opts.OnStepsUpdated(cleaned)
+		}
+		return UpdateStepsResult{Count: len(cleaned), Status: "ok"}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, stepsTool)
 	return out, nil
 }

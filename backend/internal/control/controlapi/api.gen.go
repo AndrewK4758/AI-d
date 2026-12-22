@@ -243,6 +243,7 @@ const (
 	RunDetailStatusCancelled       RunDetailStatus = "cancelled"
 	RunDetailStatusCompleted       RunDetailStatus = "completed"
 	RunDetailStatusFailed          RunDetailStatus = "failed"
+	RunDetailStatusQueued          RunDetailStatus = "queued"
 	RunDetailStatusRunning         RunDetailStatus = "running"
 	RunDetailStatusWaitingApproval RunDetailStatus = "waiting_approval"
 )
@@ -255,6 +256,8 @@ func (e RunDetailStatus) Valid() bool {
 	case RunDetailStatusCompleted:
 		return true
 	case RunDetailStatusFailed:
+		return true
+	case RunDetailStatusQueued:
 		return true
 	case RunDetailStatusRunning:
 		return true
@@ -288,6 +291,7 @@ const (
 	RunSummaryStatusCancelled       RunSummaryStatus = "cancelled"
 	RunSummaryStatusCompleted       RunSummaryStatus = "completed"
 	RunSummaryStatusFailed          RunSummaryStatus = "failed"
+	RunSummaryStatusQueued          RunSummaryStatus = "queued"
 	RunSummaryStatusRunning         RunSummaryStatus = "running"
 	RunSummaryStatusWaitingApproval RunSummaryStatus = "waiting_approval"
 )
@@ -301,9 +305,92 @@ func (e RunSummaryStatus) Valid() bool {
 		return true
 	case RunSummaryStatusFailed:
 		return true
+	case RunSummaryStatusQueued:
+		return true
 	case RunSummaryStatusRunning:
 		return true
 	case RunSummaryStatusWaitingApproval:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SteerRecordMode.
+const (
+	SteerRecordModeInject    SteerRecordMode = "inject"
+	SteerRecordModeInterrupt SteerRecordMode = "interrupt"
+)
+
+// Valid indicates whether the value is a known member of the SteerRecordMode enum.
+func (e SteerRecordMode) Valid() bool {
+	switch e {
+	case SteerRecordModeInject:
+		return true
+	case SteerRecordModeInterrupt:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SteerRunRequestMode.
+const (
+	SteerRunRequestModeInject    SteerRunRequestMode = "inject"
+	SteerRunRequestModeInterrupt SteerRunRequestMode = "interrupt"
+)
+
+// Valid indicates whether the value is a known member of the SteerRunRequestMode enum.
+func (e SteerRunRequestMode) Valid() bool {
+	switch e {
+	case SteerRunRequestModeInject:
+		return true
+	case SteerRunRequestModeInterrupt:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SteerRunResponseMode.
+const (
+	SteerRunResponseModeInject    SteerRunResponseMode = "inject"
+	SteerRunResponseModeInterrupt SteerRunResponseMode = "interrupt"
+)
+
+// Valid indicates whether the value is a known member of the SteerRunResponseMode enum.
+func (e SteerRunResponseMode) Valid() bool {
+	switch e {
+	case SteerRunResponseModeInject:
+		return true
+	case SteerRunResponseModeInterrupt:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for StepItemStatus.
+const (
+	StepItemStatusDone       StepItemStatus = "done"
+	StepItemStatusFailed     StepItemStatus = "failed"
+	StepItemStatusInProgress StepItemStatus = "in_progress"
+	StepItemStatusPending    StepItemStatus = "pending"
+	StepItemStatusSkipped    StepItemStatus = "skipped"
+)
+
+// Valid indicates whether the value is a known member of the StepItemStatus enum.
+func (e StepItemStatus) Valid() bool {
+	switch e {
+	case StepItemStatusDone:
+		return true
+	case StepItemStatusFailed:
+		return true
+	case StepItemStatusInProgress:
+		return true
+	case StepItemStatusPending:
+		return true
+	case StepItemStatusSkipped:
 		return true
 	default:
 		return false
@@ -404,6 +491,12 @@ type CassetteSummary struct {
 	PrefixHash     string `json:"prefix_hash"`
 	RecordedAt     string `json:"recorded_at"`
 	RedactionCount int64  `json:"redaction_count"`
+}
+
+// ClearQueueResponse defines model for ClearQueueResponse.
+type ClearQueueResponse struct {
+	ClearedCount int64  `json:"cleared_count"`
+	SessionId    string `json:"session_id"`
 }
 
 // CreateSessionRequest defines model for CreateSessionRequest.
@@ -600,16 +693,20 @@ type ReplayResultMode string
 
 // RunDetail defines model for RunDetail.
 type RunDetail struct {
-	CreatedAtNs  int64           `json:"created_at_ns"`
-	Error        *string         `json:"error,omitempty"`
-	FinishedAtNs *int64          `json:"finished_at_ns,omitempty"`
-	Model        string          `json:"model"`
-	Prompt       string          `json:"prompt"`
-	ResponseText string          `json:"response_text"`
-	RunId        string          `json:"run_id"`
-	SessionId    string          `json:"session_id"`
-	Status       RunDetailStatus `json:"status"`
-	ThinkingText string          `json:"thinking_text"`
+	CreatedAtNs   int64           `json:"created_at_ns"`
+	Error         *string         `json:"error,omitempty"`
+	FinishedAtNs  *int64          `json:"finished_at_ns,omitempty"`
+	Model         string          `json:"model"`
+	PolicyProfile *string         `json:"policy_profile,omitempty"`
+	Prompt        string          `json:"prompt"`
+	QueuePosition *int64          `json:"queue_position,omitempty"`
+	ResponseText  string          `json:"response_text"`
+	RunId         string          `json:"run_id"`
+	SessionId     string          `json:"session_id"`
+	Status        RunDetailStatus `json:"status"`
+	Steers        *[]SteerRecord  `json:"steers,omitempty"`
+	Steps         *[]StepItem     `json:"steps,omitempty"`
+	ThinkingText  string          `json:"thinking_text"`
 }
 
 // RunDetailStatus defines model for RunDetail.Status.
@@ -628,12 +725,14 @@ type RunEvalRequestMode string
 
 // RunSummary defines model for RunSummary.
 type RunSummary struct {
-	CreatedAtNs  int64            `json:"created_at_ns"`
-	FinishedAtNs *int64           `json:"finished_at_ns,omitempty"`
-	Model        string           `json:"model"`
-	RunId        string           `json:"run_id"`
-	SessionId    string           `json:"session_id"`
-	Status       RunSummaryStatus `json:"status"`
+	CreatedAtNs   int64            `json:"created_at_ns"`
+	FinishedAtNs  *int64           `json:"finished_at_ns,omitempty"`
+	Model         string           `json:"model"`
+	PolicyProfile *string          `json:"policy_profile,omitempty"`
+	QueuePosition *int64           `json:"queue_position,omitempty"`
+	RunId         string           `json:"run_id"`
+	SessionId     string           `json:"session_id"`
+	Status        RunSummaryStatus `json:"status"`
 }
 
 // RunSummaryStatus defines model for RunSummary.Status.
@@ -662,6 +761,13 @@ type SessionListResponse struct {
 	Sessions []Session `json:"sessions"`
 }
 
+// SessionQueueResponse defines model for SessionQueueResponse.
+type SessionQueueResponse struct {
+	ActiveRunId *string      `json:"active_run_id,omitempty"`
+	Queued      []RunSummary `json:"queued"`
+	SessionId   string       `json:"session_id"`
+}
+
 // StartRunRequest defines model for StartRunRequest.
 type StartRunRequest struct {
 	AgentName     *string `json:"agent_name,omitempty"`
@@ -671,6 +777,50 @@ type StartRunRequest struct {
 	SessionId     *string `json:"session_id,omitempty"`
 	WorkspaceRoot *string `json:"workspace_root,omitempty"`
 }
+
+// SteerRecord defines model for SteerRecord.
+type SteerRecord struct {
+	Applied     bool            `json:"applied"`
+	CreatedAtNs int64           `json:"created_at_ns"`
+	Message     string          `json:"message"`
+	Mode        SteerRecordMode `json:"mode"`
+	SteerId     string          `json:"steer_id"`
+}
+
+// SteerRecordMode defines model for SteerRecord.Mode.
+type SteerRecordMode string
+
+// SteerRunRequest defines model for SteerRunRequest.
+type SteerRunRequest struct {
+	Message string               `json:"message"`
+	Mode    *SteerRunRequestMode `json:"mode,omitempty"`
+}
+
+// SteerRunRequestMode defines model for SteerRunRequest.Mode.
+type SteerRunRequestMode string
+
+// SteerRunResponse defines model for SteerRunResponse.
+type SteerRunResponse struct {
+	Applied      bool                 `json:"applied"`
+	CreatedAtNs  int64                `json:"created_at_ns"`
+	Mode         SteerRunResponseMode `json:"mode"`
+	PendingCount int64                `json:"pending_count"`
+	RunId        string               `json:"run_id"`
+	SessionId    string               `json:"session_id"`
+	SteerId      string               `json:"steer_id"`
+}
+
+// SteerRunResponseMode defines model for SteerRunResponse.Mode.
+type SteerRunResponseMode string
+
+// StepItem defines model for StepItem.
+type StepItem struct {
+	Status StepItemStatus `json:"status"`
+	Title  string         `json:"title"`
+}
+
+// StepItemStatus defines model for StepItem.Status.
+type StepItemStatus string
 
 // ListApprovalAuditParams defines parameters for ListApprovalAudit.
 type ListApprovalAuditParams struct {
@@ -704,6 +854,9 @@ type RunEvalJSONRequestBody = RunEvalRequest
 
 // StartRunJSONRequestBody defines body for StartRun for application/json ContentType.
 type StartRunJSONRequestBody = StartRunRequest
+
+// SteerRunJSONRequestBody defines body for SteerRun for application/json ContentType.
+type SteerRunJSONRequestBody = SteerRunRequest
 
 // CreateSessionJSONRequestBody defines body for CreateSession for application/json ContentType.
 type CreateSessionJSONRequestBody = CreateSessionRequest
@@ -758,6 +911,9 @@ type ServerInterface interface {
 	// CancelRun Cancel an active managed run
 	// (POST /v1/runs/{run_id}/cancel)
 	CancelRun(w http.ResponseWriter, r *http.Request, runId string)
+	// SteerRun Steer an active managed run via cooperative injection or turn interrupt
+	// (POST /v1/runs/{run_id}/steer)
+	SteerRun(w http.ResponseWriter, r *http.Request, runId string)
 	// ListSessions List sessions ordered by most recently updated
 	// (GET /v1/sessions)
 	ListSessions(w http.ResponseWriter, r *http.Request)
@@ -767,6 +923,12 @@ type ServerInterface interface {
 	// ForkSession Fork a session copying its state and event history without duplicating artifacts
 	// (POST /v1/sessions/{session_id}/fork)
 	ForkSession(w http.ResponseWriter, r *http.Request, sessionId string)
+	// ClearSessionQueue Cancel and clear all queued follow-up runs for a session
+	// (DELETE /v1/sessions/{session_id}/queue)
+	ClearSessionQueue(w http.ResponseWriter, r *http.Request, sessionId string)
+	// GetSessionQueue Get active run ID and queued follow-up runs for a session
+	// (GET /v1/sessions/{session_id}/queue)
+	GetSessionQueue(w http.ResponseWriter, r *http.Request, sessionId string)
 	// ListTraces List Plane 1 proxy traces ordered newest-first
 	// (GET /v1/traces)
 	ListTraces(w http.ResponseWriter, r *http.Request, params ListTracesParams)
@@ -1092,6 +1254,32 @@ func (siw *ServerInterfaceWrapper) CancelRun(w http.ResponseWriter, r *http.Requ
 	handler.ServeHTTP(w, r)
 }
 
+// SteerRun operation middleware
+func (siw *ServerInterfaceWrapper) SteerRun(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "run_id" -------------
+	var runId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "run_id", r.PathValue("run_id"), &runId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "run_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.SteerRun(w, r, runId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ListSessions operation middleware
 func (siw *ServerInterfaceWrapper) ListSessions(w http.ResponseWriter, r *http.Request) {
 
@@ -1137,6 +1325,58 @@ func (siw *ServerInterfaceWrapper) ForkSession(w http.ResponseWriter, r *http.Re
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ForkSession(w, r, sessionId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ClearSessionQueue operation middleware
+func (siw *ServerInterfaceWrapper) ClearSessionQueue(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ClearSessionQueue(w, r, sessionId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetSessionQueue operation middleware
+func (siw *ServerInterfaceWrapper) GetSessionQueue(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetSessionQueue(w, r, sessionId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1378,6 +1618,9 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs", wrapper.StartRun)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/runs/{run_id}", wrapper.GetRun)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/cancel", wrapper.CancelRun)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/steer", wrapper.SteerRun)
+	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/sessions/{session_id}/queue", wrapper.ClearSessionQueue)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/queue", wrapper.GetSessionQueue)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/sessions/{session_id}/fork", wrapper.ForkSession)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/budgets", wrapper.GetBudgets)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/approvals/audit", wrapper.ListApprovalAudit)
