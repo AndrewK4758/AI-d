@@ -407,6 +407,29 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClearQueueResponse"
+  /v1/sessions/{session_id}/snapshot:
+    get:
+      operationId: getSessionSnapshot
+      summary: Hydrate a session's persisted turns, active run, queued runs, and pending approvals
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Session live snapshot and transcript history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionSnapshotResponse"
+        "404":
+          description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/sessions/{session_id}/fork:
     post:
       operationId: forkSession
@@ -644,6 +667,78 @@ components:
         updated_at_ns:
           type: integer
           format: int64
+        status:
+          type: string
+          enum: ["idle", "running", "waiting_approval", "queued", "failed"]
+        active_run_id:
+          type: string
+        active_model:
+          type: string
+        queued_count:
+          type: integer
+          format: int64
+        pending_approvals:
+          type: integer
+          format: int64
+        active_started_at_ns:
+          type: integer
+          format: int64
+        last_prompt:
+          type: string
+
+    SessionTurn:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - role
+        - text
+        - created_at_ns
+      properties:
+        id:
+          type: string
+        role:
+          type: string
+          enum: ["user", "assistant", "tool"]
+        text:
+          type: string
+        thinking:
+          type: string
+        tool_name:
+          type: string
+        tool_args:
+          type: string
+        tool_status:
+          type: string
+        created_at_ns:
+          type: integer
+          format: int64
+
+    SessionSnapshotResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - session
+        - queued
+        - pending_approvals
+        - turns
+      properties:
+        session:
+          $ref: "#/components/schemas/Session"
+        active_run:
+          $ref: "#/components/schemas/RunDetail"
+        queued:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunSummary"
+        pending_approvals:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalRequest"
+        turns:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionTurn"
 
     CreateSessionRequest:
       type: object

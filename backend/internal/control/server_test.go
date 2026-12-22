@@ -282,4 +282,26 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 		t.Fatalf("POST /v1/runs/missing/steer: resp=%v err=%v", stResp, err)
 	}
 	_ = stResp.Body.Close()
+
+	// 11. GET /v1/sessions/{id}/snapshot returns hydrated shell or 404
+	snapResp, err := client.Get("http://unix/v1/sessions/" + created.SessionId + "/snapshot")
+	if err != nil || snapResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET snapshot: resp=%v err=%v", snapResp, err)
+	}
+	var snap controlapi.SessionSnapshotResponse
+	if err := json.NewDecoder(snapResp.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	_ = snapResp.Body.Close()
+	if snap.Session.SessionId != created.SessionId || snap.Session.Status == nil || *snap.Session.Status != controlapi.SessionStatus("idle") {
+		t.Fatalf("unexpected snapshot session: %+v", snap.Session)
+	}
+	if len(snap.Turns) != 0 || len(snap.Queued) != 0 || len(snap.PendingApprovals) != 0 {
+		t.Fatalf("expected empty snapshot collections, got %+v", snap)
+	}
+	missSnap, err := client.Get("http://unix/v1/sessions/does_not_exist/snapshot")
+	if err != nil || missSnap.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET missing snapshot: resp=%v err=%v", missSnap, err)
+	}
+	_ = missSnap.Body.Close()
 }

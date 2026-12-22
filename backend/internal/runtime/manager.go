@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -54,6 +55,27 @@ type SteerRecord struct {
 	Mode        string `json:"mode"` // inject | interrupt
 	Applied     bool   `json:"applied"`
 	CreatedAtNS int64  `json:"created_at_ns"`
+}
+
+type SessionTurn struct {
+	ID          string `json:"id"`
+	Role        string `json:"role"` // user | assistant | tool
+	Text        string `json:"text"`
+	Thinking    string `json:"thinking,omitempty"`
+	ToolName    string `json:"tool_name,omitempty"`
+	ToolArgs    string `json:"tool_args,omitempty"`
+	ToolStatus  string `json:"tool_status,omitempty"`
+	CreatedAtNS int64  `json:"created_at_ns"`
+}
+
+type SessionLiveSummary struct {
+	Status            string
+	ActiveRun         *RunRecord
+	Queued            []RunRecord
+	PendingApprovals  []policy.PendingApproval
+	ActiveModel       string
+	ActiveStartedAtNS int64
+	LastPrompt        string
 }
 
 type StartRunParams struct {
@@ -556,11 +578,13 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 	}
 
 	sessionID := strings.TrimSpace(params.SessionID)
+	autoTitle := sessionTitleFromPrompt(params.Prompt)
 	if sessionID == "" {
 		cr, err := m.sessions.Create(ctx, &session.CreateRequest{
 			AppName: agentName,
 			UserID:  defaultUserID,
 			State: map[string]any{
+				"title":          autoTitle,
 				"workspace_root": ws,
 				"policy_profile": policyProfile,
 			},
@@ -580,6 +604,7 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 				UserID:    defaultUserID,
 				SessionID: sessionID,
 				State: map[string]any{
+					"title":          autoTitle,
 					"workspace_root": ws,
 					"policy_profile": policyProfile,
 				},
@@ -994,6 +1019,171 @@ func (m *Manager) emitFailure(sessionID, runID, msg string) {
 			"error":  msg,
 		})
 	}
+}
+
+func (m *Manager) SessionLiveSnapshot(sessionID string) SessionLiveSummary {
+	var out SessionLiveSummary
+	out.Status = "idle"
+
+	pendingAll := m.broker.ListPending()
+	for _, p := range pendingAll {
+		if p.SessionID == sessionID {
+			out.PendingApprovals = append(out.PendingApprovals, p)
+		}
+	}
+
+	m.mu.RLock()
+	if sq := m.sessionsQ[sessionID]; sq != nil {
+		if sq.active != nil {
+			sq.active.entry.mu.RLock()
+			cp := cloneRunRecord(sq.active.entry.rec)
+			sq.active.entry.mu.RUnlock()
+			out.ActiveRun = &cp
+			out.ActiveModel = cp.Model
+			out.ActiveStartedAtNS = cp.CreatedAtNS
+			out.LastPrompt = cp.Prompt
+		}
+		for _, qr := range sq.queue {
+			qr.entry.mu.RLock()
+			out.Queued = append(out.Queued, cloneRunRecord(qr.entry.rec))
+			qr.entry.mu.RUnlock()
+		}
+	}
+	var latest *RunRecord
+	for _, e := range m.runs {
+		e.mu.RLock()
+		if e.rec.SessionID == sessionID {
+			if latest == nil || e.rec.CreatedAtNS > latest.CreatedAtNS {
+				cp := cloneRunRecord(e.rec)
+				latest = &cp
+			}
+		}
+		e.mu.RUnlock()
+	}
+	m.mu.RUnlock()
+
+	if out.LastPrompt == "" && latest != nil {
+		out.LastPrompt = latest.Prompt
+	}
+	if out.ActiveModel == "" && latest != nil {
+		out.ActiveModel = latest.Model
+	}
+
+	switch {
+	case len(out.PendingApprovals) > 0:
+		out.Status = "waiting_approval"
+	case out.ActiveRun != nil:
+		out.Status = "running"
+	case len(out.Queued) > 0:
+		out.Status = "queued"
+	case latest != nil && latest.Status == RunStatusFailed:
+		out.Status = "failed"
+	default:
+		out.Status = "idle"
+	}
+	return out
+}
+
+func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]SessionTurn, error) {
+	rows, err := m.store.ListADKEvents(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	turns := make([]SessionTurn, 0, len(rows))
+	for _, row := range rows {
+		var ev session.Event
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &ev); err != nil {
+			continue
+		}
+		if ev.Partial || ev.Content == nil || len(ev.Content.Parts) == 0 {
+			continue
+		}
+		if ev.Author == "user" {
+			var texts []string
+			for _, p := range ev.Content.Parts {
+				if p != nil && strings.TrimSpace(p.Text) != "" {
+					texts = append(texts, p.Text)
+				}
+			}
+			if len(texts) > 0 {
+				turns = append(turns, SessionTurn{
+					ID:          fmt.Sprintf("ev_%d_u", row.EventID),
+					Role:        "user",
+					Text:        strings.Join(texts, "\n"),
+					CreatedAtNS: row.CreatedAtNS,
+				})
+			}
+			continue
+		}
+
+		var textParts, thoughtParts []string
+		for idx, p := range ev.Content.Parts {
+			if p == nil {
+				continue
+			}
+			if p.FunctionCall != nil {
+				argsJSON, _ := json.Marshal(p.FunctionCall.Args)
+				argsStr := string(argsJSON)
+				turns = append(turns, SessionTurn{
+					ID:          fmt.Sprintf("ev_%d_fc_%d", row.EventID, idx),
+					Role:        "tool",
+					Text:        fmt.Sprintf("%s %s", p.FunctionCall.Name, argsStr),
+					ToolName:    p.FunctionCall.Name,
+					ToolArgs:    argsStr,
+					CreatedAtNS: row.CreatedAtNS,
+				})
+				continue
+			}
+			if p.FunctionResponse != nil {
+				status := "ok"
+				summary := ""
+				if p.FunctionResponse.Response != nil {
+					if rawErr, hasErr := p.FunctionResponse.Response["error"]; hasErr && rawErr != nil && fmt.Sprint(rawErr) != "" {
+						status = "error"
+						summary = fmt.Sprint(rawErr)
+					} else if rawSum, hasSum := p.FunctionResponse.Response["result"]; hasSum && rawSum != nil {
+						summary = fmt.Sprint(rawSum)
+					} else {
+						b, _ := json.Marshal(p.FunctionResponse.Response)
+						summary = string(b)
+					}
+				}
+				turns = append(turns, SessionTurn{
+					ID:          fmt.Sprintf("ev_%d_fr_%d", row.EventID, idx),
+					Role:        "tool",
+					Text:        fmt.Sprintf("%s -> %s: %s", p.FunctionResponse.Name, status, summary),
+					ToolName:    p.FunctionResponse.Name,
+					ToolStatus:  status,
+					CreatedAtNS: row.CreatedAtNS,
+				})
+				continue
+			}
+			if p.Thought && p.Text != "" {
+				thoughtParts = append(thoughtParts, p.Text)
+			} else if p.Text != "" {
+				textParts = append(textParts, p.Text)
+			}
+		}
+		if len(textParts) > 0 || len(thoughtParts) > 0 {
+			turns = append(turns, SessionTurn{
+				ID:          fmt.Sprintf("ev_%d_a", row.EventID),
+				Role:        "assistant",
+				Text:        strings.Join(textParts, ""),
+				Thinking:    strings.Join(thoughtParts, ""),
+				CreatedAtNS: row.CreatedAtNS,
+			})
+		}
+	}
+	return turns, nil
+}
+
+func sessionTitleFromPrompt(prompt string) string {
+	s := strings.Join(strings.Fields(prompt), " ")
+	runes := []rune(s)
+	if len(runes) > 64 {
+		return string(runes[:63]) + "…"
+	}
+	return s
 }
 
 func newRunID() string {

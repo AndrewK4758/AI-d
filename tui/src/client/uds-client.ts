@@ -40,6 +40,8 @@ export type SteerRunRequest = components["schemas"]["SteerRunRequest"];
 export type SteerRunResponse = components["schemas"]["SteerRunResponse"];
 export type SessionQueueResponse = components["schemas"]["SessionQueueResponse"];
 export type ClearQueueResponse = components["schemas"]["ClearQueueResponse"];
+export type SessionTurn = components["schemas"]["SessionTurn"];
+export type SessionSnapshotResponse = components["schemas"]["SessionSnapshotResponse"];
 
 export interface ProxyModelInfo {
   id: string;
@@ -382,6 +384,21 @@ export async function getSessionQueue(
   );
   if (status !== 200) {
     throw new Error(`GET /v1/sessions/${sessionId}/queue returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function getSessionSnapshot(
+  socketPath: string,
+  sessionId: string,
+): Promise<SessionSnapshotResponse> {
+  const { status, data } = await unixRequest<SessionSnapshotResponse>(
+    socketPath,
+    "GET",
+    `/v1/sessions/${encodeURIComponent(sessionId)}/snapshot`,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/sessions/${sessionId}/snapshot returned HTTP ${status}`);
   }
   return data;
 }

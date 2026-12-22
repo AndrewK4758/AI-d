@@ -1,5 +1,5 @@
 import { Box, Text, useApp, useInput, useStdout } from "ink";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRequest,
   EvalRunDetail,
@@ -19,47 +19,49 @@ import {
   type QueuedRunView,
   type TurnItem,
 } from "./AgentWorkspace.js";
+import { CommandPalette, type PaletteCommand } from "./CommandPalette.js";
 import { EvalRunner } from "./EvalRunner.js";
 import { HelpModal } from "./HelpModal.js";
-import {
-  closePane,
-  closeTab,
-  createDefaultLayout,
-  createPresetLayout,
-  cyclePaneView,
-  cycleTab,
-  defaultTabTitle,
-  detachPaneToNewTab,
-  duplicateTab,
-  equalizeSplits,
-  findLeaf,
-  focusDirection,
-  getActiveTab,
-  listLeaves,
-  newTab,
-  renameTab,
-  resizePane,
-  rotateSplit,
-  selectTabByIndex,
-  splitPane,
-  swapPane,
-  toggleZoom,
-  type LayoutPreset,
-  type PaneLeaf,
-  type WorkspaceLayout,
-} from "./layoutTree.js";
+import { InstancesHome } from "./InstancesHome.js";
+import { useRawSpecialKeys } from "./keys.js";
+import { MessagesDialog } from "./MessagesDialog.js";
 import { ModelPicker } from "./ModelPicker.js";
-import { PaneLeaderBar, type PaneAction } from "./PaneLeaderBar.js";
 import { ProxyInspector } from "./ProxyInspector.js";
-import { SplitRenderer } from "./SplitRenderer.js";
-import { Badge, Divider, ThemeContext, getTheme, type ThemeId } from "./theme.js";
+import { SettingsDialog } from "./SettingsDialog.js";
+import {
+  activeStatusEntry,
+  createStatusLog,
+  expireStatusMessages,
+  markAllMessagesRead,
+  onStatusKeyPressed,
+  pushStatusMessage,
+  unreadErrorCount,
+  type StatusLogState,
+} from "./statusLog.js";
+import {
+  IconContext,
+  ThemeContext,
+  getTheme,
+  iconGlyph,
+  truncateText,
+  type IconStyle,
+  type ThemeId,
+} from "./theme.js";
+import { AppStatusBar, ConfirmDialog } from "./ui.js";
 
-export type ViewTab = "agent" | "proxy" | "eval";
-type ModalKind = "models" | "help" | null;
+export type Route =
+  | { page: "home" }
+  | { page: "agent"; sessionId?: string }
+  | { page: "proxy" }
+  | { page: "eval" };
 
-export interface PaneAgentState {
+type ModalKind = "palette" | "models" | "settings" | "messages" | "stop_confirm" | "quit_confirm" | null;
+
+export interface SessionAgentState {
   sessionId?: string;
+  title?: string;
   activeRunId?: string | null;
+  activeStartedAtMs?: number;
   turns: TurnItem[];
   activeThinking: string;
   activeText: string;
@@ -97,25 +99,38 @@ export interface AppProps {
   evalRuns?: EvalRunSummary[];
   activeEvalDetail?: EvalRunDetail | null;
   statusMessage?: string;
+  statusMessageSeverity?: "info" | "error";
+  statusMessageKind?: "reply" | "news";
+  statusMessageSeq?: number;
   socketPath: string;
-  initialTab?: ViewTab;
-  initialLayout?: WorkspaceLayout;
+  initialRoute?: Route;
   initialTheme?: ThemeId;
-  paneStates?: Record<string, PaneAgentState>;
-  onLayoutChange?: (layout: WorkspaceLayout, theme: ThemeId) => void;
-  onSaveLayout?: (layout: WorkspaceLayout, theme: ThemeId) => void;
-  onThemeChange?: (theme: ThemeId) => void;
-  onSubmitPrompt?: (prompt: string, paneId?: string) => void;
-  onSteerRun?: (message: string, mode: "inject" | "interrupt", paneId?: string) => void;
-  onPopQueued?: (paneId?: string) => QueuedRunView | string | void;
-  onClearQueue?: (paneId?: string) => void;
-  onCyclePolicyProfile?: (paneId?: string) => void;
-  onCancelRun?: (paneId?: string) => void;
-  onSelectModel?: (modelId: string, paneId?: string) => void;
+  initialIconStyle?: IconStyle;
+  sessionStates?: Record<string, SessionAgentState>;
+  homeLoading?: boolean;
+  homeReloading?: boolean;
+  homeLoadError?: string;
+  onRouteChange?: (route: Route) => void;
+  onOpenSession?: (sessionId: string) => void;
+  onForkSession?: (sessionId: string) => void;
+  onStopSession?: (session: Session) => void;
+  onRefreshSessions?: () => void;
+  onSavePreferences?: (theme: ThemeId, iconStyle: IconStyle) => void;
+  onSubmitPrompt?: (prompt: string, sessionId?: string) => void;
+  onSteerRun?: (message: string, mode: "inject" | "interrupt", sessionId?: string) => void;
+  onPopQueued?: (sessionId?: string) => QueuedRunView | string | void;
+  onClearQueue?: (sessionId?: string) => void;
+  onCyclePolicyProfile?: (sessionId?: string) => void;
+  onCancelRun?: (sessionId?: string) => void;
+  onSelectModel?: (modelId: string, sessionId?: string) => void;
   onRefreshModels?: () => void;
-  onNewSession?: (paneId?: string) => void;
-  onClearTurns?: (paneId?: string) => void;
-  onDecideApproval?: (approvalId: string, decision: "approve_once" | "approve_session" | "deny", paneId?: string) => void;
+  onNewSession?: () => void;
+  onClearTurns?: (sessionId?: string) => void;
+  onDecideApproval?: (
+    approvalId: string,
+    decision: "approve_once" | "approve_session" | "deny",
+    sessionId?: string,
+  ) => void;
   onSelectTrace?: (traceId: string) => void;
   onSaveCassette?: (traceId: string) => void;
   onReplayTrace?: (trace: ProxyTrace) => void;
@@ -125,11 +140,22 @@ export interface AppProps {
 
 const PROFILE_ORDER: PolicyProfile[] = ["default-strict", "auto-edit", "plan-readonly"];
 
-function layoutForInitialTab(tab: ViewTab): WorkspaceLayout {
-  const base = createDefaultLayout();
-  if (tab === "proxy") return { ...base, activeTabId: "tab_2" };
-  if (tab === "eval") return { ...base, activeTabId: "tab_3" };
-  return base;
+const GLOBAL_HELP: Array<[string, string]> = [
+  ["Ctrl+G H", "Instances home"],
+  ["Ctrl+G A", "Active instance"],
+  ["Ctrl+G P", "Proxy inspector"],
+  ["Ctrl+G E", "Evals runner"],
+  ["Ctrl+G M", "Messages log"],
+  ["Ctrl+G T", "Settings"],
+  ["Ctrl+E", "Commands palette"],
+  ["Ctrl+M", "Select model"],
+  ["Ctrl+N", "New instance"],
+  ["Ctrl+Q", "Detach (prompts if draft)"],
+  ["F1", "Help for current area"],
+];
+
+function routeKey(r: Route): string {
+  return r.page === "agent" ? r.sessionId ?? "__draft__" : "";
 }
 
 export function App({
@@ -154,14 +180,22 @@ export function App({
   evalRuns = [],
   activeEvalDetail = null,
   statusMessage = "",
-  socketPath,
-  initialTab = "agent",
-  initialLayout,
+  statusMessageSeverity,
+  statusMessageKind,
+  statusMessageSeq = 0,
+  initialRoute = { page: "home" },
   initialTheme = "solar-forge",
-  paneStates,
-  onLayoutChange,
-  onSaveLayout,
-  onThemeChange,
+  initialIconStyle = "plain",
+  sessionStates,
+  homeLoading = false,
+  homeReloading = false,
+  homeLoadError = "",
+  onRouteChange,
+  onOpenSession,
+  onForkSession,
+  onStopSession,
+  onRefreshSessions,
+  onSavePreferences,
   onSubmitPrompt,
   onSteerRun,
   onPopQueued,
@@ -179,149 +213,232 @@ export function App({
   onRunEval,
   onExportEval,
 }: AppProps): React.ReactElement {
-  const [layout, setLayout] = useState<WorkspaceLayout>(() => initialLayout ?? layoutForInitialTab(initialTab));
+  const [route, setRoute] = useState<Route>(initialRoute);
+  const [lastAgentSessionId, setLastAgentSessionId] = useState<string | undefined>(
+    initialRoute.page === "agent" ? initialRoute.sessionId : undefined,
+  );
   const [themeId, setThemeId] = useState<ThemeId>(initialTheme);
+  const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
   const [localProfile, setLocalProfile] = useState<PolicyProfile>(policyProfile);
-  const [localStatusMsg, setLocalStatusMsg] = useState("");
   const [modal, setModal] = useState<ModalKind>(null);
-  const [leaderOpen, setLeaderOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [goChordActive, setGoChordActive] = useState(false);
+  const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [clearDraftSignal, setClearDraftSignal] = useState(0);
-
-  const activeTab = getActiveTab(layout);
-  const activeLeaf = findLeaf(activeTab.root, activeTab.activePaneId) ?? listLeaves(activeTab.root)[0]!;
-  const activeView = activeLeaf.view;
+  const [statusLog, setStatusLog] = useState<StatusLogState>(createStatusLog);
+  const [homeFiltering, setHomeFiltering] = useState(false);
+  const [proxyFiltering, setProxyFiltering] = useState(false);
+  const lastExtMsgRef = useRef<{ seq: number; text: string }>({ seq: -1, text: "" });
 
   const composerStateRef = useRef<ComposerState>({
-    typing: activeView === "agent" && !pendingApproval,
+    typing: initialRoute.page === "agent" && !pendingApproval,
     slashCompleting: false,
     hasDraft: false,
   });
+  const [composerTyping, setComposerTyping] = useState(initialRoute.page === "agent" && !pendingApproval);
   const slashTabConsumedRef = useRef(false);
-  const [composerTyping, setComposerTyping] = useState(activeView === "agent" && !pendingApproval);
+
   const { exit } = useApp();
   const { stdout } = useStdout();
-
   const th = getTheme(themeId);
   const tty = stdout as { columns?: number; rows?: number } | undefined;
   const termWidth = Math.max(80, Math.min(tty?.columns ?? 100, 160));
   const termHeight = tty?.rows ?? 32;
-  const bodyHeight = Math.max(10, termHeight - 5);
+  const bodyHeight = Math.max(10, termHeight - 3);
+  const innerWidth = Math.max(40, termWidth - 2);
+
+  const addMessage = useCallback(
+    (kind: "reply" | "news", severity: "info" | "error", text: string) => {
+      if (!text.trim()) return;
+      setStatusLog((prev) => pushStatusMessage(prev, kind, severity, text).state);
+    },
+    [],
+  );
+
+  // Sync external status messages from LiveShell / callers into MentalDesk status log.
+  useEffect(() => {
+    if (!statusMessage) return;
+    if (statusMessageSeq === lastExtMsgRef.current.seq && statusMessage === lastExtMsgRef.current.text) {
+      return;
+    }
+    lastExtMsgRef.current = { seq: statusMessageSeq, text: statusMessage };
+    const inferredErr =
+      statusMessageSeverity === "error" ||
+      /fail|error|exceeded/i.test(statusMessage);
+    const kind = statusMessageKind ?? (inferredErr ? "news" : "reply");
+    addMessage(kind, inferredErr ? "error" : "info", statusMessage);
+  }, [statusMessage, statusMessageSeq, statusMessageSeverity, statusMessageKind, addMessage]);
+
+  // 5s timer sweep for replies and info news (error news stays until next key after 5s).
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setStatusLog((prev) => expireStatusMessages(prev));
+    }, 500);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     setLocalProfile(policyProfile);
   }, [policyProfile]);
 
   useEffect(() => {
-    onLayoutChange?.(layout, themeId);
-  }, [layout, themeId, onLayoutChange]);
+    onRouteChange?.(route);
+    if (route.page === "agent") {
+      setLastAgentSessionId(route.sessionId);
+    }
+  }, [route, onRouteChange]);
 
-  const activePaneState = paneStates?.[activeLeaf.id];
-  const currentApproval = activePaneState ? activePaneState.pendingApproval : pendingApproval;
-  const currentStatus = activePaneState ? activePaneState.activeStatus : activeStatus;
-  const currentProfile = activePaneState ? activePaneState.policyProfile : localProfile;
-
-  const handleComposerStateChange = useCallback((state: ComposerState) => {
-    composerStateRef.current = state;
-    setComposerTyping(state.typing);
+  const navigate = useCallback((next: Route) => {
+    setGoChordActive(false);
+    setModal(null);
+    setHelpOpen(false);
+    setRoute(next);
+    if (next.page === "agent") {
+      setComposerTyping(true);
+    } else {
+      setComposerTyping(false);
+      composerStateRef.current = { typing: false, slashCompleting: false, hasDraft: false };
+    }
   }, []);
 
-  const applyTheme = useCallback(
-    (next: ThemeId) => {
-      setThemeId(next);
-      onThemeChange?.(next);
-      setLocalStatusMsg(`Theme: ${getTheme(next).name}`);
+  const openSession = useCallback(
+    (sessionId: string) => {
+      onOpenSession?.(sessionId);
+      navigate({ page: "agent", sessionId });
     },
-    [onThemeChange],
+    [onOpenSession, navigate],
   );
 
-  const applyPreset = useCallback((preset: LayoutPreset) => {
-    setLayout(createPresetLayout(preset));
-    setLocalStatusMsg(`Layout preset: ${preset}`);
+  const openNewInstance = useCallback(() => {
+    onNewSession?.();
+    navigate({ page: "agent", sessionId: undefined });
+  }, [onNewSession, navigate]);
+
+  const openMessages = useCallback(() => {
+    setStatusLog((prev) => markAllMessagesRead(prev));
+    setModal("messages");
   }, []);
 
-  const handlePaneAction = useCallback(
-    (action: PaneAction) => {
-      setLeaderOpen(false);
-      switch (action.type) {
-        case "split_right":
-          setLayout((l) => splitPane(l, activeLeaf.id, "horizontal", activeLeaf.view));
+  const handleComposerStateChange = useCallback((st: ComposerState) => {
+    composerStateRef.current = st;
+    setComposerTyping(st.typing);
+  }, []);
+
+  const currentAgentState =
+    route.page === "agent" ? sessionStates?.[routeKey(route)] : undefined;
+  const effectiveApproval = currentAgentState ? currentAgentState.pendingApproval : pendingApproval;
+  const effectiveStatus = currentAgentState ? currentAgentState.activeStatus : activeStatus;
+  const effectiveProfile = currentAgentState ? currentAgentState.policyProfile : localProfile;
+  const effectiveModel = currentAgentState?.modelOverride ?? activeModel;
+  const effectiveSession =
+    route.page === "agent" && route.sessionId
+      ? sessions.find((s) => s.session_id === route.sessionId)
+      : undefined;
+  const activeTitle = currentAgentState?.title || effectiveSession?.title || effectiveSession?.last_prompt || "";
+
+  const availableCommands: PaletteCommand[] = useMemo(() => {
+    const cmds: PaletteCommand[] = [
+      { id: "go_home", label: "Go to Instances", keys: "Ctrl+G H" },
+      { id: "go_proxy", label: "Go to Proxy", keys: "Ctrl+G P" },
+      { id: "go_eval", label: "Go to Evals", keys: "Ctrl+G E" },
+      { id: "new_instance", label: "New instance", keys: "Ctrl+N" },
+      { id: "select_model", label: "Select model", keys: "Ctrl+M" },
+      { id: "open_messages", label: "Messages", keys: "Ctrl+G M" },
+      { id: "open_settings", label: "Settings", keys: "Ctrl+G T" },
+    ];
+    if (route.page === "home") {
+      cmds.push({ id: "refresh_sessions", label: "Refresh instances", keys: "R" });
+    }
+    if (route.page === "agent") {
+      cmds.push({ id: "clear_transcript", label: "Clear transcript", keys: "/clear" });
+      cmds.push({ id: "cycle_mode", label: "Cycle autonomy mode", keys: "Shift+Tab" });
+      if (effectiveStatus === "running") {
+        cmds.push({ id: "stop_run", label: "Stop active run", keys: "Esc" });
+      }
+      if ((currentAgentState?.queuedRuns ?? queuedRuns).length > 0) {
+        cmds.push({ id: "clear_queue", label: "Clear queued runs", keys: "/clearqueue" });
+      }
+    }
+    cmds.push({ id: "open_help", label: "Help", keys: "F1" });
+    cmds.push({ id: "quit", label: "Detach aid", keys: "Ctrl+Q" });
+    return cmds;
+  }, [route.page, effectiveStatus, currentAgentState?.queuedRuns, queuedRuns]);
+
+  const runPaletteCommand = useCallback(
+    (id: string) => {
+      switch (id) {
+        case "go_home":
+          navigate({ page: "home" });
           break;
-        case "split_down":
-          setLayout((l) => splitPane(l, activeLeaf.id, "vertical", activeLeaf.view));
+        case "go_proxy":
+          navigate({ page: "proxy" });
           break;
-        case "focus":
-          setLayout((l) => focusDirection(l, action.dx, action.dy));
+        case "go_eval":
+          navigate({ page: "eval" });
           break;
-        case "resize":
-          setLayout((l) => resizePane(l, activeLeaf.id, action.dx, action.dy));
+        case "new_instance":
+          openNewInstance();
           break;
-        case "swap":
-          setLayout((l) => swapPane(l, activeLeaf.id, 1, 0));
+        case "select_model":
+          onRefreshModels?.();
+          setModal("models");
           break;
-        case "rotate":
-          setLayout((l) => rotateSplit(l, activeLeaf.id));
+        case "open_messages":
+          openMessages();
           break;
-        case "equalize":
-          setLayout((l) => equalizeSplits(l));
+        case "open_settings":
+          setModal("settings");
           break;
-        case "zoom":
-          setLayout((l) => toggleZoom(l));
+        case "refresh_sessions":
+          onRefreshSessions?.();
+          addMessage("reply", "info", "Refreshed instances");
           break;
-        case "detach":
-          setLayout((l) => detachPaneToNewTab(l, activeLeaf.id));
+        case "clear_transcript":
+          onClearTurns?.(route.page === "agent" ? route.sessionId : undefined);
           break;
-        case "close":
-          setLayout((l) => closePane(l, activeLeaf.id));
+        case "cycle_mode":
+          if (onCyclePolicyProfile) onCyclePolicyProfile(route.page === "agent" ? route.sessionId : undefined);
+          else {
+            setLocalProfile((p) => {
+              const next = PROFILE_ORDER[(PROFILE_ORDER.indexOf(p) + 1) % PROFILE_ORDER.length]!;
+              addMessage("reply", "info", `Autonomy mode: ${next}`);
+              return next;
+            });
+          }
           break;
-        case "new_tab":
-          setLayout((l) => newTab(l, "agent"));
+        case "stop_run":
+          onCancelRun?.(route.page === "agent" ? route.sessionId : undefined);
           break;
-        case "dup_tab":
-          setLayout((l) => duplicateTab(l));
+        case "clear_queue":
+          onClearQueue?.(route.page === "agent" ? route.sessionId : undefined);
           break;
-        case "cycle_tab":
-          setLayout((l) => cycleTab(l, action.step));
+        case "open_help":
+          setHelpOpen(true);
           break;
-        case "select_tab":
-          setLayout((l) => selectTabByIndex(l, action.index));
-          break;
-        case "cycle_view":
-          setLayout((l) => cyclePaneView(l, activeLeaf.id));
-          break;
-        case "cockpit":
-          applyPreset("cockpit");
-          break;
-        case "save_layout":
-          onSaveLayout?.(layout, themeId);
-          setLocalStatusMsg("Saved workspace layout");
-          break;
-        case "toggle_theme":
-          applyTheme(themeId === "solar-forge" ? "ollie" : "solar-forge");
-          break;
-        case "cancel":
+        case "quit":
+          if (composerStateRef.current.hasDraft) setModal("quit_confirm");
+          else exit();
           break;
       }
     },
-    [activeLeaf.id, activeLeaf.view, applyPreset, applyTheme, layout, onSaveLayout, themeId],
-  );
-
-  const cycleLocalOrExternalProfile = useCallback(
-    (paneId: string) => {
-      if (onCyclePolicyProfile) {
-        onCyclePolicyProfile(paneId);
-      } else {
-        setLocalProfile((p) => {
-          const next = PROFILE_ORDER[(PROFILE_ORDER.indexOf(p) + 1) % PROFILE_ORDER.length]!;
-          setLocalStatusMsg(`Autonomy mode: ${next}`);
-          return next;
-        });
-      }
-    },
-    [onCyclePolicyProfile],
+    [
+      addMessage,
+      exit,
+      navigate,
+      onCancelRun,
+      onClearQueue,
+      onClearTurns,
+      onCyclePolicyProfile,
+      onRefreshModels,
+      onRefreshSessions,
+      openMessages,
+      openNewInstance,
+      route,
+    ],
   );
 
   const handleSlashOrPrompt = useCallback(
-    (prompt: string, paneId: string) => {
+    (prompt: string, sessionId?: string) => {
       const trimmed = prompt.trim();
       const lower = trimmed.toLowerCase();
       if (lower === "/models") {
@@ -330,50 +447,58 @@ export function App({
         return;
       }
       if (lower === "/help") {
-        setModal("help");
+        setHelpOpen(true);
+        return;
+      }
+      if (lower === "/home") {
+        navigate({ page: "home" });
         return;
       }
       if (lower === "/proxy") {
-        const idx = layout.tabs.findIndex((t) => listLeaves(t.root).some((lf) => lf.view === "proxy"));
-        if (idx >= 0) setLayout((l) => selectTabByIndex(l, idx));
-        else setLayout((l) => newTab(l, "proxy"));
+        navigate({ page: "proxy" });
         return;
       }
       if (lower === "/eval") {
-        const idx = layout.tabs.findIndex((t) => listLeaves(t.root).some((lf) => lf.view === "eval"));
-        if (idx >= 0) setLayout((l) => selectTabByIndex(l, idx));
-        else setLayout((l) => newTab(l, "eval"));
+        navigate({ page: "eval" });
+        return;
+      }
+      if (lower === "/settings") {
+        setModal("settings");
+        return;
+      }
+      if (lower === "/messages") {
+        openMessages();
         return;
       }
       if (lower === "/new") {
-        onNewSession?.(paneId);
+        openNewInstance();
         return;
       }
       if (lower === "/clear") {
-        onClearTurns?.(paneId);
+        onClearTurns?.(sessionId);
         return;
       }
       if (lower === "/clearqueue") {
-        onClearQueue?.(paneId);
+        onClearQueue?.(sessionId);
         return;
       }
       if (lower === "/pop") {
-        onPopQueued?.(paneId);
+        onPopQueued?.(sessionId);
         return;
       }
       if (lower.startsWith("/steer ")) {
         const msg = trimmed.slice(7).trim();
-        if (msg) onSteerRun?.(msg, "inject", paneId);
+        if (msg) onSteerRun?.(msg, "inject", sessionId);
         return;
       }
       if (lower.startsWith("/now ")) {
         const msg = trimmed.slice(5).trim();
-        if (msg) onSteerRun?.(msg, "interrupt", paneId);
+        if (msg) onSteerRun?.(msg, "interrupt", sessionId);
         return;
       }
       if (lower.startsWith("/queue ")) {
         const msg = trimmed.slice(7).trim();
-        if (msg) onSubmitPrompt?.(msg, paneId);
+        if (msg) onSubmitPrompt?.(msg, sessionId);
         return;
       }
       if (lower.startsWith("/mode ")) {
@@ -388,106 +513,97 @@ export function App({
                 : null;
         if (mapped) {
           setLocalProfile(mapped);
-          setLocalStatusMsg(`Autonomy mode: ${mapped}`);
+          addMessage("reply", "info", `Autonomy mode: ${mapped}`);
         } else {
-          setLocalStatusMsg("Usage: /mode strict | auto-edit | plan");
-        }
-        return;
-      }
-      if (lower.startsWith("/split ")) {
-        const arg = lower.slice(7).trim();
-        if (arg.startsWith("d") || arg === "-" || arg.startsWith("v")) {
-          setLayout((l) => splitPane(l, paneId, "vertical", "agent"));
-        } else {
-          setLayout((l) => splitPane(l, paneId, "horizontal", "agent"));
-        }
-        return;
-      }
-      if (lower.startsWith("/pane ")) {
-        const arg = lower.slice(6).trim();
-        if (arg === "zoom") setLayout((l) => toggleZoom(l));
-        else if (arg === "close") setLayout((l) => closePane(l, paneId));
-        else if (arg === "swap") setLayout((l) => swapPane(l, paneId, 1, 0));
-        else if (arg === "rotate") setLayout((l) => rotateSplit(l, paneId));
-        else if (arg === "equal" || arg === "equalize") setLayout((l) => equalizeSplits(l));
-        else if (arg === "detach") setLayout((l) => detachPaneToNewTab(l, paneId));
-        return;
-      }
-      if (lower.startsWith("/tab ")) {
-        const rest = trimmed.slice(5).trim();
-        const rLower = rest.toLowerCase();
-        if (rLower === "new") setLayout((l) => newTab(l, "agent"));
-        else if (rLower === "dup" || rLower === "duplicate") setLayout((l) => duplicateTab(l));
-        else if (rLower === "close") setLayout((l) => closeTab(l));
-        else if (rLower.startsWith("rename ")) setLayout((l) => renameTab(l, activeTab.id, rest.slice(7)));
-        return;
-      }
-      if (lower.startsWith("/layout ")) {
-        const arg = lower.slice(8).trim();
-        if (arg === "save") {
-          onSaveLayout?.(layout, themeId);
-          setLocalStatusMsg("Saved workspace layout");
-        } else if (arg === "single" || arg === "cockpit" || arg === "dual" || arg === "dual-agent" || arg === "trio") {
-          applyPreset((arg === "dual" ? "dual-agent" : arg) as LayoutPreset);
-        }
-        return;
-      }
-      if (lower.startsWith("/theme ")) {
-        const arg = lower.slice(7).trim();
-        if (arg === "ollie" || arg === "solar-forge") {
-          applyTheme(arg);
-        } else {
-          setLocalStatusMsg("Usage: /theme solar-forge | ollie");
+          addMessage("reply", "error", "Usage: /mode strict | auto-edit | plan");
         }
         return;
       }
       if (lower === "/quit") {
-        exit();
+        if (composerStateRef.current.hasDraft) setModal("quit_confirm");
+        else exit();
         return;
       }
-      onSubmitPrompt?.(prompt, paneId);
+      onSubmitPrompt?.(prompt, sessionId);
     },
     [
-      activeTab.id,
-      applyPreset,
-      applyTheme,
+      addMessage,
       exit,
-      layout,
+      navigate,
       onClearQueue,
       onClearTurns,
-      onNewSession,
       onPopQueued,
       onRefreshModels,
-      onSaveLayout,
       onSteerRun,
       onSubmitPrompt,
-      themeId,
+      openMessages,
+      openNewInstance,
     ],
   );
 
-  const effectiveTyping = activeView === "agent" && composerTyping && !currentApproval && modal === null && !leaderOpen;
+  // F1 opens Help from anywhere (including inside dialogs); inside Help it does nothing.
+  useRawSpecialKeys({
+    isActive: true,
+    onF1: () => {
+      if (!helpOpen) setHelpOpen(true);
+    },
+  });
 
   useInput(
     (input, key) => {
+      if (helpOpen) {
+        return;
+      }
+
       if (key.ctrl && input === "c") {
-        if (activeView === "agent" && composerStateRef.current.hasDraft && !currentApproval && modal === null && !leaderOpen) {
+        if (route.page === "agent" && composerStateRef.current.hasDraft && !effectiveApproval && modal === null) {
           setClearDraftSignal((n) => n + 1);
           return;
         }
-        if (currentStatus === "running" && onCancelRun) {
-          onCancelRun(activeLeaf.id);
+        if (route.page === "agent" && effectiveStatus === "running" && onCancelRun) {
+          onCancelRun(route.sessionId);
+          return;
+        }
+        if (composerStateRef.current.hasDraft && modal === null) {
+          setModal("quit_confirm");
           return;
         }
         exit();
         return;
       }
 
-      if (modal !== null || leaderOpen) {
+      // Active Ctrl+G Go chord swallows next key (does not clear status bar messages).
+      if (goChordActive) {
+        if (key.escape) {
+          setGoChordActive(false);
+          return;
+        }
+        const low = input.toLowerCase();
+        setGoChordActive(false);
+        if (low === "h") navigate({ page: "home" });
+        else if (low === "a") navigate({ page: "agent", sessionId: lastAgentSessionId });
+        else if (low === "p") navigate({ page: "proxy" });
+        else if (low === "e") navigate({ page: "eval" });
+        else if (low === "m") openMessages();
+        else if (low === "t") setModal("settings");
         return;
       }
 
-      if (key.ctrl && input === "p") {
-        setLeaderOpen(true);
+      if (modal !== null) {
+        return;
+      }
+
+      // Any non-chord keystroke clears replies (and expired error news) per MentalDesk.
+      if (!(key.ctrl && input === "g")) {
+        setStatusLog((prev) => onStatusKeyPressed(prev));
+      }
+
+      if (key.ctrl && input === "g") {
+        setGoChordActive(true);
+        return;
+      }
+      if (key.ctrl && input === "e") {
+        setModal("palette");
         return;
       }
       if (key.ctrl && input === "m") {
@@ -496,222 +612,437 @@ export function App({
         return;
       }
       if (key.ctrl && input === "n") {
-        onNewSession?.(activeLeaf.id);
+        openNewInstance();
         return;
       }
-      if (key.tab && !key.shift) {
-        if (slashTabConsumedRef.current) {
-          slashTabConsumedRef.current = false;
-          return;
-        }
-        if (activeView === "agent" && composerStateRef.current.slashCompleting) {
-          return;
-        }
-        setLayout((l) => cycleTab(l, 1));
-        return;
-      }
-      if (key.tab && key.shift && activeView !== "agent") {
-        setLayout((l) => cycleTab(l, -1));
+      if (key.ctrl && input === "q") {
+        if (composerStateRef.current.hasDraft) setModal("quit_confirm");
+        else exit();
         return;
       }
 
-      if (effectiveTyping) {
-        return;
-      }
-
-      if (input >= "1" && input <= "9") {
-        setLayout((l) => selectTabByIndex(l, Number(input) - 1));
-      } else if (input === "m") {
-        onRefreshModels?.();
-        setModal("models");
-      } else if (input === "?") {
-        setModal("help");
-      } else if (input === "q") {
-        exit();
+      if (slashTabConsumedRef.current) {
+        slashTabConsumedRef.current = false;
       }
     },
     { isActive: true },
   );
 
-  const combinedStatus = statusMessage || localStatusMsg;
-  const proxyBadgeCount = traces.length;
-
-  const renderLeaf = (
-    leaf: PaneLeaf,
-    opts: { focused: boolean; width: number; height: number; multiPane: boolean },
-  ): React.ReactElement => {
-    const pState = paneStates?.[leaf.id];
-    if (leaf.view === "proxy") {
-      return (
-        <ProxyInspector
-          proxyListen={health.proxy_listen}
-          lanes={health.lanes}
-          traces={traces}
-          selectedDetail={selectedTraceDetail}
-          statusMessage={opts.focused ? combinedStatus : ""}
-          innerWidth={opts.width}
-          isActive={opts.focused && modal === null && !leaderOpen}
-          onSelectTrace={onSelectTrace}
-          onSaveCassette={onSaveCassette}
-          onReplay={onReplayTrace}
-        />
-      );
+  // Help content reflects EITHER the open dialog (single column) OR Everywhere + current screen.
+  const helpSpec = (() => {
+    if (modal === "palette") {
+      return {
+        dialogMode: true,
+        areaTitle: "Commands",
+        areaEntries: [
+          ["Type", "Filter by CamelHumps"],
+          ["Up/Down", "Move selection"],
+          ["Enter", "Run selected command"],
+          ["Esc", "Cancel"],
+        ] as Array<[string, string]>,
+      };
     }
-    if (leaf.view === "eval") {
-      return (
-        <EvalRunner
-          runs={evalRuns}
-          activeDetail={activeEvalDetail}
-          statusMessage={opts.focused ? combinedStatus : ""}
-          innerWidth={opts.width}
-          isActive={opts.focused && modal === null && !leaderOpen}
-          onRunEval={onRunEval}
-          onExportEval={onExportEval}
-        />
-      );
+    if (modal === "models") {
+      return {
+        dialogMode: true,
+        areaTitle: "Select model",
+        areaEntries: [
+          ["Type", "Filter models"],
+          ["Up/Down", "Move selection"],
+          ["Enter", "Select model"],
+          ["Ctrl+R", "Refresh from proxy"],
+          ["Esc", "Cancel"],
+        ] as Array<[string, string]>,
+      };
     }
-    return (
-      <AgentWorkspace
-        sessions={sessions}
-        turns={pState ? pState.turns : turns}
-        activeThinking={pState ? pState.activeThinking : activeThinking}
-        activeText={pState ? pState.activeText : activeText}
-        activeStatus={pState ? pState.activeStatus : activeStatus}
-        activeModel={pState?.modelOverride ?? activeModel}
-        policyProfile={pState ? pState.policyProfile : currentProfile}
-        steps={pState ? pState.steps : steps}
-        steers={pState ? pState.steers : steers}
-        queuedRuns={pState ? pState.queuedRuns : queuedRuns}
-        models={models}
-        workspaceRoot={workspaceRoot}
-        proxyListen={health.proxy_listen}
-        pendingApproval={pState ? pState.pendingApproval : pendingApproval}
-        statusMessage={opts.focused ? combinedStatus : ""}
-        budgetSummary={pState ? pState.budgetSummary : budgetSummary}
-        compactedCount={pState ? pState.compactedCount : compactedCount}
-        viewportRows={Math.max(6, opts.height - 6)}
-        innerWidth={opts.width}
-        isActive={opts.focused && modal === null && !leaderOpen}
-        multiPane={opts.multiPane}
-        clearDraftSignal={opts.focused ? clearDraftSignal : 0}
-        injectedDraft={pState?.injectedDraft ?? null}
-        onComposerStateChange={opts.focused ? handleComposerStateChange : undefined}
-        onSlashTabConsumed={
-          opts.focused
-            ? () => {
-                slashTabConsumedRef.current = true;
-              }
-            : undefined
-        }
-        onSubmitPrompt={(p) => handleSlashOrPrompt(p, leaf.id)}
-        onSteerRun={(msg, mode) => onSteerRun?.(msg, mode, leaf.id)}
-        onPopQueued={() => onPopQueued?.(leaf.id)}
-        onClearQueue={() => onClearQueue?.(leaf.id)}
-        onCyclePolicyProfile={() => cycleLocalOrExternalProfile(leaf.id)}
-        onCancelRun={() => onCancelRun?.(leaf.id)}
-        onDecideApproval={(id, dec) => onDecideApproval?.(id, dec, leaf.id)}
-        onOpenModelPicker={() => {
-          onRefreshModels?.();
-          setModal("models");
-        }}
-        onOpenHelp={() => setModal("help")}
-      />
-    );
-  };
+    if (modal === "settings") {
+      return {
+        dialogMode: true,
+        areaTitle: "Settings",
+        areaEntries: [
+          ["Up/Down", "Preview theme"],
+          ["Left/Right", "Preview icon style"],
+          ["Tab", "Move focus"],
+          ["Ctrl+Enter", "Keep settings"],
+          ["Esc", "Cancel & revert"],
+        ] as Array<[string, string]>,
+      };
+    }
+    if (modal === "messages") {
+      return {
+        dialogMode: true,
+        areaTitle: "Messages",
+        areaEntries: [
+          ["Up/Down", "Move selection"],
+          ["Esc", "Close"],
+        ] as Array<[string, string]>,
+      };
+    }
+    if (modal === "stop_confirm" || modal === "quit_confirm") {
+      return {
+        dialogMode: true,
+        areaTitle: modal === "stop_confirm" ? "Stop instance" : "Unsaved draft",
+        areaEntries: [
+          ["Ctrl+Enter", "Confirm"],
+          ["Left/Right", "Move button focus"],
+          ["Space", "Press focused button"],
+          ["Esc", "Cancel"],
+        ] as Array<[string, string]>,
+      };
+    }
+    if (route.page === "home") {
+      return {
+        dialogMode: false,
+        areaTitle: "Instances",
+        areaEntries: [
+          ["Up/Down j/k", "Select instance"],
+          ["PgUp/PgDn", "Scroll page"],
+          ["Enter", "Open instance"],
+          ["N", "New instance"],
+          ["F", "Fork instance"],
+          ["X", "Stop running instance"],
+          ["Ctrl+F /", "Filter list"],
+          ["R", "Refresh"],
+        ] as Array<[string, string]>,
+      };
+    }
+    if (route.page === "agent") {
+      return {
+        dialogMode: false,
+        areaTitle: "Instance",
+        areaEntries: [
+          ["Enter", "Send prompt"],
+          ["Shift+Tab", "Cycle autonomy mode"],
+          ["Ctrl+R", "Send mode: queue/steer/now"],
+          ["Ctrl+S", "Inject steer now"],
+          ["Ctrl+K", "Pop queued / kill line"],
+          ["Ctrl+O", "Expand / fold tool calls"],
+          ["Ctrl+T", "Toggle thinking"],
+          ["PgUp/PgDn", "Scroll transcript"],
+          ["Esc", "Stop / blur / back home"],
+        ] as Array<[string, string]>,
+      };
+    }
+    if (route.page === "proxy") {
+      return {
+        dialogMode: false,
+        areaTitle: "Proxy",
+        areaEntries: [
+          ["Up/Down j/k", "Select trace"],
+          ["Ctrl+F /", "Filter traces"],
+          ["c", "Save cassette"],
+          ["r", "Replay trace"],
+        ] as Array<[string, string]>,
+      };
+    }
+    return {
+      dialogMode: false,
+      areaTitle: "Evals",
+      areaEntries: [
+        ["Up/Down j/k", "Select model row"],
+        ["Enter", "Toggle failing diffs"],
+        ["f", "Filter failing only"],
+        ["R", "Run replay suite"],
+        ["e", "Export report JSON"],
+      ] as Array<[string, string]>,
+    };
+  })();
 
-  const footerHints =
-    modal === "models"
-      ? "[↑/↓] select  [Enter] pick  [r] refresh  [Esc] close"
-      : modal === "help"
-        ? "[Esc/Enter/?/q] close"
-        : activeView === "agent"
-          ? effectiveTyping
-            ? "[Tab] tabs  [Ctrl+P] panes  [Ctrl+G] send  [Ctrl+M] models  [Esc] nav/cancel"
-            : "[p/Enter] type  [1-9/Tab] tabs  [Ctrl+P] panes  [m] models  [?] help  [q] detach"
-          : activeView === "proxy"
-            ? "[j/k] select  [c] cassette  [r] replay  [Ctrl+P] panes  [?] help  [q] detach"
-            : "[j/k] select  [Enter] diffs  [f] failing  [R] run  [Ctrl+P] panes  [q] detach";
+  const focusRegion = (() => {
+    if (helpOpen) return "Help";
+    if (modal === "palette") return "Commands";
+    if (modal === "models") return "Models";
+    if (modal === "settings") return "Settings";
+    if (modal === "messages") return "Messages";
+    if (modal === "stop_confirm") return "Stop instance";
+    if (modal === "quit_confirm") return "Confirm";
+    if (route.page === "home") return homeFiltering ? "Filter" : "Instances";
+    if (route.page === "proxy") return proxyFiltering ? "Filter" : "Proxy";
+    if (route.page === "eval") return "Evals";
+    if (effectiveApproval) return "Approval";
+    return composerTyping ? "Composer" : "Instance";
+  })();
+
+  const activeEntry = activeStatusEntry(statusLog);
+  const restingText =
+    route.page === "home"
+      ? `${sessions.length} instance${sessions.length === 1 ? "" : "s"}`
+      : route.page === "agent"
+        ? activeTitle || "New instance"
+        : route.page === "proxy"
+          ? `${traces.length} trace${traces.length === 1 ? "" : "s"}`
+          : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"}`;
+
+  const bodyActive = modal === null && !helpOpen && !goChordActive;
 
   return (
     <ThemeContext.Provider value={th}>
-      <Box flexDirection="column" width={termWidth} paddingX={1}>
-        {/* Top Cockpit Bar (frameless Solar Forge / Ollie) */}
-        <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-          <Box gap={1} flexWrap="wrap">
-            <Text bold color={th.gold}>
-              ✦ aid v{health.version}
+      <IconContext.Provider value={iconStyle}>
+        <Box flexDirection="column" width={termWidth} height={termHeight}>
+          {/* 1-row frameless top navigation header */}
+          <Box
+            width={termWidth}
+            paddingX={1}
+            justifyContent="space-between"
+            borderStyle="single"
+            borderBottom
+            borderTop={false}
+            borderLeft={false}
+            borderRight={false}
+            borderColor={th.border}
+          >
+            <Box gap={2}>
+              <Text bold color={th.gold}>
+                {iconGlyph("brand", iconStyle)}aid
+              </Text>
+              {route.page === "agent" ? (
+                <Text>
+                  <Text color={th.readOnly}>Instances</Text>
+                  <Text color={th.muted}> › </Text>
+                  <Text color={th.text} bold>
+                    {truncateText(activeTitle || route.sessionId || "New instance", 36)}
+                  </Text>
+                </Text>
+              ) : (
+                <>
+                  <Text color={route.page === "home" ? th.gold : th.readOnly} bold={route.page === "home"}>
+                    Instances
+                  </Text>
+                  <Text color={route.page === "proxy" ? th.gold : th.readOnly} bold={route.page === "proxy"}>
+                    Proxy{traces.length > 0 ? ` (${traces.length})` : ""}
+                  </Text>
+                  <Text color={route.page === "eval" ? th.gold : th.readOnly} bold={route.page === "eval"}>
+                    Evals
+                  </Text>
+                </>
+              )}
+            </Box>
+            <Text color={health.status === "ok" ? th.success : th.error}>
+              ● {health.status}
+              <Text color={th.readOnly}>  •  v{health.version}</Text>
             </Text>
-            {layout.tabs.map((t, idx) => {
-              const active = t.id === layout.activeTabId;
-              const baseLabel = defaultTabTitle(t);
-              const withCount =
-                baseLabel === "Proxy" && proxyBadgeCount > 0
-                  ? `Proxy (${proxyBadgeCount})`
-                  : baseLabel;
-              return (
-                <Badge
-                  key={t.id}
-                  label={`${idx + 1}:${withCount}`}
-                  color={active ? th.gold : th.subtext}
-                  bg={active ? th.activeBg : th.pillBg}
-                  bold={active}
-                />
-              );
-            })}
-            {activeTab.zoomed && (
-              <Badge label="ZOOM" color={th.vermilion} bg={th.pillBg} bold />
+          </Box>
+
+          {/* Main full-screen routed page OR centered modal overlay */}
+          <Box
+            flexGrow={1}
+            flexDirection="column"
+            paddingX={1}
+            paddingY={0}
+            justifyContent={modal !== null || helpOpen ? "center" : "flex-start"}
+            alignItems={modal !== null || helpOpen ? "center" : "flex-start"}
+            width={termWidth}
+          >
+            {helpOpen ? (
+              <HelpModal
+                areaTitle={helpSpec.areaTitle}
+                areaEntries={helpSpec.areaEntries}
+                globalEntries={GLOBAL_HELP}
+                dialogMode={helpSpec.dialogMode}
+                maxWidth={termWidth}
+                isActive={helpOpen}
+                onClose={() => setHelpOpen(false)}
+              />
+            ) : modal === "palette" ? (
+              <CommandPalette
+                commands={availableCommands}
+                isActive={modal === "palette"}
+                onRun={runPaletteCommand}
+                onClose={() => setModal(null)}
+              />
+            ) : modal === "models" ? (
+              <ModelPicker
+                models={models}
+                activeModel={effectiveModel}
+                isActive={modal === "models"}
+                onSelect={(id) => onSelectModel?.(id, route.page === "agent" ? route.sessionId : undefined)}
+                onRefresh={() => onRefreshModels?.()}
+                onClose={() => setModal(null)}
+              />
+            ) : modal === "settings" ? (
+              <SettingsDialog
+                initialTheme={themeId}
+                initialIconStyle={iconStyle}
+                isActive={modal === "settings"}
+                onPreview={(t, ic) => {
+                  setThemeId(t);
+                  setIconStyle(ic);
+                }}
+                onKeep={(t, ic) => {
+                  setThemeId(t);
+                  setIconStyle(ic);
+                  onSavePreferences?.(t, ic);
+                  addMessage("reply", "info", "Settings kept");
+                  setModal(null);
+                }}
+                onCancel={(t, ic) => {
+                  setThemeId(t);
+                  setIconStyle(ic);
+                  setModal(null);
+                }}
+              />
+            ) : modal === "messages" ? (
+              <MessagesDialog
+                entries={statusLog.entries}
+                isActive={modal === "messages"}
+                onClose={() => setModal(null)}
+              />
+            ) : modal === "stop_confirm" && stopTarget ? (
+              <ConfirmDialog
+                title="Stop instance"
+                lines={[
+                  `Stop "${truncateText(stopTarget.title || stopTarget.last_prompt || stopTarget.session_id, 52)}"?`,
+                  "The active run will be cancelled. Completed turns stay saved.",
+                ]}
+                actions={[
+                  { id: "stop", label: "Ctrl+Enter Stop", variant: "danger", isConfirm: true },
+                  { id: "cancel", label: "Esc Cancel", variant: "secondary", isCancel: true },
+                ]}
+                isActive={modal === "stop_confirm"}
+                onAction={(id) => {
+                  if (id === "stop") {
+                    onStopSession?.(stopTarget);
+                    addMessage("reply", "info", `Stopped ${stopTarget.session_id}`);
+                  }
+                  setStopTarget(null);
+                  setModal(null);
+                }}
+              />
+            ) : modal === "quit_confirm" ? (
+              <ConfirmDialog
+                title="Unsaved draft"
+                lines={[
+                  "You have unsent text in the composer.",
+                  "Discard it and detach? Running daemon jobs keep running.",
+                ]}
+                actions={[
+                  { id: "discard", label: "Ctrl+Enter Discard", variant: "danger", isConfirm: true },
+                  { id: "stay", label: "Esc Keep writing", variant: "secondary", isCancel: true },
+                ]}
+                isActive={modal === "quit_confirm"}
+                onAction={(id) => {
+                  setModal(null);
+                  if (id === "discard") exit();
+                }}
+              />
+            ) : route.page === "home" ? (
+              <InstancesHome
+                sessions={sessions}
+                proxyListen={health.proxy_listen}
+                lanes={health.lanes}
+                loading={homeLoading}
+                reloading={homeReloading}
+                loadError={homeLoadError}
+                innerWidth={innerWidth}
+                viewportRows={bodyHeight}
+                isActive={bodyActive}
+                onFilterFocusChange={setHomeFiltering}
+                onOpenSession={openSession}
+                onNewInstance={openNewInstance}
+                onForkSession={(sid) => onForkSession?.(sid)}
+                onRequestStopSession={(ses) => {
+                  if (ses.status === "running" || ses.status === "waiting_approval" || ses.status === "queued") {
+                    setStopTarget(ses);
+                    setModal("stop_confirm");
+                  } else {
+                    addMessage("reply", "info", "Instance is not running");
+                  }
+                }}
+                onRefresh={() => onRefreshSessions?.()}
+              />
+            ) : route.page === "proxy" ? (
+              <ProxyInspector
+                proxyListen={health.proxy_listen}
+                lanes={health.lanes}
+                traces={traces}
+                selectedDetail={selectedTraceDetail}
+                innerWidth={innerWidth}
+                viewportRows={bodyHeight}
+                isActive={bodyActive}
+                onFilterFocusChange={setProxyFiltering}
+                onSelectTrace={onSelectTrace}
+                onSaveCassette={onSaveCassette}
+                onReplay={onReplayTrace}
+              />
+            ) : route.page === "eval" ? (
+              <EvalRunner
+                runs={evalRuns}
+                activeDetail={activeEvalDetail}
+                innerWidth={innerWidth}
+                viewportRows={bodyHeight}
+                isActive={bodyActive}
+                onRunEval={onRunEval}
+                onExportEval={onExportEval}
+              />
+            ) : (
+              <AgentWorkspace
+                sessionTitle={activeTitle}
+                sessionId={route.sessionId}
+                sessions={sessions}
+                turns={currentAgentState ? currentAgentState.turns : turns}
+                activeThinking={currentAgentState ? currentAgentState.activeThinking : activeThinking}
+                activeText={currentAgentState ? currentAgentState.activeText : activeText}
+                activeStatus={effectiveStatus}
+                activeStartedAtMs={currentAgentState?.activeStartedAtMs}
+                activeModel={effectiveModel}
+                policyProfile={effectiveProfile}
+                steps={currentAgentState ? currentAgentState.steps : steps}
+                steers={currentAgentState ? currentAgentState.steers : steers}
+                queuedRuns={currentAgentState ? currentAgentState.queuedRuns : queuedRuns}
+                models={models}
+                workspaceRoot={effectiveSession?.workspace_root ?? workspaceRoot}
+                proxyListen={health.proxy_listen}
+                pendingApproval={effectiveApproval}
+                budgetSummary={currentAgentState ? currentAgentState.budgetSummary : budgetSummary}
+                compactedCount={currentAgentState ? currentAgentState.compactedCount : compactedCount}
+                viewportRows={Math.max(8, bodyHeight - 4)}
+                innerWidth={innerWidth}
+                isActive={bodyActive}
+                clearDraftSignal={clearDraftSignal}
+                injectedDraft={currentAgentState?.injectedDraft ?? null}
+                onComposerStateChange={handleComposerStateChange}
+                onSlashTabConsumed={() => {
+                  slashTabConsumedRef.current = true;
+                }}
+                onSubmitPrompt={(p) => handleSlashOrPrompt(p, route.sessionId)}
+                onSteerRun={(msg, mode) => onSteerRun?.(msg, mode, route.sessionId)}
+                onPopQueued={() => onPopQueued?.(route.sessionId)}
+                onClearQueue={() => onClearQueue?.(route.sessionId)}
+                onCyclePolicyProfile={() => {
+                  if (onCyclePolicyProfile) onCyclePolicyProfile(route.sessionId);
+                  else {
+                    setLocalProfile((p) => {
+                      const next = PROFILE_ORDER[(PROFILE_ORDER.indexOf(p) + 1) % PROFILE_ORDER.length]!;
+                      addMessage("reply", "info", `Autonomy mode: ${next}`);
+                      return next;
+                    });
+                  }
+                }}
+                onCancelRun={() => onCancelRun?.(route.sessionId)}
+                onDecideApproval={(id, dec) => onDecideApproval?.(id, dec, route.sessionId)}
+                onOpenModelPicker={() => {
+                  onRefreshModels?.();
+                  setModal("models");
+                }}
+                onOpenHelp={() => setHelpOpen(true)}
+                onBackHome={() => navigate({ page: "home" })}
+              />
             )}
           </Box>
-          <Box gap={1}>
-            <Text color={health.status === "ok" ? th.emerald : th.rose} bold>
-              ● {health.status} | PID {health.pid} | DB v{health.db_schema_version}
-            </Text>
-          </Box>
+
+          {/* MentalDesk full-width bottom status bar */}
+          <AppStatusBar
+            width={termWidth}
+            focusRegion={focusRegion}
+            chordText={goChordActive ? "Ctrl+G…  (H home · A agent · P proxy · E evals · M messages · T settings)" : ""}
+            messageText={activeEntry?.text ?? ""}
+            messageSeverity={activeEntry?.severity ?? "info"}
+            restingText={restingText}
+            unreadErrors={unreadErrorCount(statusLog)}
+            themeName={th.name}
+          />
         </Box>
-
-        <Divider width={termWidth - 2} />
-
-        {/* Active Tab Split Tree / Modal Overlay */}
-        <Box marginY={1} flexDirection="column">
-          {modal === "models" ? (
-            <ModelPicker
-              models={models}
-              activeModel={activePaneState?.modelOverride ?? activeModel}
-              isActive={modal === "models"}
-              onSelect={(id) => onSelectModel?.(id, activeLeaf.id)}
-              onRefresh={() => onRefreshModels?.()}
-              onClose={() => setModal(null)}
-            />
-          ) : modal === "help" ? (
-            <HelpModal
-              proxyListen={health.proxy_listen}
-              isActive={modal === "help"}
-              onClose={() => setModal(null)}
-            />
-          ) : (
-            <SplitRenderer
-              tab={activeTab}
-              width={termWidth - 2}
-              height={bodyHeight}
-              renderLeaf={renderLeaf}
-            />
-          )}
-        </Box>
-
-        <Divider width={termWidth - 2} />
-
-        {/* Bottom Dock / Leader Bar */}
-        {leaderOpen ? (
-          <PaneLeaderBar isActive={leaderOpen} onAction={handlePaneAction} />
-        ) : (
-          <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-            <Text color={th.muted}>{footerHints}</Text>
-            <Text color={th.muted}>
-              {th.name} · sock: {socketPath}
-            </Text>
-          </Box>
-        )}
-      </Box>
+      </IconContext.Provider>
     </ThemeContext.Provider>
   );
 }

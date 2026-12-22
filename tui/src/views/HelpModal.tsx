@@ -1,109 +1,101 @@
 import { Box, Text, useInput } from "ink";
 import React from "react";
-import { Divider, padCol, useTheme } from "./theme.js";
+import { useTheme } from "./theme.js";
+import { AppButton } from "./ui.js";
+
+export interface HelpSection {
+  heading: string;
+  entries: Array<[string, string]>;
+}
 
 export interface HelpModalProps {
-  proxyListen: string;
+  areaTitle: string;
+  areaEntries: Array<[string, string]>;
+  globalEntries?: Array<[string, string]>;
+  dialogMode?: boolean;
+  maxWidth?: number;
   isActive: boolean;
   onClose: () => void;
 }
 
-const KEYBINDS: Array<[string, string]> = [
-  ["Ctrl+P", "Pane/Tab leader (ghostty-union splits & tabs)"],
-  ["Tab / Shift+Tab", "Cycle tabs (when not autocompleting)"],
-  ["Shift+Tab (Agent)", "Cycle autonomy: strict / auto-edit / plan"],
-  ["Ctrl+G (Running)", "Cycle Enter mode: QUEUE / STEER / INTERRUPT"],
-  ["Ctrl+S (Running)", "Send draft immediately as inject steer"],
-  ["Ctrl+K", "Pop latest queued prompt back to composer"],
-  ["Ctrl+O", "Toggle compact vs verbose tool timeline"],
-  ["Ctrl+T", "Toggle collapsible Thinking block"],
-  ["Ctrl+M", "Open live llama-swap Model Picker"],
-  ["Ctrl+N", "Start a fresh session in active pane"],
-  ["Esc", "Cancel active run, or blur prompt to nav"],
-  ["PgUp / PgDn", "Scroll transcript history"],
-];
-
-const COMMANDS: Array<[string, string]> = [
-  ["/steer <msg>", "Inject steering update into active run"],
-  ["/now <msg>", "Interrupt current turn & redirect run"],
-  ["/queue <msg>", "Explicitly enqueue follow-up run"],
-  ["/pop", "Pop latest queued prompt into composer"],
-  ["/clearqueue", "Clear all queued runs for this session"],
-  ["/mode <prof>", "strict | auto-edit | plan"],
-  ["/split <r|d>", "Split pane right or down"],
-  ["/pane <cmd>", "zoom | close | swap | rotate | equal | detach"],
-  ["/tab <cmd>", "new | dup | close | rename <name>"],
-  ["/layout <cmd>", "save | single | cockpit | dual | trio"],
-  ["/theme <id>", "solar-forge | ollie"],
-  ["/model <name>", "Switch model (/models opens picker)"],
-];
+function padKey(s: string, w: number): string {
+  return s.length >= w ? `${s} ` : s + " ".repeat(w - s.length);
+}
 
 export function HelpModal({
-  proxyListen,
+  areaTitle,
+  areaEntries,
+  globalEntries = [],
+  dialogMode = false,
+  maxWidth = 92,
   isActive,
   onClose,
 }: HelpModalProps): React.ReactElement {
   const th = useTheme();
+  const stacked = dialogMode || maxWidth < 88;
+  const boxWidth = Math.min(maxWidth - 2, stacked ? 64 : 88);
 
   useInput(
-    (input, key) => {
+    (_input, key) => {
       if (!isActive) return;
-      if (key.escape || key.return || input === "?" || input === "q") {
+      if (key.escape) {
         onClose();
       }
     },
     { isActive },
   );
 
+  const renderColumn = (heading: string, rows: Array<[string, string]>) => (
+    <Box flexDirection="column" flexGrow={1}>
+      <Text bold color={th.text}>
+        {heading}
+      </Text>
+      <Box flexDirection="column" marginTop={1}>
+        {rows.map(([k, desc]) => (
+          <Text key={`${heading}-${k}-${desc}`}>
+            <Text color={th.gold}>{padKey(k, 16)}</Text>
+            <Text color={th.subtext}>{desc}</Text>
+          </Text>
+        ))}
+      </Box>
+    </Box>
+  );
+
   return (
     <Box
       flexDirection="column"
       borderStyle="round"
-      borderColor={th.gold}
+      borderColor={th.border}
       paddingX={2}
       paddingY={1}
+      width={boxWidth}
     >
-      <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-        <Text bold color={th.gold}>
-          ? Shortcuts, Queue/Steer &amp; Pane Controls
-        </Text>
-        <Text color={th.muted}>Proxy: http://{proxyListen}</Text>
-      </Box>
-      <Divider width={76} />
+      <Text bold color={th.text}>
+        {dialogMode ? `${areaTitle} — Keys` : "Help"}
+      </Text>
 
-      <Box marginTop={1} gap={3} flexWrap="wrap">
-        <Box flexDirection="column">
-          <Text bold color={th.text}>
-            Agent, Queue &amp; Steering
-          </Text>
-          {KEYBINDS.map(([k, desc]) => (
-            <Text key={k}>
-              <Text color={th.gold}>{padCol(k, 19)}</Text>
-              <Text color={th.subtext}>{desc}</Text>
-            </Text>
-          ))}
-        </Box>
-
-        <Box flexDirection="column">
-          <Text bold color={th.text}>
-            Slash Commands
-          </Text>
-          {COMMANDS.map(([cmd, desc]) => (
-            <Text key={cmd}>
-              <Text color={th.emerald}>{padCol(cmd, 15)}</Text>
-              <Text color={th.subtext}>{desc}</Text>
-            </Text>
-          ))}
-        </Box>
+      <Box
+        marginTop={1}
+        flexDirection={stacked ? "column" : "row"}
+        gap={stacked ? 1 : 3}
+      >
+        {dialogMode ? (
+          renderColumn(areaTitle, areaEntries)
+        ) : stacked ? (
+          <>
+            {renderColumn(areaTitle, areaEntries)}
+            {globalEntries.length > 0 && renderColumn("Everywhere", globalEntries)}
+          </>
+        ) : (
+          <>
+            {globalEntries.length > 0 && renderColumn("Everywhere", globalEntries)}
+            {renderColumn(areaTitle, areaEntries)}
+          </>
+        )}
       </Box>
 
-      <Box marginTop={1}>
-        <Text color={th.muted}>
-          Leader (Ctrl+P): <Text color={th.gold}>|/-</Text> split  <Text color={th.gold}>hjkl</Text> focus  <Text color={th.gold}>HJKL</Text> resize  <Text color={th.gold}>s/r/=/z/d/x</Text> layout  <Text color={th.accent}>t/D/[/]/1-9</Text> tabs  <Text color={th.teal}>v/c</Text> view  <Text color={th.emerald}>w</Text> save  <Text color={th.amber}>T</Text> theme
-        </Text>
-      </Box>
-      <Box marginTop={1}>
-        <Text color={th.muted}>Press [Esc], [Enter], [?], or [q] to close</Text>
+      <Box marginTop={1} justifyContent="flex-end">
+        <AppButton label="Esc Close" variant="secondary" />
       </Box>
     </Box>
   );

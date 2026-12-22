@@ -14,6 +14,7 @@ go_library(
         "//backend/internal/eval",
         "//backend/internal/gateway",
         "//backend/internal/runtime",
+        "//backend/internal/runtime/policy",
         "//backend/internal/store",
     ],
 )

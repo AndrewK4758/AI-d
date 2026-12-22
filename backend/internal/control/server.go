@@ -14,6 +14,7 @@ import (
 	"github.com/ak/aid/backend/internal/eval"
 	"github.com/ak/aid/backend/internal/gateway"
 	"github.com/ak/aid/backend/internal/runtime"
+	"github.com/ak/aid/backend/internal/runtime/policy"
 	"github.com/ak/aid/backend/internal/store"
 )
 
@@ -94,7 +95,7 @@ func (s *Server) ListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]controlapi.Session, 0, len(recs))
 	for _, rec := range recs {
-		out = append(out, sessionToAPI(rec))
+		out = append(out, s.enrichSessionAPI(rec))
 	}
 	writeJSON(w, http.StatusOK, controlapi.SessionListResponse{Sessions: out})
 }
@@ -390,28 +391,7 @@ func (s *Server) ListApprovals(w http.ResponseWriter, _ *http.Request) {
 	pending := s.cfg.Runtime.ListPendingApprovals()
 	out := make([]controlapi.ApprovalRequest, 0, len(pending))
 	for _, p := range pending {
-		var diffPtr *string
-		if p.DiffPreview != "" {
-			v := p.DiffPreview
-			diffPtr = &v
-		}
-		var expPtr *int64
-		if p.ExpiresAtNS > 0 {
-			v := p.ExpiresAtNS
-			expPtr = &v
-		}
-		out = append(out, controlapi.ApprovalRequest{
-			ApprovalId:     p.ApprovalID,
-			SessionId:      p.SessionID,
-			ToolName:       p.ToolName,
-			CapabilityTier: controlapi.ApprovalRequestCapabilityTier(p.CapabilityTier),
-			ArgsSummary:    p.ArgsSummary,
-			DiffPreview:    diffPtr,
-			SandboxProfile: p.SandboxProfile,
-			Status:         controlapi.ApprovalRequestStatus(p.Status),
-			CreatedAtNs:    p.CreatedAtNS,
-			ExpiresAtNs:    expPtr,
-		})
+		out = append(out, approvalToAPI(p))
 	}
 	writeJSON(w, http.StatusOK, controlapi.ApprovalListResponse{Approvals: out})
 }
@@ -587,6 +567,73 @@ func (s *Server) ClearSessionQueue(w http.ResponseWriter, _ *http.Request, sessi
 		SessionId:    sessionId,
 		ClearedCount: int64(cleared),
 	})
+}
+
+func (s *Server) GetSessionSnapshot(w http.ResponseWriter, r *http.Request, sessionId string) {
+	rec, err := s.cfg.Store.GetSession(r.Context(), sessionId)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+
+	resp := controlapi.SessionSnapshotResponse{
+		Session:          s.enrichSessionAPI(rec),
+		Queued:           []controlapi.RunSummary{},
+		PendingApprovals: []controlapi.ApprovalRequest{},
+		Turns:            []controlapi.SessionTurn{},
+	}
+	if s.cfg.Runtime != nil {
+		live := s.cfg.Runtime.SessionLiveSnapshot(sessionId)
+		if live.ActiveRun != nil {
+			rd := runDetailToAPI(*live.ActiveRun)
+			resp.ActiveRun = &rd
+		}
+		for _, qr := range live.Queued {
+			resp.Queued = append(resp.Queued, runSummaryToAPI(qr))
+		}
+		for _, p := range live.PendingApprovals {
+			resp.PendingApprovals = append(resp.PendingApprovals, approvalToAPI(p))
+		}
+		turns, terr := s.cfg.Runtime.ListSessionTurns(r.Context(), sessionId)
+		if terr != nil {
+			writeError(w, http.StatusInternalServerError, "storage_error", terr.Error())
+			return
+		}
+		for _, t := range turns {
+			var thinkPtr, namePtr, argsPtr, statusPtr *string
+			if t.Thinking != "" {
+				v := t.Thinking
+				thinkPtr = &v
+			}
+			if t.ToolName != "" {
+				v := t.ToolName
+				namePtr = &v
+			}
+			if t.ToolArgs != "" {
+				v := t.ToolArgs
+				argsPtr = &v
+			}
+			if t.ToolStatus != "" {
+				v := t.ToolStatus
+				statusPtr = &v
+			}
+			resp.Turns = append(resp.Turns, controlapi.SessionTurn{
+				Id:          t.ID,
+				Role:        controlapi.SessionTurnRole(t.Role),
+				Text:        t.Text,
+				Thinking:    thinkPtr,
+				ToolName:    namePtr,
+				ToolArgs:    argsPtr,
+				ToolStatus:  statusPtr,
+				CreatedAtNs: t.CreatedAtNS,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) ListTraces(w http.ResponseWriter, r *http.Request, params controlapi.ListTracesParams) {
@@ -886,6 +933,66 @@ func traceToAPI(rec store.ProxyTraceRecord) controlapi.ProxyTrace {
 		FallbackHops:   rec.FallbackHops,
 		CassetteSha256: cassPtr,
 		CreatedAtNs:    rec.CreatedAtNS,
+	}
+}
+
+func (s *Server) enrichSessionAPI(rec store.SessionRecord) controlapi.Session {
+	out := sessionToAPI(rec)
+	idle := controlapi.SessionStatus("idle")
+	if s.cfg.Runtime == nil {
+		out.Status = &idle
+		return out
+	}
+	live := s.cfg.Runtime.SessionLiveSnapshot(rec.SessionID)
+	st := controlapi.SessionStatus(live.Status)
+	out.Status = &st
+	if live.ActiveRun != nil {
+		rid := live.ActiveRun.RunID
+		out.ActiveRunId = &rid
+	}
+	if live.ActiveModel != "" {
+		m := live.ActiveModel
+		out.ActiveModel = &m
+	}
+	if n := int64(len(live.Queued)); n > 0 {
+		out.QueuedCount = &n
+	}
+	if n := int64(len(live.PendingApprovals)); n > 0 {
+		out.PendingApprovals = &n
+	}
+	if live.ActiveStartedAtNS > 0 {
+		ts := live.ActiveStartedAtNS
+		out.ActiveStartedAtNs = &ts
+	}
+	if live.LastPrompt != "" {
+		lp := live.LastPrompt
+		out.LastPrompt = &lp
+	}
+	return out
+}
+
+func approvalToAPI(p policy.PendingApproval) controlapi.ApprovalRequest {
+	var diffPtr *string
+	if p.DiffPreview != "" {
+		v := p.DiffPreview
+		diffPtr = &v
+	}
+	var expPtr *int64
+	if p.ExpiresAtNS > 0 {
+		v := p.ExpiresAtNS
+		expPtr = &v
+	}
+	return controlapi.ApprovalRequest{
+		ApprovalId:     p.ApprovalID,
+		SessionId:      p.SessionID,
+		ToolName:       p.ToolName,
+		CapabilityTier: controlapi.ApprovalRequestCapabilityTier(p.CapabilityTier),
+		ArgsSummary:    p.ArgsSummary,
+		DiffPreview:    diffPtr,
+		SandboxProfile: p.SandboxProfile,
+		Status:         controlapi.ApprovalRequestStatus(p.Status),
+		CreatedAtNs:    p.CreatedAtNS,
+		ExpiresAtNs:    expPtr,
 	}
 }
 

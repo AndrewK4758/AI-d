@@ -13,25 +13,12 @@ import type {
   Session,
 } from "./client/uds-client.js";
 import { App } from "./views/App.js";
-import {
-  closePane,
-  computeLeafRects,
-  createDefaultLayout,
-  createPresetLayout,
-  detachPaneToNewTab,
-  duplicateTab,
-  equalizeSplits,
-  focusDirection,
-  getActiveTab,
-  listLeaves,
-  newTab,
-  renameTab,
-  resizePane,
-  rotateSplit,
-  splitPane,
-  swapPane,
-  toggleZoom,
-} from "./views/layoutTree.js";
+import { layoutColumns, truncatePathStart } from "./views/columns.js";
+import { filterAndRank } from "./views/listFilter.js";
+import { formatAge, formatAgo, formatLocalAt, formatRunning, formatTook } from "./views/times.js";
+
+const nowMs = new Date(2026, 11, 22, 10, 30, 0).getTime(); // 22 Dec 2026 10:30 local
+const nowNs = nowMs * 1_000_000;
 
 const sampleHealth: HealthResponse = {
   status: "ok",
@@ -49,15 +36,46 @@ const sampleHealth: HealthResponse = {
 
 const sampleSessions: Session[] = [
   {
-    session_id: "ses_abc123",
+    session_id: "ses_idle",
     parent_id: null,
-    title: "Foundation Check",
+    title: "Cleanup old docs",
     agent_name: "coder",
     workspace_root: "/home/ak/projects/aid",
     policy_profile: "default-strict",
     state_json: "{}",
-    created_at_ns: 1000,
-    updated_at_ns: 1000,
+    created_at_ns: nowNs - 3600_000_000_000,
+    updated_at_ns: nowNs - 300_000_000_000,
+    status: "idle",
+    active_model: "auto",
+  },
+  {
+    session_id: "ses_run",
+    parent_id: null,
+    title: "RefactorRouterPage",
+    agent_name: "coder",
+    workspace_root: "/tmp/very/deep/nested/folder/workspace/alpha",
+    policy_profile: "auto-edit",
+    state_json: "{}",
+    created_at_ns: nowNs - 120_000_000_000,
+    updated_at_ns: nowNs - 15_000_000_000,
+    status: "running",
+    active_run_id: "run_1",
+    active_model: "local-gpu/auto",
+    active_started_at_ns: nowNs - 14_000_000_000,
+  },
+  {
+    session_id: "ses_apr",
+    parent_id: null,
+    title: "Edit main config",
+    agent_name: "coder",
+    workspace_root: "/home/ak/projects/aid",
+    policy_profile: "default-strict",
+    state_json: "{}",
+    created_at_ns: nowNs - 60_000_000_000,
+    updated_at_ns: nowNs - 5_000_000_000,
+    status: "waiting_approval",
+    active_model: "5080",
+    pending_approvals: 1,
   },
 ];
 
@@ -88,7 +106,7 @@ const sampleTraces: ProxyTrace[] = [
     repairs: ["xml_tool_call"],
     redaction_count: 1,
     fallback_hops: 0,
-    created_at_ns: 1766353200000000000,
+    created_at_ns: nowNs - 180_000_000_000,
   },
   {
     trace_id: "tr_2",
@@ -111,7 +129,7 @@ const sampleTraces: ProxyTrace[] = [
     repairs: [],
     redaction_count: 0,
     fallback_hops: 1,
-    created_at_ns: 1766353205000000000,
+    created_at_ns: nowNs - 60_000_000_000,
   },
 ];
 
@@ -123,85 +141,148 @@ const sampleDetail: ProxyTraceDetail = {
   response_preview: "{}",
 };
 
-describe("layoutTree ghostty-union split & tab engine", () => {
-  it("supports split, focus, resize, swap, rotate, equalize, zoom, MRU close, detach, and tabs", () => {
-    let l = createDefaultLayout();
-    assert.equal(l.tabs.length, 3);
-    assert.equal(listLeaves(getActiveTab(l).root).length, 1);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-    // Split right & down
-    l = splitPane(l, "pane_1", "horizontal", "proxy");
-    let tab = getActiveTab(l);
-    assert.equal(listLeaves(tab.root).length, 2);
-    const secondId = tab.activePaneId;
-    assert.notEqual(secondId, "pane_1");
+describe("MentalDesk formatting, filtering, and column layout utilities", () => {
+  it("formats relative ages, ago labels, local timestamps, durations, and running clocks", () => {
+    assert.equal(formatAge(nowMs - 20_000, nowMs), "now");
+    assert.equal(formatAgo(nowMs - 20_000, nowMs), "now");
+    assert.equal(formatAge(nowMs - 5 * 60_000, nowMs), "5m");
+    assert.equal(formatAgo(nowMs - 5 * 60_000, nowMs), "5m ago");
+    assert.equal(formatAge(nowMs - 89 * 60_000, nowMs), "89m");
+    assert.equal(formatAge(nowMs - 91 * 60_000, nowMs), "2h");
+    assert.equal(formatAge(nowMs - 35 * 3600_000, nowMs), "35h");
+    assert.equal(formatAge(nowMs - 37 * 3600_000, nowMs), "2d");
+    const nov9 = new Date(2026, 10, 9, 12, 0, 0).getTime();
+    assert.equal(formatAge(nov9, nowMs), "9 Nov");
+    const nov9Old = new Date(2025, 10, 9, 12, 0, 0).getTime();
+    assert.equal(formatAge(nov9Old, nowMs), "9 Nov 2025");
 
-    // Focus left back to pane_1
-    l = focusDirection(l, -1, 0);
-    assert.equal(getActiveTab(l).activePaneId, "pane_1");
+    assert.equal(formatLocalAt(new Date(2026, 11, 22, 9, 30, 0).getTime(), nowMs), "09:30");
+    assert.equal(formatLocalAt(new Date(2026, 10, 14, 9, 30, 0).getTime(), nowMs), "14 Nov 09:30");
+    assert.equal(formatLocalAt(new Date(2025, 10, 14, 9, 30, 0).getTime(), nowMs), "14 Nov 2025 09:30");
 
-    // Resize horizontal ratio and verify rects
-    l = resizePane(l, "pane_1", 1, 0, 0.1);
-    const rects = computeLeafRects(getActiveTab(l).root, 100, 40);
-    assert.equal(rects.length, 2);
-    assert.ok(rects[0]!.w > rects[1]!.w);
+    assert.equal(formatTook(45_000), "45s");
+    assert.equal(formatTook(5 * 60_000), "5m");
+    assert.equal(formatTook((4 * 60 + 5) * 60_000), "4h 5m");
+    assert.equal(formatTook(2 * 3600_000), "2h");
+    assert.equal(formatTook((2 * 24 + 4) * 3600_000), "2d 4h");
 
-    // Equalize restores 50/50
-    l = equalizeSplits(l);
-    const eqRects = computeLeafRects(getActiveTab(l).root, 101, 40);
-    assert.equal(eqRects[0]!.w, 50);
-    assert.equal(eqRects[1]!.w, 50);
+    assert.equal(formatRunning(8_000), "0:08");
+    assert.equal(formatRunning(62_000), "1:02");
+    assert.equal(formatRunning(3723_000), "1:02:03");
+  });
 
-    // Swap panes flips order
-    l = swapPane(l, "pane_1", 1, 0);
-    assert.equal(listLeaves(getActiveTab(l).root)[0]!.id, secondId);
+  it("ranks CamelHumps ahead of substring matches and keeps original order on ties", () => {
+    const items = ["other_gotodef", "GoToDefinition", "goto_def_helper", "unrelated"];
+    assert.deepEqual(
+      filterAndRank(items, "gtd", (s) => s),
+      ["GoToDefinition"],
+    );
+    assert.deepEqual(
+      filterAndRank(["GrammarPickerView.cs", "ViewItem.cs"], "iew", (s) => s),
+      ["GrammarPickerView.cs", "ViewItem.cs"],
+    );
+    assert.deepEqual(
+      filterAndRank(["src/a/foo.ts", "src/views/App.tsx"], "sr/ap", (s) => s),
+      ["src/views/App.tsx"],
+    );
+  });
 
-    // Rotate changes horizontal -> vertical
-    l = rotateSplit(l, secondId);
-    const rootNode = getActiveTab(l).root;
-    assert.equal(rootNode.kind, "split");
-    if (rootNode.kind === "split") assert.equal(rootNode.orientation, "vertical");
-
-    // Zoom toggles cleanly
-    l = toggleZoom(l);
-    assert.equal(getActiveTab(l).zoomed, true);
-    l = toggleZoom(l);
-    assert.equal(getActiveTab(l).zoomed, false);
-
-    // Detach creates a new tab
-    const beforeTabs = l.tabs.length;
-    l = detachPaneToNewTab(l, secondId);
-    assert.equal(l.tabs.length, beforeTabs + 1);
-
-    // New, duplicate, rename, close
-    l = newTab(l, "agent", "Scratch");
-    l = renameTab(l, l.activeTabId, "Renamed");
-    assert.equal(getActiveTab(l).customTitle, "Renamed");
-    l = duplicateTab(l);
-    assert.equal(getActiveTab(l).customTitle, "Renamed (copy)");
-
-    // Preset cockpit & trio
-    const cockpit = createPresetLayout("cockpit");
-    assert.equal(listLeaves(cockpit.tabs[0]!.root).length, 2);
-    const trio = createPresetLayout("trio");
-    assert.equal(listLeaves(trio.tabs[0]!.root).length, 3);
-
-    // Close pane restores MRU focus
-    let t = splitPane(createDefaultLayout(), "pane_1", "horizontal", "agent");
-    const pNew = getActiveTab(t).activePaneId;
-    t = closePane(t, pNew);
-    assert.equal(listLeaves(getActiveTab(t).root).length, 1);
-    assert.equal(getActiveTab(t).activePaneId, "pane_1");
+  it("lays out columns with 2-space gaps, start-truncated paths, and never-cut numbers", () => {
+    assert.equal(truncatePathStart("/tmp/deep/nested/code/aid", 14), "…sted/code/aid");
+    const rows = [
+      { name: "VeryLongInstanceTitleHere", path: "/tmp/deep/nested/workspace", count: 42, age: "5m" },
+    ];
+    const laid = layoutColumns(
+      [
+        { id: "name", header: "NAME", kind: "name", minWidth: 10, value: (r) => r.name },
+        { id: "path", header: "PATH", kind: "path", minWidth: 10, value: (r) => r.path },
+        { id: "count", header: "RUNS", kind: "number", value: (r) => String(r.count) },
+        { id: "age", header: "AGE", kind: "age", value: (r) => r.age },
+      ],
+      rows,
+      36,
+    );
+    const cells = laid.formatRowCells(rows[0]!);
+    const countIdx = laid.columns.findIndex((c) => c.def.id === "count");
+    if (countIdx >= 0) assert.equal(cells[countIdx]!.trim(), "42");
+    assert.ok(laid.columns.every((c) => c.def.id !== "name" || cells[0]!.includes("…")));
   });
 });
 
-describe("App Ink TUI shell, Queue/Steer, and ghostty-union Pane/Tab leader", () => {
-  it("renders Solar Forge shell, switches tabs via Tab/Esc+1/2/3, navigates traces, and triggers save/replay", async () => {
-    const saved: string[] = [];
-    const replayed: string[] = [];
-    const selected: string[] = [];
-    const runCalls: Array<[string, string]> = [];
+describe("Page-View Router & MentalDesk TUI", () => {
+  it("opens on Instances Home sorted by priority, filters with Ctrl+F, navigates to instance/new, and guards stop confirm dialog", async () => {
+    const opened: string[] = [];
+    const stopped: string[] = [];
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        socketPath: sampleHealth.control_socket,
+        onOpenSession: (id) => opened.push(id),
+        onStopSession: (s) => stopped.push(s.session_id),
+      }),
+    );
+    try {
+      const f0 = inst.lastFrame() ?? "";
+      assert.match(f0, /Instances/);
+      assert.match(f0, /Press F1 for help/);
+      assert.match(f0, /Solar Forge/);
+      assert.doesNotMatch(f0, /Ctrl\+P/);
 
+      // Priority order: waiting_approval -> running -> idle
+      const iApr = f0.indexOf("Edit main config");
+      const iRun = f0.indexOf("RefactorRouterPage");
+      const iIdle = f0.indexOf("Cleanup old docs");
+      assert.ok(iApr >= 0 && iRun > iApr && iIdle > iRun, "Expected priority ordering on Home");
+
+      // Ctrl+F CamelHumps filter ("rrp" matches RefactorRouterPage)
+      inst.stdin.write("\x06");
+      await sleep(20);
+      inst.stdin.write("rrp");
+      await sleep(25);
+      const fFilter = inst.lastFrame() ?? "";
+      assert.match(fFilter, /RefactorRouterPage/);
+      assert.doesNotMatch(fFilter, /Cleanup old docs/);
+      assert.match(fFilter, /1 instance/);
+
+      // Esc clears filter, arrow down selects running row, X opens ConfirmDialog
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      inst.stdin.write("j");
+      await sleep(20);
+      inst.stdin.write("x");
+      await sleep(25);
+      const fConfirm = inst.lastFrame() ?? "";
+      assert.match(fConfirm, /Stop instance/);
+      assert.match(fConfirm, /Ctrl\+Enter Stop/);
+      assert.match(fConfirm, /Esc Cancel/);
+
+      // Enter MUST NOT confirm dialog
+      inst.stdin.write("\r");
+      await sleep(25);
+      assert.equal(stopped.length, 0);
+      assert.match(inst.lastFrame() ?? "", /Stop instance/);
+
+      // Ctrl+Enter (Kitty CSI-u or legacy raw) confirms stop
+      inst.stdin.write("\x1b[13;5u");
+      await sleep(25);
+      assert.deepEqual(stopped, ["ses_run"]);
+
+      // Enter opens selected instance
+      inst.stdin.write("\r");
+      await sleep(25);
+      assert.equal(opened.length, 1);
+      assert.match(inst.lastFrame() ?? "", /Instances ›/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports Ctrl+G routing, F1 context Help, Ctrl+E Command Palette, Settings live preview/revert/keep, and Messages unread badge", async () => {
+    let savedPrefs: [string, string] | null = null;
     const evalDetail: EvalRunDetail = {
       eval_run_id: "eval_99",
       suite_name: "tool-repair-v1",
@@ -252,80 +333,120 @@ describe("App Ink TUI shell, Queue/Steer, and ghostty-union Pane/Tab leader", ()
         traces: sampleTraces,
         selectedTraceDetail: sampleDetail,
         activeEvalDetail: evalDetail,
+        statusMessage: "Run failed: test error news",
+        statusMessageSeverity: "error",
+        statusMessageKind: "news",
+        statusMessageSeq: 1,
         socketPath: sampleHealth.control_socket,
-        onSelectTrace: (id) => selected.push(id),
-        onSaveCassette: (id) => saved.push(id),
-        onReplayTrace: (tr) => replayed.push(tr.trace_id),
-        onRunEval: (s, m) => runCalls.push([s, m]),
+        onSavePreferences: (t, ic) => {
+          savedPrefs = [t, ic];
+        },
       }),
     );
     try {
-      const frame1 = inst.lastFrame() ?? "";
-      assert.match(frame1, /aid v0\.1\.0/);
-      assert.match(frame1, /PID 4242 \| DB v1/);
-      assert.match(frame1, /Agent Workspace/);
-      assert.match(frame1, /ses_abc123/);
-      assert.match(frame1, /http:\/\/127\.0\.0\.1:4000/);
+      await sleep(25);
+      // Unread error badge appears in status bar
+      assert.match(inst.lastFrame() ?? "", /⚠ 1/);
 
-      inst.stdin.write("\t");
-      await new Promise((r) => setTimeout(r, 25));
-      const frame2 = inst.lastFrame() ?? "";
-      assert.match(frame2, /Live Proxy Inspector/);
-      assert.match(frame2, /claude-code/);
-      assert.match(frame2, /anth->oai/);
-      assert.match(frame2, /xml_tool_call/);
-      assert.match(frame2, /RAW:/);
-      assert.match(frame2, /REPAIRED:/);
-
-      inst.stdin.write("c");
-      inst.stdin.write("r");
-      inst.stdin.write("j");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.deepEqual(saved, ["tr_1"]);
-      assert.deepEqual(replayed, ["tr_1"]);
-      assert.ok(selected.includes("tr_2"));
-
-      inst.stdin.write("3");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /Eval & Cassette Runner/);
-      assert.match(inst.lastFrame() ?? "", /local-gpu\/qwen3/);
-
-      inst.stdin.write("f");
-      await new Promise((r) => setTimeout(r, 20));
-      const filtered = inst.lastFrame() ?? "";
-      assert.match(filtered, /FILTER: FAILING/);
-      assert.doesNotMatch(filtered, /cloud-fast\/gemini/);
-
-      inst.stdin.write("\r");
-      inst.stdin.write("R");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /arg mismatch/);
-      assert.deepEqual(runCalls, [["tool-repair-v1", "replay"]]);
-
-      inst.stdin.write("1");
-      await new Promise((r) => setTimeout(r, 20));
+      // F1 opens Help with Everywhere + Instances
+      inst.stdin.write("\x1bOP");
+      await sleep(25);
+      const fHelp = inst.lastFrame() ?? "";
+      assert.match(fHelp, /Everywhere/);
+      assert.match(fHelp, /Instances/);
+      assert.match(fHelp, /Esc Close/);
       inst.stdin.write("\x1b");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /Nav mode/);
-      inst.stdin.write("2");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /Live Proxy Inspector/);
+      await sleep(20);
+
+      // Ctrl+G P routes to Proxy
+      inst.stdin.write("\x07");
+      await sleep(15);
+      inst.stdin.write("p");
+      await sleep(25);
+      const fProxy = inst.lastFrame() ?? "";
+      assert.match(fProxy, /claude-code/);
+      assert.match(fProxy, /anth->oai/);
+      assert.match(fProxy, /RAW:/);
+
+      // Ctrl+G E routes to Evals
+      inst.stdin.write("\x07");
+      await sleep(15);
+      inst.stdin.write("e");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /local-gpu\/qwen3/);
+      inst.stdin.write("f");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /cloud-fast\/gemini/);
+
+      // Ctrl+G M opens Messages and clears unread error count
+      inst.stdin.write("\x07");
+      await sleep(15);
+      inst.stdin.write("m");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /test error news/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /⚠ 1/);
+
+      // Ctrl+G T opens Settings, live previews Ollie, Esc reverts to Solar Forge
+      inst.stdin.write("\x07");
+      await sleep(15);
+      inst.stdin.write("t");
+      await sleep(25);
+      inst.stdin.write("j");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Ollie/);
+      assert.match(inst.lastFrame() ?? "", /Appearance •/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Solar Forge/);
+      assert.equal(savedPrefs, null);
+
+      // Re-open Settings, pick Ollie, Ctrl+Enter keeps it
+      inst.stdin.write("\x07");
+      await sleep(15);
+      inst.stdin.write("t");
+      await sleep(20);
+      inst.stdin.write("j");
+      await sleep(20);
+      inst.stdin.write("\x1b[13;5u");
+      await sleep(25);
+      assert.deepEqual(savedPrefs, ["ollie", "plain"]);
+      assert.match(inst.lastFrame() ?? "", /Ollie/);
+
+      // Ctrl+E opens Command Palette and filters via CamelHumps
+      inst.stdin.write("\x05");
+      await sleep(20);
+      inst.stdin.write("gi");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Go to Instances/);
+      inst.stdin.write("\r");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /Edit main config/);
     } finally {
       inst.unmount();
     }
   });
 
-  it("supports running composer queue/steer modes, Shift+Tab profile cycling, Antigravity steps, and Ctrl+P pane/tab leader", async () => {
+  it("supports AgentWorkspace tool folding, Ctrl+R send mode, Shift+Tab profile, MentalDesk approval dialog, and unsaved draft prompt", async () => {
     const steered: Array<[string, string]> = [];
-    let popped = 0;
+    const decisions: Array<[string, string]> = [];
 
     const inst = render(
       React.createElement(App, {
         health: sampleHealth,
         sessions: sampleSessions,
         models: sampleModels,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
         activeStatus: "running",
         activeText: "Working on it...",
+        turns: [
+          { id: "u1", role: "user", text: "Check repo" },
+          { id: "t1", role: "tool", text: 'fs_read [read_only] {"path":"a.go"}' },
+          { id: "t2", role: "tool", text: "fs_read -> ok: read 10 lines" },
+          { id: "t3", role: "tool", text: 'fs_read [read_only] {"path":"b.go"}' },
+          { id: "t4", role: "tool", text: "fs_read -> error: permission denied" },
+        ],
         steps: [
           { title: "Scan files", status: "done" },
           { title: "Edit handler", status: "in_progress" },
@@ -336,87 +457,55 @@ describe("App Ink TUI shell, Queue/Steer, and ghostty-union Pane/Tab leader", ()
         queuedRuns: [{ run_id: "run_q1", prompt: "run full suite", queue_position: 1 }],
         socketPath: sampleHealth.control_socket,
         onSteerRun: (msg, mode) => steered.push([msg, mode]),
-        onPopQueued: () => {
-          popped += 1;
-          return "run full suite";
-        },
       }),
     );
     try {
       const f0 = inst.lastFrame() ?? "";
-      assert.match(f0, /\[QUEUE\]/);
+      // Folded tool run + separate failed tool row
+      assert.match(f0, /Read\(b\.go\) \(\+1\)/);
+      assert.match(f0, /Read \(failed\)/);
       assert.match(f0, /Steps 1\/2/);
-      assert.match(f0, /Scan files/);
-      assert.match(f0, /Edit handler/);
-      assert.match(f0, /Steer \[inject\]/);
-      assert.match(f0, /Queued \(1\)/);
-      assert.match(f0, /strict/);
+      assert.match(f0, /Esc stop/);
+      assert.match(f0, /\[QUEUE\]/);
 
-      // Shift+Tab cycles autonomy profile: strict -> auto-edit -> plan
+      // Ctrl+O expands individual tool calls
+      inst.stdin.write("\x0f");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /fs_read -> ok/);
+
+      // Shift+Tab cycles autonomy profile
       inst.stdin.write("\x1b[Z");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.match(inst.lastFrame() ?? "", /auto-edit/);
-      inst.stdin.write("\x1b[Z");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /plan/);
 
-      // Ctrl+G cycles QUEUE -> STEER -> INTERRUPT
-      inst.stdin.write("\x07");
-      await new Promise((r) => setTimeout(r, 20));
+      // Ctrl+R cycles QUEUE -> STEER
+      inst.stdin.write("\x12");
+      await sleep(20);
       assert.match(inst.lastFrame() ?? "", /\[STEER\]/);
       inst.stdin.write("keep diffs small");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       inst.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.deepEqual(steered, [["keep diffs small", "inject"]]);
 
-      inst.stdin.write("\x07");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /\[INTERRUPT\]/);
-
-      // Ctrl+K pops queued run into composer
-      inst.stdin.write("\x0b");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(popped, 1);
-      assert.match(inst.lastFrame() ?? "", /run full suite▏/);
-
-      // Ctrl+P leader: split right, zoom, new tab, toggle theme Ollie
-      inst.stdin.write("\x10");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /PANE\/TAB/);
-      inst.stdin.write("|");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.match(inst.lastFrame() ?? "", /● focused/);
-
-      inst.stdin.write("\x10");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("z");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /ZOOM/);
-
-      inst.stdin.write("\x10");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("t");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /4:Agent/);
-
-      inst.stdin.write("\x10");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("T");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /Ollie/);
+      // Unsaved draft triggers MentalDesk confirm dialog on Ctrl+Q
+      inst.stdin.write("wip prompt");
+      await sleep(20);
+      inst.stdin.write("\x11");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /Unsaved draft/);
+      assert.match(inst.lastFrame() ?? "", /Ctrl\+Enter Discard/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /Unsaved draft/);
     } finally {
       inst.unmount();
     }
-  });
 
-  it("supports always-ready composer typing, slash autocomplete, model picker, thinking toggle, and HITL approvals", async () => {
-    const submitted: string[] = [];
-    const decisions: Array<[string, string]> = [];
-    const pickedModels: string[] = [];
+    // HITL Approval Dialog: Enter does nothing, focus starts on Deny, Ctrl+Enter allows once, S allows session
     const approval: ApprovalRequest = {
       approval_id: "apr_42",
-      session_id: "ses_abc123",
+      session_id: "ses_apr",
       tool_name: "fs_edit",
       capability_tier: "workspace_write",
       args_summary: '{"path":"main.go"}',
@@ -425,90 +514,40 @@ describe("App Ink TUI shell, Queue/Steer, and ghostty-union Pane/Tab leader", ()
       status: "pending",
       created_at_ns: 1000,
     };
-
-    const inst = render(
-      React.createElement(App, {
-        health: sampleHealth,
-        sessions: sampleSessions,
-        models: sampleModels,
-        activeThinking: "checking imports first",
-        activeText: "Ready to edit.",
-        activeStatus: "waiting_approval",
-        pendingApproval: approval,
-        budgetSummary: "cost: $0.42 (day $1.10)",
-        compactedCount: 2,
-        socketPath: sampleHealth.control_socket,
-        onSubmitPrompt: (p) => submitted.push(p),
-        onSelectModel: (m) => pickedModels.push(m),
-        onDecideApproval: (id, d) => decisions.push([id, d]),
-      }),
-    );
-    try {
-      const f0 = inst.lastFrame() ?? "";
-      assert.match(f0, /compacted: 2/);
-      assert.match(f0, /cost: \$0\.42/);
-      assert.match(f0, /Thought \(22 chars\) ▸/);
-      assert.doesNotMatch(f0, /checking imports first/);
-      assert.match(f0, /APPROVAL REQUIRED \[workspace_write\]/);
-      assert.match(f0, /Tool: fs_edit/);
-      assert.match(f0, /\+ new/);
-
-      inst.stdin.write("\x14");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /checking imports first/);
-
-      inst.stdin.write("a");
-      inst.stdin.write("s");
-      inst.stdin.write("d");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(decisions, [
-        ["apr_42", "approve_once"],
-        ["apr_42", "approve_session"],
-        ["apr_42", "deny"],
-      ]);
-    } finally {
-      inst.unmount();
-    }
-
     const inst2 = render(
       React.createElement(App, {
         health: sampleHealth,
         sessions: sampleSessions,
         models: sampleModels,
+        initialRoute: { page: "agent", sessionId: "ses_apr" },
+        activeStatus: "waiting_approval",
+        pendingApproval: approval,
         socketPath: sampleHealth.control_socket,
-        onSubmitPrompt: (p) => submitted.push(p),
-        onSelectModel: (m) => pickedModels.push(m),
+        onDecideApproval: (id, d) => decisions.push([id, d]),
       }),
     );
     try {
-      inst2.stdin.write("hello 2q");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst2.lastFrame() ?? "", /❯ hello 2q▏/);
-      inst2.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.deepEqual(submitted, ["hello 2q"]);
+      const fa = inst2.lastFrame() ?? "";
+      assert.match(fa, /Ctrl\+Enter Allow once/);
+      assert.match(fa, /S Allow session/);
+      assert.match(fa, /Esc Deny/);
+      assert.doesNotMatch(fa, /\[a\] Approve/);
 
-      inst2.stdin.write("/mo");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst2.lastFrame() ?? "", /\/model/);
-      inst2.stdin.write("\t");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst2.lastFrame() ?? "", /❯ \/model ▏/);
-      inst2.stdin.write("\x15");
-      await new Promise((r) => setTimeout(r, 20));
+      // Enter must NOT approve or deny
+      inst2.stdin.write("\r");
+      await sleep(20);
+      assert.deepEqual(decisions, []);
 
-      inst2.stdin.write("/models");
-      await new Promise((r) => setTimeout(r, 20));
-      inst2.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.match(inst2.lastFrame() ?? "", /Select Model/);
-      assert.match(inst2.lastFrame() ?? "", /160K/);
-      inst2.stdin.write("j");
-      inst2.stdin.write("j");
-      await new Promise((r) => setTimeout(r, 20));
-      inst2.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.deepEqual(pickedModels, ["5080"]);
+      // Ctrl+Enter approves once, S approves session, Esc denies
+      inst2.stdin.write("\x1b[13;5u");
+      inst2.stdin.write("s");
+      inst2.stdin.write("\x1b");
+      await sleep(20);
+      assert.deepEqual(decisions, [
+        ["apr_42", "approve_once"],
+        ["apr_42", "approve_session"],
+        ["apr_42", "deny"],
+      ]);
     } finally {
       inst2.unmount();
     }

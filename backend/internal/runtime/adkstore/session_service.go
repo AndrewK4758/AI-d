@@ -50,8 +50,13 @@ func (s *SessionService) Create(ctx context.Context, req *session.CreateRequest)
 	if pp, ok := stateMap["policy_profile"].(string); ok && pp != "" {
 		policyProfile = pp
 	}
+	title := ""
+	if t, ok := stateMap["title"].(string); ok && strings.TrimSpace(t) != "" {
+		title = strings.TrimSpace(t)
+	}
 	rec, err := s.store.CreateSession(ctx, store.CreateSessionParams{
 		SessionID:     req.SessionID,
+		Title:         title,
 		AgentName:     defaultIfEmpty(req.AppName, "aid"),
 		WorkspaceRoot: workspace,
 		PolicyProfile: policyProfile,

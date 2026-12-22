@@ -8,8 +8,19 @@ import type {
   SteerRecord,
   StepItem,
 } from "../client/uds-client.js";
+import { isCtrlEnterKey, useRawSpecialKeys } from "./keys.js";
 import { MarkdownText } from "./MarkdownText.js";
-import { Badge, Divider, Spinner, formatCtx, progressBar, truncateText, useTheme } from "./theme.js";
+import {
+  deriveAppSchemes,
+  formatCtx,
+  iconGlyph,
+  progressBar,
+  truncateText,
+  useIcons,
+  useTheme,
+} from "./theme.js";
+import { formatRunning } from "./times.js";
+import { AlertBlock, AppButton, InlineSpinner, PaintedInput, ScrollRail } from "./ui.js";
 
 export type PolicyProfile = "default-strict" | "auto-edit" | "plan-readonly";
 export type ComposerSendMode = "queue" | "steer" | "interrupt";
@@ -34,11 +45,14 @@ export interface ComposerState {
 }
 
 export interface AgentWorkspaceProps {
+  sessionTitle?: string;
+  sessionId?: string;
   sessions: Session[];
   turns: TurnItem[];
   activeThinking: string;
   activeText: string;
   activeStatus: string;
+  activeStartedAtMs?: number;
   activeModel?: string;
   policyProfile?: PolicyProfile;
   steps?: StepItem[];
@@ -48,13 +62,11 @@ export interface AgentWorkspaceProps {
   workspaceRoot?: string;
   proxyListen?: string;
   pendingApproval: ApprovalRequest | null;
-  statusMessage: string;
   budgetSummary?: string;
   compactedCount?: number;
   viewportRows?: number;
   innerWidth?: number;
   isActive: boolean;
-  multiPane?: boolean;
   clearDraftSignal?: number;
   injectedDraft?: { seq: number; text: string } | null;
   onComposerStateChange?: (state: ComposerState) => void;
@@ -68,6 +80,7 @@ export interface AgentWorkspaceProps {
   onDecideApproval?: (approvalId: string, decision: "approve_once" | "approve_session" | "deny") => void;
   onOpenModelPicker?: () => void;
   onOpenHelp?: () => void;
+  onBackHome?: () => void;
 }
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
@@ -77,18 +90,16 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
   { cmd: "/pop", desc: "Pop latest queued prompt to edit", complete: "/pop" },
   { cmd: "/clearqueue", desc: "Cancel all queued runs", complete: "/clearqueue" },
   { cmd: "/model", desc: "Switch active model", complete: "/model " },
-  { cmd: "/models", desc: "Open live Model Picker", complete: "/models" },
+  { cmd: "/models", desc: "Open model picker", complete: "/models" },
   { cmd: "/mode", desc: "strict | auto-edit | plan", complete: "/mode " },
-  { cmd: "/split", desc: "Split pane right (r) or down (d)", complete: "/split " },
-  { cmd: "/pane", desc: "zoom|close|swap|rotate|equal|detach", complete: "/pane " },
-  { cmd: "/tab", desc: "new|dup|close|rename <name>", complete: "/tab " },
-  { cmd: "/layout", desc: "save|single|cockpit|dual|trio", complete: "/layout " },
-  { cmd: "/theme", desc: "solar-forge | ollie", complete: "/theme " },
-  { cmd: "/new", desc: "Start a fresh session", complete: "/new" },
+  { cmd: "/home", desc: "Return to Instances list", complete: "/home" },
+  { cmd: "/proxy", desc: "Open Proxy screen", complete: "/proxy" },
+  { cmd: "/eval", desc: "Open Evals screen", complete: "/eval" },
+  { cmd: "/settings", desc: "Open Settings dialog", complete: "/settings" },
+  { cmd: "/messages", desc: "Open Messages log", complete: "/messages" },
+  { cmd: "/new", desc: "Start a new instance", complete: "/new" },
   { cmd: "/clear", desc: "Clear visible transcript", complete: "/clear" },
-  { cmd: "/proxy", desc: "Open Proxy Inspector tab", complete: "/proxy" },
-  { cmd: "/eval", desc: "Open Eval Runner tab", complete: "/eval" },
-  { cmd: "/help", desc: "Show shortcuts & commands", complete: "/help" },
+  { cmd: "/help", desc: "Open Help (F1)", complete: "/help" },
   { cmd: "/quit", desc: "Detach TUI (daemon keeps running)", complete: "/quit" },
 ];
 
@@ -134,23 +145,122 @@ function summarizeToolArgs(rawArgs: string): string {
     if (typeof obj.file_name === "string") return obj.file_name;
     if (Array.isArray(obj.steps)) return `${obj.steps.length} steps`;
   } catch {
-    // Non-JSON summary; return trimmed text.
+    // Non-JSON summary; fall through to trimmed string.
   }
   return truncateText(rawArgs, 48);
 }
 
-function estimateTurnLines(item: TurnItem): number {
-  const bodyLines = item.text ? item.text.split("\n").length : 1;
-  if (item.role === "tool") return 1;
-  return bodyLines + 2;
+interface DisplayEntry {
+  key: string;
+  kind: "user" | "assistant" | "tool_single" | "tool_folded" | "tool_failed";
+  item?: TurnItem;
+  label?: string;
+  extraCount?: number;
+  estimatedRows: number;
+}
+
+function buildDisplayEntries(turns: TurnItem[], expanded: boolean): DisplayEntry[] {
+  const out: DisplayEntry[] = [];
+  let i = 0;
+
+  const parseTool = (item: TurnItem) => {
+    const arrowIdx = item.text.indexOf(" -> ");
+    if (arrowIdx >= 0) {
+      const toolName = item.text.slice(0, arrowIdx).trim();
+      const rest = item.text.slice(arrowIdx + 4);
+      const colonIdx = rest.indexOf(": ");
+      const status = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
+      const summary = colonIdx >= 0 ? rest.slice(colonIdx + 2) : "";
+      return { isResult: true, name: prettyToolName(toolName), status, summary };
+    }
+    const spIdx = item.text.indexOf(" ");
+    const rawName = spIdx >= 0 ? item.text.slice(0, spIdx) : item.text;
+    const brClose = item.text.indexOf("] ");
+    const rawArgs = brClose >= 0 ? item.text.slice(brClose + 2) : spIdx >= 0 ? item.text.slice(spIdx + 1) : "";
+    return { isResult: false, name: prettyToolName(rawName), status: "ok", summary: rawArgs };
+  };
+
+  while (i < turns.length) {
+    const item = turns[i]!;
+    if (item.role !== "tool") {
+      const lines = item.text ? item.text.split("\n").length : 1;
+      out.push({
+        key: item.id,
+        kind: item.role,
+        item,
+        estimatedRows: lines + 2,
+      });
+      i++;
+      continue;
+    }
+
+    if (expanded) {
+      out.push({ key: item.id, kind: "tool_single", item, estimatedRows: 1 });
+      i++;
+      continue;
+    }
+
+    // MentalDesk tool-run folding: collapse consecutive non-failed tool events into one ▸ row,
+    // while keeping failed calls on their own separate ▸ ... (failed) row.
+    const run: TurnItem[] = [];
+    while (i < turns.length && turns[i]!.role === "tool") {
+      run.push(turns[i]!);
+      i++;
+    }
+    const okCalls: string[] = [];
+    const failedRows: DisplayEntry[] = [];
+    for (const t of run) {
+      const parsed = parseTool(t);
+      if (parsed.isResult && parsed.status !== "ok") {
+        failedRows.push({
+          key: t.id,
+          kind: "tool_failed",
+          label: `${parsed.name} (failed)${parsed.summary ? `: ${truncateText(parsed.summary, 42)}` : ""}`,
+          estimatedRows: 1,
+        });
+      } else if (!parsed.isResult) {
+        okCalls.push(`${parsed.name}(${summarizeToolArgs(parsed.summary)})`);
+      } else if (okCalls.length === 0) {
+        okCalls.push(`${parsed.name}: ${truncateText(parsed.summary || parsed.status, 40)}`);
+      }
+    }
+    if (okCalls.length > 0) {
+      out.push({
+        key: `tg_${run[0]!.id}`,
+        kind: "tool_folded",
+        label: okCalls[okCalls.length - 1]!,
+        extraCount: Math.max(0, okCalls.length - 1),
+        estimatedRows: 1,
+      });
+    }
+    out.push(...failedRows);
+  }
+  return out;
+}
+
+function prevWordIndex(text: string, cursor: number): number {
+  let i = Math.max(0, cursor);
+  while (i > 0 && /\s/.test(text[i - 1]!)) i--;
+  while (i > 0 && !/\s/.test(text[i - 1]!)) i--;
+  return i;
+}
+
+function nextWordIndex(text: string, cursor: number): number {
+  let i = Math.max(0, cursor);
+  while (i < text.length && !/\s/.test(text[i]!)) i++;
+  while (i < text.length && /\s/.test(text[i]!)) i++;
+  return i;
 }
 
 export function AgentWorkspace({
+  sessionTitle = "",
+  sessionId,
   sessions,
   turns,
   activeThinking,
   activeText,
   activeStatus,
+  activeStartedAtMs = 0,
   activeModel = "",
   policyProfile = "default-strict",
   steps = [],
@@ -160,13 +270,11 @@ export function AgentWorkspace({
   workspaceRoot = "",
   proxyListen = "127.0.0.1:4000",
   pendingApproval,
-  statusMessage,
   budgetSummary = "",
   compactedCount = 0,
-  viewportRows = 16,
+  viewportRows = 18,
   innerWidth = 92,
   isActive,
-  multiPane = false,
   clearDraftSignal = 0,
   injectedDraft = null,
   onComposerStateChange,
@@ -180,11 +288,17 @@ export function AgentWorkspace({
   onDecideApproval,
   onOpenModelPicker,
   onOpenHelp,
+  onBackHome,
 }: AgentWorkspaceProps): React.ReactElement {
   const th = useTheme();
+  const appSchemes = deriveAppSchemes(th);
+  const icons = useIcons();
+
   const [showThinking, setShowThinking] = useState(false);
   const [toolVerbose, setToolVerbose] = useState(false);
   const [showFullDiff, setShowFullDiff] = useState(false);
+  const [approvalFocus, setApprovalFocus] = useState(2); // 0: Allow once, 1: Allow session, 2: Deny (safe default)
+  const [approvalAlert, setApprovalAlert] = useState("");
   const [typing, setTyping] = useState(true);
   const [sendMode, setSendMode] = useState<ComposerSendMode>("queue");
   const [draft, setDraft] = useState("");
@@ -193,8 +307,25 @@ export function AgentWorkspace({
   const [historyIdx, setHistoryIdx] = useState(-1);
   const savedDraftRef = useRef("");
   const [scrollOffset, setScrollOffset] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const localRunStartRef = useRef<number>(Date.now());
   const lastClearSignalRef = useRef(clearDraftSignal);
   const lastInjectedSeqRef = useRef<number>(-1);
+
+  useEffect(() => {
+    if (pendingApproval) {
+      setApprovalFocus(2); // MentalDesk: focus never starts on Allow
+      setApprovalAlert("");
+    }
+  }, [pendingApproval?.approval_id]);
+
+  useEffect(() => {
+    if (activeStatus !== "running") return;
+    localRunStartRef.current = activeStartedAtMs > 0 ? activeStartedAtMs : Date.now();
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [activeStatus, activeStartedAtMs]);
 
   const slashMatches = useMemo(() => {
     if (!draft.startsWith("/")) return [];
@@ -233,11 +364,13 @@ export function AgentWorkspace({
     });
   }, [typing, pendingApproval, slashCompleting, draft.length, onComposerStateChange]);
 
+  const displayEntries = useMemo(() => buildDisplayEntries(turns, toolVerbose), [turns, toolVerbose]);
+
   useEffect(() => {
-    if (scrollOffset > 0 && scrollOffset >= turns.length) {
-      setScrollOffset(Math.max(0, turns.length - 1));
+    if (scrollOffset > 0 && scrollOffset >= displayEntries.length) {
+      setScrollOffset(Math.max(0, displayEntries.length - 1));
     }
-  }, [turns.length, scrollOffset]);
+  }, [displayEntries.length, scrollOffset]);
 
   const modelMeta = useMemo(() => models.find((m) => m.id === activeModel), [models, activeModel]);
   const modelCtx = formatCtx(modelMeta?.contextWindow);
@@ -259,9 +392,56 @@ export function AgentWorkspace({
     setCursor(clamped);
   };
 
+  const triggerApprovalAction = (idx: number) => {
+    if (!pendingApproval || !onDecideApproval) return;
+    if (idx === 0) onDecideApproval(pendingApproval.approval_id, "approve_once");
+    else if (idx === 1) onDecideApproval(pendingApproval.approval_id, "approve_session");
+    else onDecideApproval(pendingApproval.approval_id, "deny");
+  };
+
+  useRawSpecialKeys({
+    isActive: isActive && Boolean(pendingApproval),
+    onCtrlEnter: () => triggerApprovalAction(0),
+  });
+
   useInput(
     (input, key) => {
       if (!isActive) return;
+
+      // HITL approval dialog follows MentalDesk Dialog buttons rules:
+      // Ctrl+Enter allows once, S allows session, Esc denies, Enter does NOTHING.
+      if (pendingApproval) {
+        if (key.escape) {
+          triggerApprovalAction(2);
+          return;
+        }
+        if (isCtrlEnterKey(input, key)) {
+          triggerApprovalAction(0);
+          return;
+        }
+        if (key.return) {
+          return;
+        }
+        if (key.leftArrow || (key.tab && key.shift)) {
+          setApprovalFocus((f) => (f + 2) % 3);
+          return;
+        }
+        if (key.rightArrow || key.tab) {
+          setApprovalFocus((f) => (f + 1) % 3);
+          return;
+        }
+        if (input === " ") {
+          triggerApprovalAction(approvalFocus);
+          return;
+        }
+        const low = input.toLowerCase();
+        if (low === "s") {
+          triggerApprovalAction(1);
+        } else if (low === "i") {
+          setShowFullDiff((v) => !v);
+        }
+        return;
+      }
 
       if (key.ctrl && input === "t") {
         setShowThinking((v) => !v);
@@ -271,53 +451,33 @@ export function AgentWorkspace({
         setToolVerbose((v) => !v);
         return;
       }
-      if (key.ctrl && input === "g") {
+      if (key.ctrl && input === "r") {
         setSendMode((m) => SEND_MODES[(SEND_MODES.indexOf(m) + 1) % SEND_MODES.length]!);
         return;
       }
-      if (key.ctrl && input === "k" && queuedRuns.length > 0 && onPopQueued) {
-        const popped = onPopQueued();
-        if (typeof popped === "string" && popped) {
-          setDraftAndCursor(popped, popped.length);
-        } else if (popped && typeof popped === "object" && "prompt" in popped) {
-          setDraftAndCursor(popped.prompt, popped.prompt.length);
+      if (key.ctrl && input === "k") {
+        if (queuedRuns.length > 0 && onPopQueued) {
+          const popped = onPopQueued();
+          if (typeof popped === "string" && popped) {
+            setDraftAndCursor(popped, popped.length);
+          } else if (popped && typeof popped === "object" && "prompt" in popped) {
+            setDraftAndCursor(popped.prompt, popped.prompt.length);
+          }
+        } else if (typing && cursor < draft.length) {
+          setDraftAndCursor(draft.slice(0, cursor), cursor);
         }
         return;
       }
-      if (key.tab && key.shift && !pendingApproval && onCyclePolicyProfile) {
+      if (key.tab && key.shift && onCyclePolicyProfile) {
         onCyclePolicyProfile();
         return;
       }
-
-      if (key.pageUp && turns.length > 0) {
-        setScrollOffset((o) => Math.min(Math.max(0, turns.length - 1), o + 3));
+      if (key.pageUp && displayEntries.length > 0) {
+        setScrollOffset((o) => Math.min(Math.max(0, displayEntries.length - 1), o + 3));
         return;
       }
       if (key.pageDown) {
         setScrollOffset((o) => Math.max(0, o - 3));
-        return;
-      }
-
-      if (pendingApproval) {
-        if (input === "a" && onDecideApproval) {
-          onDecideApproval(pendingApproval.approval_id, "approve_once");
-          return;
-        }
-        if (input === "s" && onDecideApproval) {
-          onDecideApproval(pendingApproval.approval_id, "approve_session");
-          return;
-        }
-        if (input === "d" && onDecideApproval) {
-          onDecideApproval(pendingApproval.approval_id, "deny");
-          return;
-        }
-        if (input === "i") {
-          setShowFullDiff((v) => !v);
-          return;
-        }
-        if (key.escape && activeStatus === "running" && onCancelRun) {
-          onCancelRun();
-        }
         return;
       }
 
@@ -364,6 +524,22 @@ export function AgentWorkspace({
           }
           return;
         }
+        if (key.leftArrow && (key.ctrl || key.meta)) {
+          setCursor((c) => prevWordIndex(draft, c));
+          return;
+        }
+        if (key.rightArrow && (key.ctrl || key.meta)) {
+          setCursor((c) => nextWordIndex(draft, c));
+          return;
+        }
+        if (key.meta && input === "b") {
+          setCursor((c) => prevWordIndex(draft, c));
+          return;
+        }
+        if (key.meta && input === "f") {
+          setCursor((c) => nextWordIndex(draft, c));
+          return;
+        }
         if (key.leftArrow) {
           setCursor((c) => Math.max(0, c - 1));
           return;
@@ -372,11 +548,11 @@ export function AgentWorkspace({
           setCursor((c) => Math.min(draft.length, c + 1));
           return;
         }
-        if (key.ctrl && input === "a") {
+        if (key.home || (key.ctrl && input === "a")) {
           setCursor(0);
           return;
         }
-        if (key.ctrl && input === "e") {
+        if (key.end || (key.ctrl && input === "e")) {
           setCursor(draft.length);
           return;
         }
@@ -385,10 +561,8 @@ export function AgentWorkspace({
           return;
         }
         if (key.ctrl && input === "w") {
-          const before = draft.slice(0, cursor).replace(/\s+$/, "");
-          const cut = before.lastIndexOf(" ") + 1;
-          const next = before.slice(0, cut) + draft.slice(cursor);
-          setDraftAndCursor(next, cut);
+          const cut = prevWordIndex(draft, cursor);
+          setDraftAndCursor(draft.slice(0, cut) + draft.slice(cursor), cut);
           return;
         }
         if (key.upArrow && history.length > 0 && !slashCompleting) {
@@ -421,28 +595,29 @@ export function AgentWorkspace({
         }
         if (key.backspace || key.delete) {
           if (cursor > 0) {
-            const next = draft.slice(0, cursor - 1) + draft.slice(cursor);
-            setDraftAndCursor(next, cursor - 1);
+            setDraftAndCursor(draft.slice(0, cursor - 1) + draft.slice(cursor), cursor - 1);
           }
           return;
         }
         if (input && !key.ctrl && !key.meta) {
           const clean = input.replace(/\r/g, "");
           if (clean) {
-            const next = draft.slice(0, cursor) + clean + draft.slice(cursor);
-            setDraftAndCursor(next, cursor + clean.length);
+            setDraftAndCursor(draft.slice(0, cursor) + clean + draft.slice(cursor), cursor + clean.length);
           }
         }
         return;
       }
 
-      if (input === "t") {
+      // Instance nav mode (composer blurred)
+      if (key.escape || key.backspace) {
+        onBackHome?.();
+      } else if (input === "t") {
         setShowThinking((v) => !v);
       } else if (input === "m" && onOpenModelPicker) {
         onOpenModelPicker();
       } else if (input === "?" && onOpenHelp) {
         onOpenHelp();
-      } else if (input === "p" || input === "i" || key.return) {
+      } else if (input === "i" || input === "p" || key.return) {
         onComposerStateChange?.({ typing: true, slashCompleting: false, hasDraft: draft.length > 0 });
         setTyping(true);
       }
@@ -453,9 +628,9 @@ export function AgentWorkspace({
   const renderDiffLine = (line: string, idx: number): React.ReactElement => {
     let color = th.muted;
     if (line.startsWith("+++") || line.startsWith("---")) color = th.subtext;
-    else if (line.startsWith("+")) color = th.emerald;
-    else if (line.startsWith("-")) color = th.rose;
-    else if (line.startsWith("@@")) color = th.accent;
+    else if (line.startsWith("+")) color = appSchemes.diffAdded;
+    else if (line.startsWith("-")) color = appSchemes.diffRemoved;
+    else if (line.startsWith("@@")) color = appSchemes.diffHunk;
     return (
       <Text key={`diff-${idx}`} color={color}>
         {line}
@@ -463,215 +638,159 @@ export function AgentWorkspace({
     );
   };
 
-  const endIdx = Math.max(0, turns.length - scrollOffset);
-  const visibleTurns: TurnItem[] = [];
+  const endIdx = Math.max(0, displayEntries.length - scrollOffset);
+  const visibleEntries: DisplayEntry[] = [];
   let usedRows = 0;
   const chromeRows =
-    (activeThinking || activeText ? 5 : 0) +
-    (pendingApproval ? 8 : 0) +
+    (activeThinking || activeText || activeStatus === "running" ? 5 : 0) +
+    (pendingApproval ? 9 : 0) +
     (steps.length > 0 ? Math.min(steps.length + 2, 7) : 0) +
     (queuedRuns.length > 0 || steers.length > 0 ? 4 : 0);
   const maxTurnRows = Math.max(4, viewportRows - chromeRows);
   for (let i = endIdx - 1; i >= 0; i--) {
-    const item = turns[i];
-    if (!item) continue;
-    const cost = estimateTurnLines(item);
-    if (visibleTurns.length > 0 && usedRows + cost > maxTurnRows) {
+    const ent = displayEntries[i];
+    if (!ent) continue;
+    if (visibleEntries.length > 0 && usedRows + ent.estimatedRows > maxTurnRows) {
       break;
     }
-    visibleTurns.unshift(item);
-    usedRows += cost;
+    visibleEntries.unshift(ent);
+    usedRows += ent.estimatedRows;
   }
-  const hiddenAbove = Math.max(0, endIdx - visibleTurns.length);
-  const hiddenBelow = Math.max(0, turns.length - endIdx);
 
-  const statusColor =
-    activeStatus === "running"
-      ? th.gold
-      : activeStatus === "waiting_approval"
-        ? th.amber
-        : activeStatus === "failed"
-          ? th.rose
-          : th.emerald;
-
-  const profileBadge =
+  const profileLabel =
     policyProfile === "plan-readonly"
-      ? { label: "◎ plan", color: th.accent }
+      ? "◎ plan"
       : policyProfile === "auto-edit"
-        ? { label: "✎ auto-edit", color: th.amber }
-        : { label: "🛡 strict", color: th.emerald };
+        ? "◐ auto-edit"
+        : "● strict";
+  const profileColor =
+    policyProfile === "plan-readonly"
+      ? th.info
+      : policyProfile === "auto-edit"
+        ? th.warning
+        : th.success;
 
   const sendBadgeColor =
-    sendMode === "interrupt" ? th.vermilion : sendMode === "steer" ? th.gold : th.accent;
+    sendMode === "interrupt" ? th.error : sendMode === "steer" ? th.gold : th.info;
 
-  const isEmpty = turns.length === 0 && !activeThinking && !activeText && !pendingApproval && steps.length === 0;
+  const isEmpty =
+    displayEntries.length === 0 && !activeThinking && !activeText && !pendingApproval && steps.length === 0;
   const diffLines = pendingApproval?.diff_preview ? pendingApproval.diff_preview.split("\n") : [];
   const shownDiffLines = showFullDiff ? diffLines : diffLines.slice(0, 6);
-  const beforeCursor = draft.slice(0, cursor);
-  const afterCursor = draft.slice(cursor);
   const doneSteps = steps.filter((s) => s.status === "done").length;
+  const displayTitle = sessionTitle || sessionId || "New instance";
+  const hasScrollbar = displayEntries.length > visibleEntries.length;
+  const runElapsedMs = Math.max(0, nowMs - (activeStartedAtMs > 0 ? activeStartedAtMs : localRunStartRef.current));
 
   return (
     <Box flexDirection="column" width={innerWidth}>
-      {/* Wrapped-safe workspace metadata strip */}
-      <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-        <Box flexWrap="wrap" gap={1}>
-          {!multiPane && (
-            <Box flexShrink={0}>
-              <Text bold color={th.gold}>
-                Agent Workspace
-              </Text>
-            </Box>
-          )}
-          <Box flexShrink={0}>
-            <Badge label={`⚡ ${activeModel || "default"}`} color={th.text} bg={th.activeBg} bold />
-          </Box>
-          {modelCtx && (
-            <Box flexShrink={0}>
-              <Badge label={modelCtx} color={th.accent} bg={th.pillBg} />
-            </Box>
-          )}
+      {/* Compact metadata strip */}
+      <Box justifyContent="space-between" width={innerWidth}>
+        <Box gap={1}>
+          <Text bold color={th.text}>
+            {truncateText(displayTitle, Math.max(16, Math.floor(innerWidth * 0.45)))}
+          </Text>
+          <Text color={th.readOnly}>
+            {activeModel || "default"}
+            {modelCtx ? ` (${modelCtx})` : ""}
+          </Text>
         </Box>
-        <Box flexWrap="wrap" gap={1}>
-          <Box flexShrink={0}>
-            <Badge label={`sessions: ${sessions.length}`} color={th.subtext} bg={th.pillBg} />
-          </Box>
-          <Box flexShrink={0}>
-            <Badge label={activeStatus || "idle"} color={statusColor} bg={th.pillBg} bold />
-          </Box>
-          {compactedCount > 0 && (
-            <Box flexShrink={0}>
-              <Badge label={`compacted: ${compactedCount}`} color={th.violet} bg={th.pillBg} />
-            </Box>
-          )}
-          {budgetSummary && (
-            <Box flexShrink={0}>
-              <Badge label={budgetSummary} color={th.emerald} bg={th.pillBg} />
-            </Box>
-          )}
+        <Box gap={2}>
+          <Text color={profileColor}>{profileLabel}</Text>
+          {compactedCount > 0 && <Text color={th.violet}>compacted {compactedCount}</Text>}
+          {budgetSummary ? <Text color={th.success}>{budgetSummary}</Text> : null}
         </Box>
       </Box>
 
-      <Divider width={innerWidth} />
-
-      {/* Welcome / Empty State (frameless editorial style) */}
+      {/* Empty state */}
       {isEmpty && (
         <Box marginTop={1} flexDirection="column" paddingX={1}>
-          <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-            <Text bold color={th.text}>
-              ✦ Ready to work with your local llama-swap server
-            </Text>
-            <Text color={th.emerald}>● connected</Text>
-          </Box>
           <Text color={th.subtext}>
-            Model: <Text color={th.gold} bold>{activeModel || "default (config route)"}</Text>
-            {modelCtx ? <Text color={th.muted}> ({modelCtx} ctx)</Text> : null}
-            {workspaceRoot && innerWidth >= 70 ? (
-              <Text color={th.muted}>  ·  {truncateText(workspaceRoot, 38)}</Text>
-            ) : null}
+            Ready on <Text color={th.gold} bold>{activeModel || "default (config route)"}</Text>
+            {modelCtx ? <Text color={th.readOnly}> ({modelCtx} ctx)</Text> : null}
           </Text>
-          <Text color={th.muted}>
-            Proxy: <Text color={th.emerald}>http://{proxyListen}</Text>  ·  <Text color={th.gold}>Ctrl+P</Text> splits/tabs  ·  <Text color={th.gold}>/models</Text> picker  ·  <Text color={th.gold}>/help</Text> guide
+          <Text color={th.readOnly}>
+            http://{proxyListen}
+            {workspaceRoot ? `  •  ${truncateText(workspaceRoot, Math.max(16, innerWidth - 34))}` : ""}
+            {`  •  ${sessions.length} instance${sessions.length === 1 ? "" : "s"}`}
           </Text>
-
-          {sessions.length > 0 && (
-            <Box marginTop={1} flexDirection="column">
-              <Text bold color={th.subtext}>
-                Recent sessions
-              </Text>
-              {sessions.slice(0, multiPane ? 2 : 4).map((s) => (
-                <Text key={s.session_id} color={th.muted}>
-                  • <Text color={th.accent}>{s.session_id}</Text>{" "}
-                  <Text color={th.subtext}>({s.agent_name})</Text>{" "}
-                  {truncateText(s.title || s.workspace_root, Math.max(16, innerWidth - 36))}
-                </Text>
-              ))}
-            </Box>
-          )}
         </Box>
       )}
 
-      {/* Claude-Code-style Scrollable Transcript */}
-      {turns.length > 0 && (
-        <Box flexDirection="column" marginTop={1}>
-          {hiddenAbove > 0 && (
-            <Text color={th.muted}>
-              ↑ {hiddenAbove} earlier message{hiddenAbove === 1 ? "" : "s"} (PgUp)
-            </Text>
-          )}
-          {visibleTurns.map((item) => {
-            if (item.role === "user") {
-              return (
-                <Box key={item.id} flexDirection="column" marginBottom={1}>
-                  <Text color={th.text}>
-                    <Text bold color={th.gold}>❯ </Text>
-                    {item.text}
-                  </Text>
-                </Box>
-              );
-            }
-            if (item.role === "tool") {
-              const arrowIdx = item.text.indexOf(" -> ");
-              if (arrowIdx >= 0) {
-                const rest = item.text.slice(arrowIdx + 4);
-                const colonIdx = rest.indexOf(": ");
-                const status = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
-                const summary = colonIdx >= 0 ? rest.slice(colonIdx + 2) : "";
-                const ok = status === "ok";
+      {/* Transcript with MentalDesk tool-run folding + auto scrollbar */}
+      {displayEntries.length > 0 && (
+        <Box marginTop={1} flexDirection="row" width={innerWidth}>
+          <Box flexDirection="column" flexGrow={1} paddingRight={hasScrollbar ? 1 : 0}>
+            {visibleEntries.map((ent) => {
+              if (ent.kind === "user" && ent.item) {
                 return (
-                  <Box key={item.id}>
-                    <Text color={ok ? th.muted : th.rose}>
-                      {"  ⎿ "}
-                      <Text color={ok ? th.subtext : th.rose}>
-                        {toolVerbose ? `${status}: ${summary}` : truncateText(summary || status, Math.max(24, innerWidth - 8))}
+                  <Box key={ent.key} marginBottom={1}>
+                    <Text color={th.text}>
+                      <Text bold color={th.gold}>❯ </Text>
+                      {ent.item.text}
+                    </Text>
+                  </Box>
+                );
+              }
+              if (ent.kind === "tool_folded") {
+                return (
+                  <Box key={ent.key}>
+                    <Text color={th.muted}>
+                      ▸ {truncateText(ent.label ?? "", Math.max(20, innerWidth - 12))}
+                      {ent.extraCount && ent.extraCount > 0 ? ` (+${ent.extraCount})` : ""}
+                    </Text>
+                  </Box>
+                );
+              }
+              if (ent.kind === "tool_failed") {
+                return (
+                  <Box key={ent.key}>
+                    <Text color={th.error}>
+                      ▸ {truncateText(ent.label ?? "", Math.max(20, innerWidth - 8))}
+                    </Text>
+                  </Box>
+                );
+              }
+              if (ent.kind === "tool_single" && ent.item) {
+                const isRes = ent.item.text.includes(" -> ");
+                return (
+                  <Box key={ent.key}>
+                    <Text color={isRes ? th.readOnly : th.success}>
+                      {isRes ? "  ⎿ " : "▸ "}
+                      <Text color={ent.item.text.includes(" -> error:") ? th.error : th.subtext}>
+                        {truncateText(ent.item.text, Math.max(20, innerWidth - 8))}
                       </Text>
                     </Text>
                   </Box>
                 );
               }
-              const spIdx = item.text.indexOf(" ");
-              const rawName = spIdx >= 0 ? item.text.slice(0, spIdx) : item.text;
-              const brClose = item.text.indexOf("] ");
-              const rawArgs = brClose >= 0 ? item.text.slice(brClose + 2) : "";
               return (
-                <Box key={item.id}>
-                  <Text color={th.emerald}>
-                    {"● "}
-                    <Text bold color={th.text}>{prettyToolName(rawName)}</Text>
-                    <Text color={th.subtext}>
-                      ({toolVerbose ? rawArgs : summarizeToolArgs(rawArgs)})
-                    </Text>
+                <Box key={ent.key} flexDirection="column" marginBottom={1}>
+                  <Text color={th.teal} bold>
+                    {iconGlyph("brand", icons)}aid
                   </Text>
+                  <Box paddingLeft={2} flexDirection="column">
+                    <MarkdownText text={ent.item?.text ?? ""} />
+                  </Box>
                 </Box>
               );
-            }
-            return (
-              <Box key={item.id} flexDirection="column" marginBottom={1}>
-                <Text color={th.teal} bold>
-                  ✦ aid
-                </Text>
-                <Box paddingLeft={2} flexDirection="column">
-                  <MarkdownText text={item.text} />
-                </Box>
-              </Box>
-            );
-          })}
-          {hiddenBelow > 0 && (
-            <Text color={th.muted}>
-              ↓ {hiddenBelow} newer message{hiddenBelow === 1 ? "" : "s"} (PgDn)
-            </Text>
-          )}
+            })}
+          </Box>
+          <ScrollRail
+            totalRows={displayEntries.length}
+            viewportRows={visibleEntries.length}
+            scrollTop={Math.max(0, endIdx - visibleEntries.length)}
+          />
         </Box>
       )}
 
-      {/* Live Streaming / Collapsible Thinking */}
-      {(activeStatus === "running" || activeThinking || activeText) && (
+      {/* Collapsible Thinking & streaming output */}
+      {(activeThinking || activeText) && (
         <Box marginTop={1} flexDirection="column">
           {activeThinking && (
             <Box flexDirection="column" marginBottom={activeText ? 1 : 0}>
               <Text color={th.violet}>
-                ▎ Thought ({activeThinking.length} chars) {showThinking ? "▾" : "▸"}{" "}
-                <Text color={th.muted}>[Ctrl+T / t]</Text>
+                ▎ Thought ({activeThinking.length} chars) {showThinking ? "▾" : "▸"}
               </Text>
               {showThinking && (
                 <Box paddingLeft={2} flexDirection="column">
@@ -680,16 +799,10 @@ export function AgentWorkspace({
               )}
             </Box>
           )}
-          {activeStatus === "running" && !activeText && (
-            <Box gap={2}>
-              <Spinner label={activeThinking ? "Thinking…" : "Working…"} />
-              <Text color={th.muted}>[Esc] cancel · [Ctrl+G] steer/queue</Text>
-            </Box>
-          )}
           {activeText && (
             <Box flexDirection="column">
               <Text color={th.teal} bold>
-                ✦ aid {activeStatus === "running" ? <Text color={th.muted}>streaming…</Text> : null}
+                {iconGlyph("brand", icons)}aid
               </Text>
               <Box paddingLeft={2} flexDirection="column">
                 <MarkdownText text={activeText} />
@@ -699,7 +812,7 @@ export function AgentWorkspace({
         </Box>
       )}
 
-      {/* Antigravity Live Steps Checklist */}
+      {/* Antigravity live steps checklist */}
       {steps.length > 0 && (
         <Box
           marginTop={1}
@@ -709,59 +822,59 @@ export function AgentWorkspace({
           paddingX={1}
         >
           <Text bold color={th.gold}>
-            ✦ Steps {doneSteps}/{steps.length} <Text color={th.emerald}>{progressBar(doneSteps, steps.length, 8)}</Text>
+            Steps {doneSteps}/{steps.length}{" "}
+            <Text color={th.success}>{progressBar(doneSteps, steps.length, 8)}</Text>
           </Text>
           {steps.slice(0, 8).map((st, idx) => {
             const glyph =
               st.status === "done"
-                ? "✓"
+                ? iconGlyph("done", icons)
                 : st.status === "in_progress"
-                  ? "▸"
+                  ? iconGlyph("running", icons)
                   : st.status === "failed"
-                    ? "✗"
+                    ? iconGlyph("failed", icons)
                     : st.status === "skipped"
-                      ? "–"
-                      : "○";
+                      ? iconGlyph("skipped", icons)
+                      : iconGlyph("pending", icons);
             const color =
               st.status === "done"
-                ? th.emerald
+                ? th.success
                 : st.status === "in_progress"
                   ? th.gold
                   : st.status === "failed"
-                    ? th.rose
-                    : th.muted;
+                    ? th.error
+                    : th.readOnly;
             return (
               <Text key={`${idx}-${st.title}`} color={color} bold={st.status === "in_progress"}>
-                {glyph} {st.title}
+                {glyph}
+                {st.title}
               </Text>
             );
           })}
         </Box>
       )}
 
-      {/* Colorized HITL Approval Card */}
+      {/* HITL Approval Dialog (MentalDesk Dialog buttons: no hint row, focus starts on Deny, Enter ignored) */}
       {pendingApproval && (
         <Box
           marginTop={1}
           flexDirection="column"
           borderStyle="round"
-          borderColor={th.amber}
-          paddingX={1}
+          borderColor={th.warning}
+          paddingX={2}
+          paddingY={1}
         >
-          <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-            <Box gap={1}>
-              <Text bold color={th.amber}>
-                APPROVAL REQUIRED [{pendingApproval.capability_tier}]
-              </Text>
-              <Text color={th.subtext}>({pendingApproval.sandbox_profile})</Text>
-            </Box>
-            <Badge label={`🛡 ${pendingApproval.sandbox_profile}`} color={th.emerald} bg={th.pillBg} />
+          <Box justifyContent="space-between">
+            <Text bold color={th.warning}>
+              Approval required [{pendingApproval.capability_tier}]
+            </Text>
+            <Text color={th.readOnly}>{pendingApproval.sandbox_profile}</Text>
           </Box>
           <Text color={th.text}>
-            Tool: <Text bold color={th.accent}>{pendingApproval.tool_name}</Text>
+            Tool: <Text bold color={th.info}>{pendingApproval.tool_name}</Text>
           </Text>
           <Text color={th.subtext}>
-            Args: {truncateText(pendingApproval.args_summary, Math.max(24, innerWidth - 10))}
+            {truncateText(pendingApproval.args_summary, Math.max(24, innerWidth - 8))}
           </Text>
           {shownDiffLines.length > 0 && (
             <Box
@@ -773,34 +886,31 @@ export function AgentWorkspace({
             >
               {shownDiffLines.map(renderDiffLine)}
               {!showFullDiff && diffLines.length > shownDiffLines.length && (
-                <Text color={th.muted}>… {diffLines.length - shownDiffLines.length} more lines ([i] expand)</Text>
+                <Text color={th.readOnly}>… {diffLines.length - shownDiffLines.length} more lines (I expand)</Text>
               )}
             </Box>
           )}
-          <Box marginTop={1} gap={2} flexWrap="wrap">
-            <Text><Text bold color={th.emerald}>[a]</Text> Approve once</Text>
-            <Text><Text bold color={th.accent}>[s]</Text> Session grant</Text>
-            <Text><Text bold color={th.rose}>[d]</Text> Deny</Text>
-            <Text><Text bold color={th.subtext}>[i]</Text> Toggle diff</Text>
+          <Box marginTop={1} justifyContent="flex-end" gap={2}>
+            <AppButton label="Ctrl+Enter Allow once" variant="primary" focused={approvalFocus === 0} />
+            <AppButton label="S Allow session" variant="secondary" focused={approvalFocus === 1} />
+            <AppButton label="Esc Deny" variant="secondary" focused={approvalFocus === 2} />
           </Box>
+          <AlertBlock message={approvalAlert} severity="error" />
         </Box>
       )}
 
-      {/* Live Queue & Steer Dock */}
+      {/* Queue & Steer Dock */}
       {(steers.length > 0 || queuedRuns.length > 0) && (
         <Box marginTop={1} flexDirection="column" paddingX={1}>
           {steers.slice(-3).map((sr) => (
-            <Text key={sr.steer_id} color={sr.applied ? th.emerald : th.gold}>
+            <Text key={sr.steer_id} color={sr.applied ? th.success : th.gold}>
               ↪ Steer [{sr.mode}]: "{truncateText(sr.message, Math.max(20, innerWidth - 36))}"{" "}
-              <Text color={sr.applied ? th.emerald : th.amber}>{sr.applied ? "✓ applied" : "⏳ pending"}</Text>
+              <Text color={sr.applied ? th.success : th.warning}>{sr.applied ? "applied" : "pending"}</Text>
             </Text>
           ))}
           {queuedRuns.length > 0 && (
             <Box flexDirection="column">
-              <Text color={th.accent}>
-                ↳ Queued ({queuedRuns.length}):{" "}
-                <Text color={th.muted}>[Ctrl+K] pop  [/clearqueue] clear</Text>
-              </Text>
+              <Text color={th.info}>Queued ({queuedRuns.length})</Text>
               {queuedRuns.slice(0, 3).map((q) => (
                 <Text key={q.run_id} color={th.subtext}>
                   {"  "}
@@ -812,7 +922,7 @@ export function AgentWorkspace({
         </Box>
       )}
 
-      {/* Slash Command Autocomplete Strip */}
+      {/* Slash Command Autocomplete */}
       {slashCompleting && (
         <Box
           marginTop={1}
@@ -823,67 +933,47 @@ export function AgentWorkspace({
         >
           {slashMatches.slice(0, 6).map((entry, idx) => (
             <Text key={entry.cmd}>
-              <Text color={idx === 0 ? th.gold : th.emerald} bold={idx === 0}>
+              <Text color={idx === 0 ? th.gold : th.success} bold={idx === 0}>
                 {idx === 0 ? "▸ " : "  "}
                 {entry.cmd}
               </Text>
-              <Text color={th.muted}>  {entry.desc}</Text>
-              {idx === 0 ? <Text color={th.muted}>  [Tab]</Text> : null}
+              <Text color={th.readOnly}>  {entry.desc}</Text>
             </Text>
           ))}
         </Box>
       )}
 
-      {/* Always-Unlocked Floating Composer */}
+      {/* Work-you-started row while active run is executing */}
+      {activeStatus === "running" && !pendingApproval && (
+        <Box marginTop={1} paddingX={1}>
+          <InlineSpinner
+            label={`${activeThinking && !activeText ? "Thinking…" : "Working…"} ${formatRunning(runElapsedMs)}  •  Esc stop`}
+            color={th.readOnly}
+          />
+        </Box>
+      )}
+
+      {/* Composer with MentalDesk painted non-blinking block caret */}
       <Box
         marginTop={1}
         borderStyle="round"
         borderColor={pendingApproval ? th.border : isActive && typing ? th.gold : th.border}
         paddingX={1}
-        flexDirection="column"
       >
         {typing && !pendingApproval ? (
-          <Text>
-            {activeStatus === "running" && (
-              <Text bold color={sendBadgeColor}>
-                [{sendMode.toUpperCase()}]{" "}
-              </Text>
-            )}
-            <Text bold color={th.gold}>❯ </Text>
-            <Text color={th.text}>{beforeCursor}</Text>
-            <Text color={th.gold} bold>▏</Text>
-            <Text color={th.text}>{afterCursor}</Text>
-          </Text>
+          <PaintedInput
+            value={draft}
+            cursor={cursor}
+            placeholder={activeStatus === "running" ? "Follow-up or steer…" : "Ask aid or type / for commands"}
+            focused={isActive && typing}
+            prefix={activeStatus === "running" ? `[${sendMode.toUpperCase()}] ❯ ` : "❯ "}
+            prefixColor={activeStatus === "running" ? sendBadgeColor : th.gold}
+          />
         ) : (
-          <Text color={th.muted}>
+          <Text color={th.readOnly}>
             {pendingApproval
-              ? "Waiting for approval decision [a/s/d/i]…"
-              : "Nav mode — [p/Enter] type · [t] thinking · [m] model · [1/2/3] views · [?] help"}
-          </Text>
-        )}
-      </Box>
-
-      {/* Claude-Code-style Footer Status Strip */}
-      <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-        <Text color={th.muted}>
-          <Text color={profileBadge.color} bold>{profileBadge.label}</Text>
-          {"  ·  "}
-          <Text color={th.gold}>Shift+Tab</Text> mode
-          {activeStatus === "running" ? (
-            <>
-              {"  ·  "}<Text color={sendBadgeColor}>Ctrl+G</Text> send
-              {"  ·  "}<Text color={th.gold}>Ctrl+S</Text> steer
-            </>
-          ) : (
-            <>
-              {"  ·  "}<Text color={th.gold}>Ctrl+P</Text> panes
-              {"  ·  "}<Text color={th.gold}>Ctrl+O</Text> tools
-            </>
-          )}
-        </Text>
-        {statusMessage && (
-          <Text color={statusMessage.toLowerCase().includes("fail") || statusMessage.toLowerCase().includes("error") ? th.rose : th.emerald}>
-            {truncateText(statusMessage, Math.max(20, Math.floor(innerWidth / 2)))}
+              ? "Waiting for approval decision"
+              : "Instance nav mode"}
           </Text>
         )}
       </Box>
