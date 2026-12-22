@@ -3,16 +3,19 @@ import path from "node:path";
 import { render } from "ink";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { EventCoalescer } from "./client/coalescer.js";
-import { loadWorkspaceLayout, saveWorkspaceLayout } from "./client/layout-store.js";
 import {
   cancelRun,
   clearSessionQueue,
   decideApproval,
   defaultDBPath,
   defaultSocketPath,
+  deleteSession,
   ensureDaemon,
+  forkSession,
   getBudgets,
   getEval,
+  getSessionQueue,
+  getSessionSnapshot,
   getTrace,
   listApprovals,
   listEvals,
@@ -39,18 +42,15 @@ import {
   type SteerRecord,
   type StepItem,
 } from "./client/uds-client.js";
+import { loadUIState, saveUIState } from "./client/ui-store.js";
 import type { PolicyProfile, QueuedRunView, TurnItem } from "./views/AgentWorkspace.js";
-import { App, type PaneAgentState, type ViewTab } from "./views/App.js";
-import {
-  createPresetLayout,
-  getActiveTab,
-  listLeaves,
-  type LayoutPreset,
-  type WorkspaceLayout,
-} from "./views/layoutTree.js";
-import type { ThemeId } from "./views/theme.js";
+import { App, type Route, type SessionAgentState } from "./views/App.js";
+import { detectKittyGraphics, type GraphicsMode } from "./views/kittyGraphics.js";
+import type { IconStyle, ThemeId } from "./views/theme.js";
 
 const SUBSCRIBED_TOPICS = [
+  "session.created",
+  "session.forked",
   "proxy.trace.done",
   "run.queued",
   "run.queue.updated",
@@ -75,6 +75,7 @@ const SUBSCRIBED_TOPICS = [
 ];
 
 const PROFILE_ORDER: PolicyProfile[] = ["default-strict", "auto-edit", "plan-readonly"];
+const DRAFT_KEY = "__draft__";
 
 function parseFlag(args: string[], flag: string): string | undefined {
   for (let i = 0; i < args.length; i++) {
@@ -85,13 +86,7 @@ function parseFlag(args: string[], flag: string): string | undefined {
   return undefined;
 }
 
-function initialTabFromArgs(args: string[]): ViewTab {
-  if (args.includes("inspect")) return "proxy";
-  if (args.includes("eval")) return "eval";
-  return "agent";
-}
-
-function emptyPaneState(profile: PolicyProfile = "default-strict"): PaneAgentState {
+function emptySessionState(profile: PolicyProfile = "default-strict"): SessionAgentState {
   return {
     turns: [],
     activeThinking: "",
@@ -135,6 +130,11 @@ function approvalFromPayload(ev: EventEnvelope): ApprovalRequest {
   };
 }
 
+function normalizeProfile(raw?: string): PolicyProfile {
+  if (raw === "auto-edit" || raw === "plan-readonly") return raw;
+  return "default-strict";
+}
+
 interface LiveShellProps {
   socketPath: string;
   workspaceRoot: string;
@@ -145,9 +145,21 @@ interface LiveShellProps {
   initialTraces: ProxyTrace[];
   initialApprovals: ApprovalRequest[];
   initialEvals: EvalRunSummary[];
-  initialTab: ViewTab;
-  initialLayout: WorkspaceLayout;
+  initialRoute: Route;
   initialTheme: ThemeId;
+  initialIconStyle: IconStyle;
+  initialGraphicsMode: GraphicsMode;
+  graphicsSupported: boolean;
+  graphicsReason: string;
+  mouseEnabled: boolean;
+  persistUI: boolean;
+}
+
+interface StatusState {
+  text: string;
+  severity: "info" | "error";
+  kind: "reply" | "news";
+  seq: number;
 }
 
 function LiveShell({
@@ -160,66 +172,192 @@ function LiveShell({
   initialTraces,
   initialApprovals,
   initialEvals,
-  initialTab,
-  initialLayout,
+  initialRoute,
   initialTheme,
+  initialIconStyle,
+  initialGraphicsMode,
+  graphicsSupported,
+  graphicsReason,
+  mouseEnabled,
+  persistUI,
 }: LiveShellProps): React.ReactElement {
   const [sessions, setSessions] = useState<Session[]>(initialSessions);
   const [traces, setTraces] = useState<ProxyTrace[]>(initialTraces);
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>(initialApprovals);
   const [evalRuns, setEvalRuns] = useState<EvalRunSummary[]>(initialEvals);
   const [activeEvalDetail, setActiveEvalDetail] = useState<EvalRunDetail | null>(null);
   const [detail, setDetail] = useState<ProxyTraceDetail | null>(null);
   const [models, setModels] = useState<ProxyModelInfo[]>(initialModels);
-  const [statusMessage, setStatusMessage] = useState("");
   const [activeModel, setActiveModel] = useState(initialModel);
-  const [layout, setLayout] = useState<WorkspaceLayout>(initialLayout);
+  const [homeReloading, setHomeReloading] = useState(false);
+  const [homeLoadError, setHomeLoadError] = useState("");
+  const [status, setStatus] = useState<StatusState>({ text: "", severity: "info", kind: "reply", seq: 0 });
+  const [route, setRoute] = useState<Route>(initialRoute);
+  const [forcedRoute, setForcedRoute] = useState<{ seq: number; route: Route } | null>(null);
   const [theme, setTheme] = useState<ThemeId>(initialTheme);
+  const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
+  const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
 
-  const firstAgentPaneId = (() => {
-    for (const t of initialLayout.tabs) {
-      const leaf = listLeaves(t.root).find((l) => l.view === "agent");
-      if (leaf) return leaf.id;
+  const [sessionStates, setSessionStates] = useState<Record<string, SessionAgentState>>(() => {
+    const map: Record<string, SessionAgentState> = { [DRAFT_KEY]: emptySessionState() };
+    for (const ap of initialApprovals) {
+      map[ap.session_id] = {
+        ...emptySessionState(),
+        activeStatus: "waiting_approval",
+        pendingApproval: ap,
+      };
     }
-    return "pane_1";
-  })();
+    return map;
+  });
 
-  const [paneStates, setPaneStates] = useState<Record<string, PaneAgentState>>(() => ({
-    [firstAgentPaneId]: {
-      ...emptyPaneState(),
-      activeStatus: initialApprovals.length > 0 ? "waiting_approval" : "idle",
-      pendingApproval: initialApprovals[0] ?? null,
-    },
-  }));
-
-  const paneStatesRef = useRef(paneStates);
-  paneStatesRef.current = paneStates;
-  const sessionToPaneRef = useRef<Map<string, string>>(new Map());
-  const runToPaneRef = useRef<Map<string, string>>(new Map());
-  const layoutRef = useRef(layout);
-  layoutRef.current = layout;
+  const sessionStatesRef = useRef(sessionStates);
+  sessionStatesRef.current = sessionStates;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const runToSessionRef = useRef<Map<string, string>>(new Map());
+  const pendingCancelKeysRef = useRef<Set<string>>(new Set());
+  const cancelledRunsRef = useRef<Set<string>>(new Set());
+  const routeRef = useRef<Route>(route);
+  routeRef.current = route;
+  const routeSeqRef = useRef(1);
   const injectSeqRef = useRef(1);
+  const msgSeqRef = useRef(1);
 
-  const activePaneId = (): string => getActiveTab(layoutRef.current).activePaneId;
-
-  const updatePane = useCallback((paneId: string, updater: (prev: PaneAgentState) => PaneAgentState) => {
-    setPaneStates((prev) => {
-      const cur = prev[paneId] ?? emptyPaneState();
-      return { ...prev, [paneId]: updater(cur) };
-    });
+  const pushRoute = useCallback((next: Route) => {
+    setRoute(next);
+    routeRef.current = next;
+    setForcedRoute({ seq: routeSeqRef.current++, route: next });
   }, []);
 
-  const resolvePaneForEvent = (ev: EventEnvelope): string => {
-    if (ev.run_id && runToPaneRef.current.has(ev.run_id)) {
-      return runToPaneRef.current.get(ev.run_id)!;
+  const markRunCancelled = useCallback((runId: string) => {
+    const s = cancelledRunsRef.current;
+    s.add(runId);
+    if (s.size > 100) {
+      const oldest = s.values().next().value;
+      if (oldest) s.delete(oldest);
     }
-    if (ev.session_id && sessionToPaneRef.current.has(ev.session_id)) {
-      return sessionToPaneRef.current.get(ev.session_id)!;
-    }
-    return activePaneId();
-  };
+  }, []);
+
+  const emitStatus = useCallback((text: string, severity: "info" | "error" = "info", kind: "reply" | "news" = "reply") => {
+    const seq = msgSeqRef.current++;
+    setStatus({ text, severity, kind, seq });
+  }, []);
+
+  const updateSession = useCallback(
+    (key: string, updater: (prev: SessionAgentState) => SessionAgentState) => {
+      setSessionStates((prev) => {
+        const cur = prev[key] ?? emptySessionState();
+        return { ...prev, [key]: updater(cur) };
+      });
+    },
+    [],
+  );
+
+  const finalizeLocalCancelled = useCallback((targetKey: string, runId?: string | null) => {
+    if (runId) markRunCancelled(runId);
+    updateSession(targetKey, (p) => {
+      if (runId && p.activeRunId && p.activeRunId !== runId) {
+        return p;
+      }
+      const hadStream = Boolean(p.activeText || p.activeThinking);
+      const nextTurns = hadStream
+        ? [
+            ...p.turns,
+            {
+              id: `cancelled_${Date.now()}_${runId ?? targetKey}`,
+              role: "assistant" as const,
+              text: p.activeText ? `${p.activeText}\n\n*(stopped)*` : "*(stopped)*",
+              thinking: p.activeThinking || undefined,
+            },
+          ]
+        : p.turns;
+      return {
+        ...p,
+        turns: nextTurns,
+        activeText: "",
+        activeThinking: "",
+        activeStatus: "idle",
+        activeRunId: null,
+        activeStartedAtMs: undefined,
+      };
+    });
+  }, [markRunCancelled, updateSession]);
 
   const formatBudget = (b: BudgetSummary): string =>
     `cost: $${b.session_usd.toFixed(2)} (day $${b.daily_usd.toFixed(2)})${b.exceeded ? " [CAP]" : ""}`;
+
+  const refreshSessionsList = useCallback((quiet = false) => {
+    if (!quiet) setHomeReloading(true);
+    listSessions(socketPath)
+      .then((list) => {
+        setSessions(list);
+        setHomeLoadError("");
+      })
+      .catch((err) => {
+        const msg = `Couldn't refresh instances: ${String(err)}`;
+        setHomeLoadError(msg);
+        emitStatus(msg, "error", "news");
+      })
+      .finally(() => {
+        if (!quiet) setHomeReloading(false);
+      });
+  }, [socketPath, emitStatus]);
+
+  const hydrateSession = useCallback(
+    (sessionId: string) => {
+      getSessionSnapshot(socketPath, sessionId)
+        .then((snap) => {
+          const turns: TurnItem[] = snap.turns.map((t) => ({
+            id: t.id,
+            role: t.role,
+            text: t.text,
+            thinking: t.thinking,
+          }));
+          const activeRun = snap.active_run;
+          if (activeRun) runToSessionRef.current.set(activeRun.run_id, sessionId);
+          updateSession(sessionId, (prev) => ({
+            ...prev,
+            sessionId,
+            title: snap.session.title || snap.session.last_prompt || prev.title,
+            policyProfile: normalizeProfile(activeRun?.policy_profile ?? snap.session.policy_profile),
+            modelOverride: activeRun?.model?.replace(/^aid\//, "") ?? prev.modelOverride,
+            turns,
+            activeRunId: activeRun?.run_id ?? null,
+            activeStartedAtMs: activeRun ? Math.floor(activeRun.created_at_ns / 1_000_000) : undefined,
+            activeThinking: activeRun?.thinking_text ?? "",
+            activeText: activeRun?.response_text ?? "",
+            activeStatus: snap.pending_approvals.length > 0 ? "waiting_approval" : (snap.session.status ?? "idle"),
+            pendingApproval: snap.pending_approvals[0] ?? null,
+            steps: activeRun?.steps ?? [],
+            steers: activeRun?.steers ?? [],
+            queuedRuns: snap.queued.map((q, idx) => ({
+              run_id: q.run_id,
+              prompt: q.run_id,
+              queue_position: q.queue_position ?? idx + 1,
+            })),
+          }));
+        })
+        .catch((err) => {
+          emitStatus(`Couldn't load session ${sessionId}: ${String(err)}`, "error", "news");
+        });
+    },
+    [socketPath, updateSession, emitStatus],
+  );
+
+  // Hydrate initial session if restoring an agent route.
+  useEffect(() => {
+    if (initialRoute.page === "agent" && initialRoute.sessionId) {
+      hydrateSession(initialRoute.sessionId);
+    }
+  }, []);
+
+  const resolveKeyForEvent = (ev: EventEnvelope): string | null => {
+    if (ev.session_id) return ev.session_id;
+    if (ev.run_id && runToSessionRef.current.has(ev.run_id)) {
+      return runToSessionRef.current.get(ev.run_id)!;
+    }
+    return routeRef.current.page === "agent" ? routeRef.current.sessionId ?? DRAFT_KEY : null;
+  };
 
   useEffect(() => {
     const coalescer = new EventCoalescer<EventEnvelope>({
@@ -230,211 +368,269 @@ function LiveShell({
         let refreshApprovals = false;
         let refreshBudgets = false;
         let refreshEvals = false;
-        let nextMsg: string | undefined;
 
         for (const ev of batch) {
-          const pid = resolvePaneForEvent(ev);
+          const skey = resolveKeyForEvent(ev);
           switch (ev.topic) {
+            case "session.created":
+            case "session.forked":
+              refreshSessions = true;
+              break;
+            case "session.deleted":
+              if (ev.session_id) {
+                const delId = ev.session_id;
+                setSessions((prev) => prev.filter((s) => s.session_id !== delId));
+                setApprovals((prev) => prev.filter((a) => a.session_id !== delId));
+                setSessionStates((prev) => {
+                  if (!(delId in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[delId];
+                  sessionStatesRef.current = next;
+                  return next;
+                });
+                if (routeRef.current.page === "agent" && routeRef.current.sessionId === delId) {
+                  pushRoute({ page: "home" });
+                }
+              }
+              refreshSessions = true;
+              break;
             case "proxy.trace.done":
               refreshTraces = true;
               break;
             case "run.queued":
-              if (ev.run_id && ev.session_id) {
-                runToPaneRef.current.set(ev.run_id, pid);
-                sessionToPaneRef.current.set(ev.session_id, pid);
+              if (ev.run_id && ev.session_id) runToSessionRef.current.set(ev.run_id, ev.session_id);
+              refreshSessions = true;
+              emitStatus(`Queued follow-up (#${String(ev.payload.queue_position ?? "?")})`);
+              break;
+            case "run.queue.updated":
+              if (skey) {
+                const rawQ = Array.isArray(ev.payload.queued) ? ev.payload.queued : [];
+                const parsed: QueuedRunView[] = rawQ.map((item, idx) => {
+                  const m = item as Record<string, unknown>;
+                  return {
+                    run_id: String(m.run_id ?? ""),
+                    prompt: String(m.prompt ?? ""),
+                    queue_position: Number(m.queue_position ?? idx + 1),
+                  };
+                });
+                updateSession(skey, (p) => ({ ...p, queuedRuns: parsed }));
               }
-              nextMsg = `Queued follow-up (#${String(ev.payload.queue_position ?? "?")})`;
+              refreshSessions = true;
               break;
-            case "run.queue.updated": {
-              const rawQ = Array.isArray(ev.payload.queued) ? ev.payload.queued : [];
-              const parsed: QueuedRunView[] = rawQ.map((item, idx) => {
-                const m = item as Record<string, unknown>;
-                return {
-                  run_id: String(m.run_id ?? ""),
-                  prompt: String(m.prompt ?? ""),
-                  queue_position: Number(m.queue_position ?? idx + 1),
-                };
-              });
-              updatePane(pid, (p) => ({ ...p, queuedRuns: parsed }));
+            case "run.started":
+              if (ev.run_id && ev.session_id) runToSessionRef.current.set(ev.run_id, ev.session_id);
+              if (skey) {
+                const prompt = ev.payload.prompt ? String(ev.payload.prompt) : "";
+                updateSession(skey, (p) => ({
+                  ...p,
+                  sessionId: ev.session_id ?? p.sessionId,
+                  activeStatus: "running",
+                  activeRunId: ev.run_id ?? p.activeRunId,
+                  activeStartedAtMs: Date.now(),
+                  activeThinking: "",
+                  activeText: "",
+                  steps: [],
+                  steers: [],
+                  turns: prompt ? [...p.turns, { id: `run_${ev.seq}`, role: "user", text: prompt }] : p.turns,
+                }));
+              }
+              refreshSessions = true;
               break;
-            }
-            case "run.started": {
-              if (ev.run_id) runToPaneRef.current.set(ev.run_id, pid);
-              if (ev.session_id) sessionToPaneRef.current.set(ev.session_id, pid);
-              const prompt = ev.payload.prompt ? String(ev.payload.prompt) : "";
-              updatePane(pid, (p) => ({
-                ...p,
-                activeStatus: "running",
-                activeRunId: ev.run_id ?? p.activeRunId,
-                activeThinking: "",
-                activeText: "",
-                steps: [],
-                steers: [],
-                turns: prompt ? [...p.turns, { id: `run_${ev.seq}`, role: "user", text: prompt }] : p.turns,
-              }));
+            case "run.thinking":
+              if (ev.run_id && cancelledRunsRef.current.has(ev.run_id)) break;
+              if (skey) {
+                const delta = String(ev.payload.delta ?? "");
+                if (delta) updateSession(skey, (p) => ({ ...p, activeThinking: p.activeThinking + delta }));
+              }
               break;
-            }
-            case "run.thinking": {
-              const delta = String(ev.payload.delta ?? "");
-              if (delta) updatePane(pid, (p) => ({ ...p, activeThinking: p.activeThinking + delta }));
+            case "run.token":
+              if (ev.run_id && cancelledRunsRef.current.has(ev.run_id)) break;
+              if (skey) {
+                const delta = String(ev.payload.delta ?? "");
+                if (delta) updateSession(skey, (p) => ({ ...p, activeText: p.activeText + delta }));
+              }
               break;
-            }
-            case "run.token": {
-              const delta = String(ev.payload.delta ?? "");
-              if (delta) updatePane(pid, (p) => ({ ...p, activeText: p.activeText + delta }));
-              break;
-            }
             case "run.tool.called":
-              updatePane(pid, (p) => ({
-                ...p,
-                turns: [
-                  ...p.turns,
-                  {
-                    id: `tool_call_${ev.seq}`,
-                    role: "tool",
-                    text: `${String(ev.payload.tool_name ?? "")} [${String(ev.payload.capability_tier ?? "unknown")}] ${String(ev.payload.args_summary ?? "")}`,
-                  },
-                ],
-              }));
+              if (skey) {
+                updateSession(skey, (p) => ({
+                  ...p,
+                  turns: [
+                    ...p.turns,
+                    {
+                      id: `tool_call_${ev.seq}`,
+                      role: "tool",
+                      text: `${String(ev.payload.tool_name ?? "")} [${String(ev.payload.capability_tier ?? "unknown")}] ${String(ev.payload.args_summary ?? "")}`,
+                    },
+                  ],
+                }));
+              }
               break;
             case "run.tool.result":
-              updatePane(pid, (p) => ({
-                ...p,
-                turns: [
-                  ...p.turns,
-                  {
-                    id: `tool_res_${ev.seq}`,
-                    role: "tool",
-                    text: `${String(ev.payload.tool_name ?? "")} -> ${String(ev.payload.status ?? "")}: ${String(ev.payload.summary ?? "")}`,
-                  },
-                ],
-              }));
+              if (skey) {
+                updateSession(skey, (p) => ({
+                  ...p,
+                  turns: [
+                    ...p.turns,
+                    {
+                      id: `tool_res_${ev.seq}`,
+                      role: "tool",
+                      text: `${String(ev.payload.tool_name ?? "")} -> ${String(ev.payload.status ?? "")}: ${String(ev.payload.summary ?? "")}`,
+                    },
+                  ],
+                }));
+              }
               break;
-            case "run.steps.updated": {
-              const rawSteps = Array.isArray(ev.payload.steps) ? ev.payload.steps : [];
-              const parsed: StepItem[] = rawSteps.map((s) => {
-                const m = s as Record<string, unknown>;
-                return {
-                  title: String(m.title ?? ""),
-                  status: (String(m.status ?? "pending") as StepItem["status"]),
+            case "run.steps.updated":
+              if (skey) {
+                const rawSteps = Array.isArray(ev.payload.steps) ? ev.payload.steps : [];
+                const parsed: StepItem[] = rawSteps.map((s) => {
+                  const m = s as Record<string, unknown>;
+                  return {
+                    title: String(m.title ?? ""),
+                    status: String(m.status ?? "pending") as StepItem["status"],
+                  };
+                });
+                updateSession(skey, (p) => ({ ...p, steps: parsed }));
+              }
+              break;
+            case "run.steered":
+              if (skey) {
+                const sr: SteerRecord = {
+                  steer_id: String(ev.payload.steer_id ?? `str_${ev.seq}`),
+                  message: String(ev.payload.message ?? ""),
+                  mode: String(ev.payload.mode ?? "inject") === "interrupt" ? "interrupt" : "inject",
+                  applied: false,
+                  created_at_ns: Number(ev.payload.created_at_ns ?? ev.ts_ns),
                 };
-              });
-              updatePane(pid, (p) => ({ ...p, steps: parsed }));
+                updateSession(skey, (p) => ({
+                  ...p,
+                  steers: [...p.steers.filter((s) => s.steer_id !== sr.steer_id), sr],
+                }));
+                emitStatus(`Steer [${sr.mode}] queued`);
+              }
               break;
-            }
-            case "run.steered": {
-              const sr: SteerRecord = {
-                steer_id: String(ev.payload.steer_id ?? `str_${ev.seq}`),
-                message: String(ev.payload.message ?? ""),
-                mode: String(ev.payload.mode ?? "inject") === "interrupt" ? "interrupt" : "inject",
-                applied: false,
-                created_at_ns: Number(ev.payload.created_at_ns ?? ev.ts_ns),
-              };
-              updatePane(pid, (p) => ({
-                ...p,
-                steers: [...p.steers.filter((s) => s.steer_id !== sr.steer_id), sr],
-              }));
-              nextMsg = `Steer [${sr.mode}] queued`;
+            case "run.steer.applied":
+              if (skey) {
+                const sid = String(ev.payload.steer_id ?? "");
+                updateSession(skey, (p) => ({
+                  ...p,
+                  steers: p.steers.map((s) => (s.steer_id === sid ? { ...s, applied: true } : s)),
+                }));
+              }
               break;
-            }
-            case "run.steer.applied": {
-              const sid = String(ev.payload.steer_id ?? "");
-              updatePane(pid, (p) => ({
-                ...p,
-                steers: p.steers.map((s) => (s.steer_id === sid ? { ...s, applied: true } : s)),
-              }));
-              break;
-            }
             case "run.approval.required":
-              updatePane(pid, (p) => ({
-                ...p,
-                pendingApproval: approvalFromPayload(ev),
-                activeStatus: "waiting_approval",
-              }));
+              if (skey) {
+                const ap = approvalFromPayload(ev);
+                setApprovals((prev) => [...prev.filter((a) => a.approval_id !== ap.approval_id), ap]);
+                updateSession(skey, (p) => ({
+                  ...p,
+                  pendingApproval: ap,
+                  activeStatus: "waiting_approval",
+                }));
+              }
+              refreshSessions = true;
               break;
             case "run.approval.resolved":
-              updatePane(pid, (p) => ({
-                ...p,
-                pendingApproval: null,
-                activeStatus: "running",
-              }));
+              if (skey) {
+                const resolvedId = String(ev.payload.approval_id ?? "");
+                setApprovals((prev) => prev.filter((a) => a.approval_id !== resolvedId));
+                updateSession(skey, (p) => ({
+                  ...p,
+                  pendingApproval: null,
+                  activeStatus: "running",
+                }));
+              }
               refreshApprovals = true;
+              refreshSessions = true;
               break;
             case "run.completed":
-              updatePane(pid, (p) => ({
-                ...p,
-                turns: [
-                  ...p.turns,
-                  {
-                    id: `asst_${ev.seq}`,
-                    role: "assistant",
-                    text: String(ev.payload.response_text ?? ""),
-                  },
-                ],
-                activeThinking: "",
-                activeText: "",
-                activeStatus: "idle",
-                activeRunId: null,
-              }));
+              if (skey) {
+                updateSession(skey, (p) => ({
+                  ...p,
+                  turns: [
+                    ...p.turns,
+                    { id: `asst_${ev.seq}`, role: "assistant", text: String(ev.payload.response_text ?? "") },
+                  ],
+                  activeThinking: "",
+                  activeText: "",
+                  activeStatus: "idle",
+                  activeRunId: null,
+                  activeStartedAtMs: undefined,
+                }));
+              }
               refreshSessions = true;
               break;
             case "run.cancelled":
-              updatePane(pid, (p) =>
-                p.activeRunId === ev.run_id
-                  ? { ...p, activeStatus: "idle", activeRunId: null }
-                  : p,
-              );
-              nextMsg = "Run cancelled";
+              if (ev.run_id) markRunCancelled(ev.run_id);
+              if (skey) {
+                finalizeLocalCancelled(skey, ev.run_id);
+              }
+              refreshSessions = true;
+              emitStatus("Run cancelled");
               break;
             case "run.failed":
-              updatePane(pid, (p) => ({
-                ...p,
-                activeStatus: "failed",
-                activeRunId: null,
-              }));
-              nextMsg = `Run failed: ${String(ev.payload.error ?? "unknown")}`;
+              if (skey) {
+                updateSession(skey, (p) => ({
+                  ...p,
+                  activeStatus: "failed",
+                  activeRunId: null,
+                  activeStartedAtMs: undefined,
+                }));
+              }
+              refreshSessions = true;
+              emitStatus(`Run failed: ${String(ev.payload.error ?? "unknown")}`, "error", "news");
               break;
             case "run.compacted":
-              updatePane(pid, (p) => ({ ...p, compactedCount: p.compactedCount + 1 }));
-              nextMsg = `Context compacted (${String(ev.payload.events_summarized ?? "?")} events -> ${String(ev.payload.summary_chars ?? "?")} chars)`;
+              if (skey) {
+                updateSession(skey, (p) => ({ ...p, compactedCount: p.compactedCount + 1 }));
+              }
+              emitStatus(`Context compacted (${String(ev.payload.events_summarized ?? "?")} events)`, "info", "news");
               break;
             case "budget.warning":
               refreshBudgets = true;
-              nextMsg = `Budget warning: ${String(ev.payload.reason ?? "")}`;
+              emitStatus(`Budget warning: ${String(ev.payload.reason ?? "")}`, "info", "news");
               break;
             case "budget.exceeded":
               refreshBudgets = true;
-              nextMsg = `Budget exceeded: ${String(ev.payload.reason ?? "")}`;
+              emitStatus(`Budget exceeded: ${String(ev.payload.reason ?? "")}`, "error", "news");
               break;
             case "eval.progress":
-              nextMsg = `Eval ${String(ev.payload.model ?? "")} ${String(ev.payload.cassette ?? "")}: ${ev.payload.passed ? "PASS" : "FAIL"}`;
+              emitStatus(
+                `Eval ${String(ev.payload.model ?? "")} ${String(ev.payload.cassette ?? "")}: ${ev.payload.passed ? "PASS" : "FAIL"}`,
+                "info",
+                "news",
+              );
               break;
             case "eval.completed":
               refreshEvals = true;
-              nextMsg = `Eval completed: ${String(ev.payload.eval_run_id ?? "")}`;
+              emitStatus(`Eval completed: ${String(ev.payload.eval_run_id ?? "")}`, "info", "news");
               break;
           }
         }
 
-        if (nextMsg !== undefined) setStatusMessage(nextMsg);
         if (refreshTraces) {
           listTraces(socketPath).then(setTraces).catch(() => {});
           refreshBudgets = true;
         }
         if (refreshSessions) {
-          listSessions(socketPath).then(setSessions).catch(() => {});
+          refreshSessionsList(true);
         }
         if (refreshApprovals) {
-          const apid = activePaneId();
           listApprovals(socketPath)
-            .then((list) => updatePane(apid, (p) => ({ ...p, pendingApproval: list[0] ?? null })))
+            .then((list) => {
+              setApprovals(list);
+              const cur = routeRef.current;
+              if (cur.page === "agent" && cur.sessionId) {
+                const match = list.find((a) => a.session_id === cur.sessionId) ?? null;
+                updateSession(cur.sessionId, (p) => ({ ...p, pendingApproval: match }));
+              }
+            })
             .catch(() => {});
         }
-        if (refreshBudgets) {
-          const apid = activePaneId();
-          const sesId = paneStatesRef.current[apid]?.sessionId;
-          getBudgets(socketPath, sesId)
-            .then((b) => updatePane(apid, (p) => ({ ...p, budgetSummary: formatBudget(b) })))
+        if (refreshBudgets && routeRef.current.page === "agent" && routeRef.current.sessionId) {
+          const sid = routeRef.current.sessionId;
+          getBudgets(socketPath, sid)
+            .then((b) => updateSession(sid, (p) => ({ ...p, budgetSummary: formatBudget(b) })))
             .catch(() => {});
         }
         if (refreshEvals) {
@@ -442,207 +638,338 @@ function LiveShell({
         }
       },
     });
-    const unsubscribe = subscribeEvents(
-      socketPath,
-      0,
-      (ev) => coalescer.push(ev),
-      SUBSCRIBED_TOPICS,
-    );
+    const unsubscribe = subscribeEvents(socketPath, 0, (ev) => coalescer.push(ev), SUBSCRIBED_TOPICS);
     return () => {
       unsubscribe();
       coalescer.dispose();
     };
-  }, [socketPath, updatePane]);
+  }, [socketPath, updateSession, refreshSessionsList, emitStatus]);
+
+  const handleRouteChange = useCallback(
+    (next: Route) => {
+      setRoute(next);
+      if (persistUI) {
+        try {
+          saveUIState({
+            version: 2,
+            theme,
+            iconStyle,
+            graphicsMode,
+            lastRoute: next.page,
+            lastSessionId: next.page === "agent" ? next.sessionId : undefined,
+          });
+        } catch {
+          // Ignore non-fatal UI state write error.
+        }
+      }
+    },
+    [persistUI, theme, iconStyle, graphicsMode],
+  );
+
+  const handleSavePreferences = useCallback(
+    (nextTheme: ThemeId, nextIcons: IconStyle, nextGraphics: GraphicsMode) => {
+      setTheme(nextTheme);
+      setIconStyle(nextIcons);
+      setGraphicsMode(nextGraphics);
+      if (persistUI) {
+        try {
+          saveUIState({
+            version: 2,
+            theme: nextTheme,
+            iconStyle: nextIcons,
+            graphicsMode: nextGraphics,
+            lastRoute: routeRef.current.page,
+            lastSessionId: routeRef.current.page === "agent" ? routeRef.current.sessionId : undefined,
+          });
+        } catch (err) {
+          emitStatus(`Couldn't save preferences: ${String(err)}`, "error", "news");
+        }
+      }
+    },
+    [persistUI, emitStatus],
+  );
 
   const handleRefreshModels = useCallback(() => {
     listProxyModels(initialHealth.proxy_listen)
       .then((list) => {
         setModels(list);
-        if (list.length > 0) setStatusMessage(`Refreshed ${list.length} models from proxy`);
+        if (list.length > 0) emitStatus(`Refreshed ${list.length} models`);
       })
       .catch(() => {});
-  }, [initialHealth.proxy_listen]);
+  }, [initialHealth.proxy_listen, emitStatus]);
 
   const handleSelectModel = useCallback(
-    (modelId: string, paneId?: string) => {
-      const pid = paneId ?? activePaneId();
+    (modelId: string, sessionId?: string) => {
+      const key = sessionId ?? DRAFT_KEY;
       setActiveModel(modelId);
-      updatePane(pid, (p) => ({ ...p, modelOverride: modelId }));
-      setStatusMessage(`Model set to ${modelId || "default"}`);
+      updateSession(key, (p) => ({ ...p, modelOverride: modelId }));
+      emitStatus(`Model set to ${modelId || "default"}`);
     },
-    [updatePane],
+    [updateSession, emitStatus],
   );
 
   const handleCyclePolicyProfile = useCallback(
-    (paneId?: string) => {
-      const pid = paneId ?? activePaneId();
-      updatePane(pid, (p) => {
+    (sessionId?: string) => {
+      const key = sessionId ?? DRAFT_KEY;
+      updateSession(key, (p) => {
         const next = PROFILE_ORDER[(PROFILE_ORDER.indexOf(p.policyProfile) + 1) % PROFILE_ORDER.length]!;
-        setStatusMessage(`Autonomy mode: ${next}`);
+        emitStatus(`Autonomy mode: ${next}`);
         return { ...p, policyProfile: next };
       });
     },
-    [updatePane],
+    [updateSession, emitStatus],
   );
 
-  const handleNewSession = useCallback(
-    (paneId?: string) => {
-      const pid = paneId ?? activePaneId();
-      updatePane(pid, (p) => ({ ...emptyPaneState(p.policyProfile), modelOverride: p.modelOverride }));
-      setStatusMessage("Started new session");
-    },
-    [updatePane],
-  );
+  const handleNewSession = useCallback(() => {
+    updateSession(DRAFT_KEY, (p) => ({ ...emptySessionState(p.policyProfile), modelOverride: p.modelOverride }));
+  }, [updateSession]);
 
   const handleClearTurns = useCallback(
-    (paneId?: string) => {
-      const pid = paneId ?? activePaneId();
-      updatePane(pid, (p) => ({ ...p, turns: [], activeThinking: "", activeText: "" }));
-      setStatusMessage("Transcript cleared");
+    (sessionId?: string) => {
+      const key = sessionId ?? DRAFT_KEY;
+      updateSession(key, (p) => ({ ...p, turns: [], activeThinking: "", activeText: "" }));
+      emitStatus("Transcript cleared");
     },
-    [updatePane],
+    [updateSession, emitStatus],
   );
 
   const handleCancelRun = useCallback(
-    (paneId?: string) => {
-      const pid = paneId ?? activePaneId();
-      const rid = paneStatesRef.current[pid]?.activeRunId;
-      if (!rid) return;
-      cancelRun(socketPath, rid)
-        .then(() => {
-          updatePane(pid, (p) => ({ ...p, activeStatus: "idle", activeRunId: null }));
-          setStatusMessage(`Cancelled run ${rid.slice(0, 10)}`);
-        })
-        .catch((err) => setStatusMessage(`Cancel failed: ${String(err)}`));
+    (sessionId?: string) => {
+      const key = sessionId ?? DRAFT_KEY;
+      const draftSid = !sessionId ? sessionStatesRef.current[DRAFT_KEY]?.sessionId : undefined;
+      const rid =
+        sessionStatesRef.current[key]?.activeRunId ??
+        (sessionId ? sessionsRef.current.find((s) => s.session_id === sessionId)?.active_run_id : undefined) ??
+        (draftSid ? sessionStatesRef.current[draftSid]?.activeRunId : undefined);
+      const targetKey = !sessionId && draftSid ? draftSid : key;
+
+      if (rid) {
+        finalizeLocalCancelled(targetKey, rid);
+        cancelRun(socketPath, rid)
+          .then(() => {
+            refreshSessionsList(true);
+            emitStatus(`Stopped run ${rid.slice(0, 10)}`);
+          })
+          .catch((err) => emitStatus(`Stop failed: ${String(err)}`, "error", "reply"));
+        return;
+      }
+
+      pendingCancelKeysRef.current.add(key);
+      finalizeLocalCancelled(key, null);
+      if (sessionId) {
+        getSessionQueue(socketPath, sessionId)
+          .then((q) => {
+            if (q.active_run_id) {
+              pendingCancelKeysRef.current.delete(key);
+              markRunCancelled(q.active_run_id);
+              return cancelRun(socketPath, q.active_run_id).then(() => {
+                refreshSessionsList(true);
+                emitStatus(`Stopped run ${q.active_run_id!.slice(0, 10)}`);
+              });
+            }
+            return undefined;
+          })
+          .catch(() => {});
+      }
     },
-    [socketPath, updatePane],
+    [socketPath, finalizeLocalCancelled, markRunCancelled, refreshSessionsList, emitStatus],
+  );
+
+  const handleStopSession = useCallback(
+    (ses: Session) => {
+      const runId = ses.active_run_id ?? sessionStatesRef.current[ses.session_id]?.activeRunId;
+      const tasks: Promise<unknown>[] = [];
+      if (runId) tasks.push(cancelRun(socketPath, runId));
+      if ((ses.queued_count ?? 0) > 0) tasks.push(clearSessionQueue(socketPath, ses.session_id));
+      Promise.all(tasks)
+        .then(() => refreshSessionsList(true))
+        .catch((err) => emitStatus(`Stop failed: ${String(err)}`, "error", "reply"));
+    },
+    [socketPath, refreshSessionsList, emitStatus],
+  );
+
+  const handleForkSession = useCallback(
+    (sessionId: string) => {
+      forkSession(socketPath, sessionId)
+        .then((forked) => {
+          refreshSessionsList(true);
+          hydrateSession(forked.session_id);
+          pushRoute({ page: "agent", sessionId: forked.session_id });
+          emitStatus(`Forked ${forked.session_id}`);
+        })
+        .catch((err) => emitStatus(`Fork failed: ${String(err)}`, "error", "reply"));
+    },
+    [socketPath, refreshSessionsList, hydrateSession, emitStatus],
+  );
+
+  const handleDeleteSession = useCallback(
+    (ses: Session) => {
+      const label = ses.title || ses.session_id;
+      deleteSession(socketPath, ses.session_id)
+        .then(() => {
+          setSessions((prev) => prev.filter((s) => s.session_id !== ses.session_id));
+          setApprovals((prev) => prev.filter((a) => a.session_id !== ses.session_id));
+          setSessionStates((prev) => {
+            if (!(ses.session_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[ses.session_id];
+            sessionStatesRef.current = next;
+            return next;
+          });
+          if (routeRef.current.page === "agent" && routeRef.current.sessionId === ses.session_id) {
+            pushRoute({ page: "home" });
+          }
+          refreshSessionsList(true);
+          emitStatus(`Deleted ${label}`);
+        })
+        .catch((err) => emitStatus(`Delete failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, refreshSessionsList, emitStatus],
   );
 
   const handleSteerRun = useCallback(
-    (message: string, mode: "inject" | "interrupt", paneId?: string) => {
-      const pid = paneId ?? activePaneId();
-      const rid = paneStatesRef.current[pid]?.activeRunId;
+    (message: string, mode: "inject" | "interrupt", sessionId?: string) => {
+      const key = sessionId ?? DRAFT_KEY;
+      const rid = sessionStatesRef.current[key]?.activeRunId;
       if (!rid) {
-        setStatusMessage("No active run to steer — sending as new prompt");
+        emitStatus("No active run to steer", "info", "reply");
         return;
       }
       steerRun(socketPath, rid, message, mode)
-        .then((res) => {
-          setStatusMessage(`Steer [${res.mode}] accepted (${res.pending_count} pending)`);
-        })
-        .catch((err) => setStatusMessage(`Steer failed: ${String(err)}`));
+        .then((res) => emitStatus(`Steer [${res.mode}] accepted (${res.pending_count} pending)`))
+        .catch((err) => emitStatus(`Steer failed: ${String(err)}`, "error", "reply"));
     },
-    [socketPath],
+    [socketPath, emitStatus],
   );
 
   const handlePopQueued = useCallback(
-    (paneId?: string): string | void => {
-      const pid = paneId ?? activePaneId();
-      const q = paneStatesRef.current[pid]?.queuedRuns ?? [];
+    (sessionId?: string): string | void => {
+      const key = sessionId ?? DRAFT_KEY;
+      const q = sessionStatesRef.current[key]?.queuedRuns ?? [];
       const last = q[q.length - 1];
       if (!last) return;
       cancelRun(socketPath, last.run_id)
         .then(() => {
           const seq = injectSeqRef.current++;
-          updatePane(pid, (p) => ({
+          updateSession(key, (p) => ({
             ...p,
             queuedRuns: p.queuedRuns.filter((r) => r.run_id !== last.run_id),
             injectedDraft: { seq, text: last.prompt },
           }));
-          setStatusMessage("Popped queued prompt to composer");
+          emitStatus("Popped queued prompt to composer");
         })
-        .catch((err) => setStatusMessage(`Pop failed: ${String(err)}`));
+        .catch((err) => emitStatus(`Pop failed: ${String(err)}`, "error", "reply"));
     },
-    [socketPath, updatePane],
+    [socketPath, updateSession, emitStatus],
   );
 
   const handleClearQueue = useCallback(
-    (paneId?: string) => {
-      const pid = paneId ?? activePaneId();
-      const sesId = paneStatesRef.current[pid]?.sessionId;
+    (sessionId?: string) => {
+      const key = sessionId ?? DRAFT_KEY;
+      const sesId = sessionStatesRef.current[key]?.sessionId ?? sessionId;
       if (!sesId) return;
       clearSessionQueue(socketPath, sesId)
         .then((res) => {
-          updatePane(pid, (p) => ({ ...p, queuedRuns: [] }));
-          setStatusMessage(`Cleared ${res.cleared_count} queued run(s)`);
+          updateSession(key, (p) => ({ ...p, queuedRuns: [] }));
+          refreshSessionsList(true);
+          emitStatus(`Cleared ${res.cleared_count} queued run(s)`);
         })
-        .catch((err) => setStatusMessage(`Clear queue failed: ${String(err)}`));
+        .catch((err) => emitStatus(`Clear queue failed: ${String(err)}`, "error", "reply"));
     },
-    [socketPath, updatePane],
+    [socketPath, updateSession, refreshSessionsList, emitStatus],
   );
 
   const handleSubmitPrompt = useCallback(
-    (prompt: string, paneId?: string) => {
-      const pid = paneId ?? activePaneId();
+    (prompt: string, sessionId?: string) => {
+      const key = sessionId ?? DRAFT_KEY;
       const trimmed = prompt.trim();
-      const curState = paneStatesRef.current[pid] ?? emptyPaneState();
+      const curState = sessionStatesRef.current[key] ?? emptySessionState();
       if (trimmed === "/model") {
-        setStatusMessage(`Current model: ${(curState.modelOverride ?? activeModel) || "default"}`);
+        emitStatus(`Current model: ${(curState.modelOverride ?? activeModel) || "default"}`);
         return;
       }
       if (trimmed.startsWith("/model ")) {
         const next = trimmed.slice("/model ".length).trim();
-        handleSelectModel(!next || next === "default" ? "" : next, pid);
+        handleSelectModel(!next || next === "default" ? "" : next, sessionId);
         return;
       }
       const chosenModel = (curState.modelOverride ?? activeModel) || undefined;
+      pendingCancelKeysRef.current.delete(key);
       if (curState.activeStatus !== "running") {
-        updatePane(pid, (p) => ({ ...p, activeStatus: "running" }));
+        updateSession(key, (p) => ({ ...p, activeStatus: "running", activeStartedAtMs: Date.now() }));
       }
       startRun(socketPath, {
         prompt,
         workspace_root: workspaceRoot,
-        session_id: curState.sessionId,
+        session_id: sessionId,
         model: chosenModel,
         policy_profile: curState.policyProfile,
       })
         .then((res) => {
-          sessionToPaneRef.current.set(res.session_id, pid);
-          runToPaneRef.current.set(res.run_id, pid);
-          updatePane(pid, (p) => ({
+          runToSessionRef.current.set(res.run_id, res.session_id);
+          if (pendingCancelKeysRef.current.has(key)) {
+            pendingCancelKeysRef.current.delete(key);
+            markRunCancelled(res.run_id);
+            finalizeLocalCancelled(key, res.run_id);
+            cancelRun(socketPath, res.run_id).catch(() => {});
+            emitStatus(`Stopped run ${res.run_id.slice(0, 10)}`);
+            return;
+          }
+          const draftSnapshot = !sessionId ? sessionStatesRef.current[DRAFT_KEY] : undefined;
+          updateSession(res.session_id, (p) => ({
             ...p,
             sessionId: res.session_id,
+            title: p.title ?? trimmed.slice(0, 64),
+            turns: p.turns.length > 0 ? p.turns : (draftSnapshot?.turns ?? []),
+            policyProfile: curState.policyProfile,
+            modelOverride: curState.modelOverride,
             activeRunId: res.status === "queued" ? p.activeRunId : res.run_id,
             activeStatus: res.status === "queued" ? p.activeStatus : "running",
+            activeStartedAtMs: res.status === "queued" ? p.activeStartedAtMs : Date.now(),
           }));
-          setStatusMessage(
+          if (!sessionId) {
+            updateSession(DRAFT_KEY, (p) => ({
+              ...emptySessionState(p.policyProfile),
+              modelOverride: p.modelOverride,
+            }));
+            if (routeRef.current.page === "agent" && !routeRef.current.sessionId) {
+              pushRoute({ page: "agent", sessionId: res.session_id });
+            }
+          }
+          refreshSessionsList(true);
+          emitStatus(
             res.status === "queued"
               ? `Queued run ${res.run_id.slice(0, 10)} (#${res.queue_position ?? "?"})`
               : `Started run ${res.run_id.slice(0, 10)}`,
           );
         })
         .catch((err) => {
-          updatePane(pid, (p) => ({ ...p, activeStatus: "failed" }));
-          setStatusMessage(`Run failed: ${String(err)}`);
+          updateSession(key, (p) => ({ ...p, activeStatus: "failed" }));
+          emitStatus(`Run failed: ${String(err)}`, "error", "reply");
         });
     },
-    [socketPath, workspaceRoot, activeModel, handleSelectModel, updatePane],
+    [socketPath, workspaceRoot, activeModel, handleSelectModel, updateSession, refreshSessionsList, emitStatus],
   );
 
   const handleDecideApproval = useCallback(
-    (approvalId: string, decision: "approve_once" | "approve_session" | "deny", paneId?: string) => {
-      const pid = paneId ?? activePaneId();
+    (approvalId: string, decision: "approve_once" | "approve_session" | "deny", sessionId?: string) => {
+      const key = sessionId ?? DRAFT_KEY;
       decideApproval(socketPath, approvalId, decision)
         .then((res) => {
-          updatePane(pid, (p) => ({ ...p, pendingApproval: null }));
-          setStatusMessage(`Approval ${res.approval_id.slice(0, 10)}: ${res.status}`);
+          setApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
+          updateSession(key, (p) => ({ ...p, pendingApproval: null }));
+          refreshSessionsList(true);
+          emitStatus(`Approval ${res.approval_id.slice(0, 10)}: ${res.status}`);
           return listApprovals(socketPath).then((list) => {
-            if (list.length > 0) updatePane(pid, (p) => ({ ...p, pendingApproval: list[0] ?? null }));
+            setApprovals(list);
+            const next = list.find((a) => a.session_id === sessionId) ?? null;
+            if (next) updateSession(key, (p) => ({ ...p, pendingApproval: next, activeStatus: "waiting_approval" }));
           });
         })
-        .catch((err) => setStatusMessage(`Approval failed: ${String(err)}`));
+        .catch((err) => emitStatus(`Approval failed: ${String(err)}`, "error", "reply"));
     },
-    [socketPath, updatePane],
+    [socketPath, updateSession, refreshSessionsList, emitStatus],
   );
-
-  const handleSaveLayout = useCallback((nextLayout: WorkspaceLayout, nextTheme: ThemeId) => {
-    try {
-      saveWorkspaceLayout({ version: 1, theme: nextTheme, layout: nextLayout });
-      setStatusMessage("Saved workspace layout to layout.json");
-    } catch (err) {
-      setStatusMessage(`Layout save failed: ${String(err)}`);
-    }
-  }, []);
 
   const handleSelectTrace = useCallback(
     (traceId: string) => {
@@ -655,12 +982,12 @@ function LiveShell({
     (traceId: string) => {
       saveCassette(socketPath, traceId)
         .then((sum) => {
-          setStatusMessage(`Saved cassette ${sum.cassette_sha256.slice(0, 12)} (${sum.redaction_count} redacted)`);
+          emitStatus(`Saved cassette ${sum.cassette_sha256.slice(0, 12)} (${sum.redaction_count} redacted)`);
           return listTraces(socketPath).then(setTraces);
         })
-        .catch((err) => setStatusMessage(`Save failed: ${String(err)}`));
+        .catch((err) => emitStatus(`Save failed: ${String(err)}`, "error", "reply"));
     },
-    [socketPath],
+    [socketPath, emitStatus],
   );
 
   const handleReplayTrace = useCallback(
@@ -672,13 +999,13 @@ function LiveShell({
           sha = sum.cassette_sha256;
         }
         const res = await replayCassette(socketPath, sha, "replay");
-        setStatusMessage(
+        emitStatus(
           `Replayed ${sha.slice(0, 12)} in ${res.duration_ms.toFixed(1)}ms (repairs: ${res.repairs.join(",") || "none"})`,
         );
       };
-      run().catch((err) => setStatusMessage(`Replay failed: ${String(err)}`));
+      run().catch((err) => emitStatus(`Replay failed: ${String(err)}`, "error", "reply"));
     },
-    [socketPath],
+    [socketPath, emitStatus],
   );
 
   const handleRunEval = useCallback(
@@ -686,12 +1013,12 @@ function LiveShell({
       runEval(socketPath, { suite_name: suiteName, mode })
         .then((rep) => {
           setActiveEvalDetail(rep);
-          setStatusMessage(`Eval ${rep.eval_run_id.slice(0, 10)} completed (${rep.results.length} cases)`);
+          emitStatus(`Eval ${rep.eval_run_id.slice(0, 10)} completed (${rep.results.length} cases)`);
           return listEvals(socketPath).then(setEvalRuns);
         })
-        .catch((err) => setStatusMessage(`Eval failed: ${String(err)}`));
+        .catch((err) => emitStatus(`Eval failed: ${String(err)}`, "error", "reply"));
     },
-    [socketPath],
+    [socketPath, emitStatus],
   );
 
   const handleExportEval = useCallback(
@@ -699,17 +1026,18 @@ function LiveShell({
       getEval(socketPath, evalRunId)
         .then((rep) => {
           setActiveEvalDetail(rep);
-          setStatusMessage(`Loaded eval report ${rep.eval_run_id} (${rep.results.length} results)`);
+          emitStatus(`Loaded eval report ${rep.eval_run_id} (${rep.results.length} results)`);
         })
-        .catch((err) => setStatusMessage(`Export failed: ${String(err)}`));
+        .catch((err) => emitStatus(`Export failed: ${String(err)}`, "error", "reply"));
     },
-    [socketPath],
+    [socketPath, emitStatus],
   );
 
   return (
     <App
       health={initialHealth}
       sessions={sessions}
+      pendingApprovals={approvals}
       activeModel={activeModel}
       models={models}
       workspaceRoot={workspaceRoot}
@@ -717,18 +1045,29 @@ function LiveShell({
       selectedTraceDetail={detail}
       evalRuns={evalRuns}
       activeEvalDetail={activeEvalDetail}
-      statusMessage={statusMessage}
+      statusMessage={status.text}
+      statusMessageSeverity={status.severity}
+      statusMessageKind={status.kind}
+      statusMessageSeq={status.seq}
       socketPath={socketPath}
-      initialTab={initialTab}
-      initialLayout={layout}
+      initialRoute={initialRoute}
+      forcedRoute={forcedRoute}
       initialTheme={theme}
-      paneStates={paneStates}
-      onLayoutChange={(nextL, nextT) => {
-        setLayout(nextL);
-        setTheme(nextT);
-      }}
-      onSaveLayout={handleSaveLayout}
-      onThemeChange={setTheme}
+      initialIconStyle={iconStyle}
+      initialGraphicsMode={graphicsMode}
+      graphicsSupported={graphicsSupported}
+      graphicsReason={graphicsReason}
+      mouseEnabled={mouseEnabled}
+      sessionStates={sessionStates}
+      homeReloading={homeReloading}
+      homeLoadError={homeLoadError}
+      onRouteChange={handleRouteChange}
+      onOpenSession={hydrateSession}
+      onForkSession={handleForkSession}
+      onStopSession={handleStopSession}
+      onDeleteSession={handleDeleteSession}
+      onRefreshSessions={() => refreshSessionsList(false)}
+      onSavePreferences={handleSavePreferences}
       onSubmitPrompt={handleSubmitPrompt}
       onSteerRun={handleSteerRun}
       onPopQueued={handlePopQueued}
@@ -758,20 +1097,11 @@ async function main(): Promise<void> {
   const defaultSuites = path.join(workspaceRoot, "evals", "suites");
   const suitesDir = process.env.AID_SUITES_DIR || (fs.existsSync(defaultSuites) ? defaultSuites : undefined);
 
-  const presetArg = parseFlag(args, "--preset");
   const themeArg = parseFlag(args, "--theme");
+  const sessionArg = parseFlag(args, "--session");
   const noRestore = args.includes("--no-restore");
-  const saved = !noRestore && !presetArg ? loadWorkspaceLayout() : null;
-
-  const chosenPreset: LayoutPreset =
-    presetArg === "cockpit" || presetArg === "dual-agent" || presetArg === "trio" || presetArg === "single"
-      ? presetArg
-      : "single";
-  const initialLayout = saved?.layout ?? createPresetLayout(chosenPreset);
-  const initialTheme: ThemeId =
-    themeArg === "ollie" || themeArg === "solar-forge"
-      ? themeArg
-      : saved?.theme ?? "solar-forge";
+  const inline = args.includes("--inline");
+  const saved = !noRestore ? loadUIState() : null;
 
   const health = await ensureDaemon({ socketPath, dbPath, daemonBin, suitesDir });
   const [sessions, traces, approvals, evalRuns, models] = await Promise.all([
@@ -781,6 +1111,48 @@ async function main(): Promise<void> {
     listEvals(socketPath),
     listProxyModels(health.proxy_listen),
   ]);
+
+  let initialRoute: Route = { page: "home" };
+  if (args.includes("inspect")) {
+    initialRoute = { page: "proxy" };
+  } else if (args.includes("eval")) {
+    initialRoute = { page: "eval" };
+  } else if (args.includes("--new")) {
+    initialRoute = { page: "agent" };
+  } else if (sessionArg) {
+    initialRoute = { page: "agent", sessionId: sessionArg };
+  } else if (saved) {
+    if (saved.lastRoute === "proxy") initialRoute = { page: "proxy" };
+    else if (saved.lastRoute === "eval") initialRoute = { page: "eval" };
+    else if (
+      saved.lastRoute === "agent" &&
+      saved.lastSessionId &&
+      sessions.some((s) => s.session_id === saved.lastSessionId)
+    ) {
+      initialRoute = { page: "agent", sessionId: saved.lastSessionId };
+    } else {
+      initialRoute = { page: "home" };
+    }
+  }
+
+  const initialTheme: ThemeId =
+    themeArg === "ollie" || themeArg === "solar-forge"
+      ? themeArg
+      : saved?.theme ?? "solar-forge";
+  const initialIconStyle: IconStyle = saved?.iconStyle ?? "plain";
+  const savedGraphicsMode: GraphicsMode = saved?.graphicsMode ?? "auto";
+  const gfxDetect = detectKittyGraphics({
+    isTTY: Boolean(process.stdout.isTTY),
+    env: process.env,
+    args,
+    mode: savedGraphicsMode,
+  });
+  const effectiveGraphicsMode: GraphicsMode = args.includes("--no-graphics")
+    ? "off"
+    : args.includes("--graphics")
+      ? "on"
+      : savedGraphicsMode;
+  const mouseEnabled = !args.includes("--no-mouse");
 
   render(
     <LiveShell
@@ -793,11 +1165,21 @@ async function main(): Promise<void> {
       initialTraces={traces}
       initialApprovals={approvals}
       initialEvals={evalRuns}
-      initialTab={initialTabFromArgs(args)}
-      initialLayout={initialLayout}
+      initialRoute={initialRoute}
       initialTheme={initialTheme}
+      initialIconStyle={initialIconStyle}
+      initialGraphicsMode={effectiveGraphicsMode}
+      graphicsSupported={gfxDetect.supported}
+      graphicsReason={gfxDetect.reason}
+      mouseEnabled={mouseEnabled}
+      persistUI={!noRestore}
     />,
-    { exitOnCtrlC: false },
+    {
+      exitOnCtrlC: false,
+      alternateScreen: !inline,
+      incrementalRendering: true,
+      kittyKeyboard: { mode: "auto", flags: ["disambiguateEscapeCodes"] },
+    },
   );
 }
 

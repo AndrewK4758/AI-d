@@ -227,6 +227,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a session and cancel any active runs, queued runs, or pending approvals */
+        delete: operations["deleteSession"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{session_id}/queue": {
         parameters: {
             query?: never;
@@ -240,6 +257,23 @@ export interface paths {
         post?: never;
         /** Cancel and clear all queued follow-up runs for a session */
         delete: operations["clearSessionQueue"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{session_id}/snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Hydrate a session's persisted turns, active run, queued runs, and pending approvals */
+        get: operations["getSessionSnapshot"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -391,6 +425,36 @@ export interface components {
             created_at_ns: number;
             /** Format: int64 */
             updated_at_ns: number;
+            /** @enum {string} */
+            status?: "idle" | "running" | "waiting_approval" | "queued" | "failed";
+            active_run_id?: string;
+            active_model?: string;
+            /** Format: int64 */
+            queued_count?: number;
+            /** Format: int64 */
+            pending_approvals?: number;
+            /** Format: int64 */
+            active_started_at_ns?: number;
+            last_prompt?: string;
+        };
+        SessionTurn: {
+            id: string;
+            /** @enum {string} */
+            role: "user" | "assistant" | "tool";
+            text: string;
+            thinking?: string;
+            tool_name?: string;
+            tool_args?: string;
+            tool_status?: string;
+            /** Format: int64 */
+            created_at_ns: number;
+        };
+        SessionSnapshotResponse: {
+            session: components["schemas"]["Session"];
+            active_run?: components["schemas"]["RunDetail"];
+            queued: components["schemas"]["RunSummary"][];
+            pending_approvals: components["schemas"]["ApprovalRequest"][];
+            turns: components["schemas"]["SessionTurn"][];
         };
         CreateSessionRequest: {
             parent_id?: string;
@@ -595,6 +659,10 @@ export interface components {
             session_id: string;
             /** Format: int64 */
             cleared_count: number;
+        };
+        DeleteSessionResponse: {
+            session_id: string;
+            deleted: boolean;
         };
         RunDetail: {
             run_id: string;
@@ -1231,6 +1299,46 @@ export interface operations {
             };
         };
     };
+    deleteSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Session deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteSessionResponse"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     getSessionQueue: {
         parameters: {
             query?: never;
@@ -1271,6 +1379,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClearQueueResponse"];
+                };
+            };
+        };
+    };
+    getSessionSnapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Session live snapshot and transcript history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionSnapshotResponse"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

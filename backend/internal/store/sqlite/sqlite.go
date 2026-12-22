@@ -302,13 +302,27 @@ func (s *DB) DeleteSession(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return fmt.Errorf("begin delete session tx: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET parent_id = NULL WHERE parent_id = ?`, sessionID); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("detach forked child sessions: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM approvals_audit WHERE session_id = ?`, sessionID); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("delete session approvals_audit: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE session_id = ?`, sessionID); err != nil {
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE session_id = ?`, sessionID)
+	if err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("delete session: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("delete session rows affected: %w", err)
+	}
+	if affected == 0 {
+		_ = tx.Rollback()
+		return store.ErrNotFound
 	}
 	return tx.Commit()
 }

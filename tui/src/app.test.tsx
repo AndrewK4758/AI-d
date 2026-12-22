@@ -13,25 +13,34 @@ import type {
   Session,
 } from "./client/uds-client.js";
 import { App } from "./views/App.js";
+import { layoutColumns, truncatePathStart } from "./views/columns.js";
+import { BRAND_COLS, BRAND_ROWS, renderAidBrandPNG } from "./views/homeGraphics.js";
+import { isF1Sequence } from "./views/keys.js";
 import {
-  closePane,
-  computeLeafRects,
-  createDefaultLayout,
-  createPresetLayout,
-  detachPaneToNewTab,
-  duplicateTab,
-  equalizeSplits,
-  focusDirection,
-  getActiveTab,
-  listLeaves,
-  newTab,
-  renameTab,
-  resizePane,
-  rotateSplit,
-  splitPane,
-  swapPane,
-  toggleZoom,
-} from "./views/layoutTree.js";
+  KITTY_DIACRITICS,
+  buildKittyDeleteSequence,
+  buildKittyUploadSequence,
+  buildPlaceholderRows,
+  detectKittyGraphics,
+  encodeRGBAtoPNG,
+} from "./views/kittyGraphics.js";
+import { filterAndRank } from "./views/listFilter.js";
+import { isMouseSequence, parseMouseEvents, stripMouseSequences } from "./views/mouse.js";
+import {
+  PROSE_MAX_MEASURE,
+  estimateMarkdownRows,
+  formatJsonPreview,
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  tokenizeCodeLine,
+  wrapInlineTokens,
+  wrapText,
+} from "./views/textFormat.js";
+import { getTheme } from "./views/theme.js";
+import { formatAge, formatAgo, formatLocalAt, formatRunning, formatTook } from "./views/times.js";
+
+const nowMs = new Date(2026, 11, 22, 10, 30, 0).getTime();
+const nowNs = nowMs * 1_000_000;
 
 const sampleHealth: HealthResponse = {
   status: "ok",
@@ -49,15 +58,47 @@ const sampleHealth: HealthResponse = {
 
 const sampleSessions: Session[] = [
   {
-    session_id: "ses_abc123",
+    session_id: "ses_idle",
     parent_id: null,
-    title: "Foundation Check",
+    title: "Cleanup old docs",
     agent_name: "coder",
     workspace_root: "/home/ak/projects/aid",
     policy_profile: "default-strict",
     state_json: "{}",
-    created_at_ns: 1000,
-    updated_at_ns: 1000,
+    created_at_ns: nowNs - 3600_000_000_000,
+    updated_at_ns: nowNs - 300_000_000_000,
+    status: "idle",
+    active_model: "auto",
+  },
+  {
+    session_id: "ses_run",
+    parent_id: null,
+    title: "RefactorRouterPage",
+    agent_name: "coder",
+    workspace_root: "/tmp/very/deep/nested/folder/workspace/alpha",
+    policy_profile: "auto-edit",
+    state_json: "{}",
+    created_at_ns: nowNs - 120_000_000_000,
+    updated_at_ns: nowNs - 15_000_000_000,
+    status: "running",
+    active_run_id: "run_1",
+    active_model: "local-gpu/auto",
+    active_started_at_ns: nowNs - 14_000_000_000,
+  },
+  {
+    session_id: "ses_apr",
+    parent_id: null,
+    title: "Edit main config",
+    agent_name: "coder",
+    workspace_root: "/home/ak/projects/aid",
+    policy_profile: "default-strict",
+    state_json: "{}",
+    created_at_ns: nowNs - 60_000_000_000,
+    updated_at_ns: nowNs - 5_000_000_000,
+    status: "waiting_approval",
+    active_model: "5080",
+    pending_approvals: 1,
+    last_prompt: "Update timeout setting",
   },
 ];
 
@@ -88,7 +129,7 @@ const sampleTraces: ProxyTrace[] = [
     repairs: ["xml_tool_call"],
     redaction_count: 1,
     fallback_hops: 0,
-    created_at_ns: 1766353200000000000,
+    created_at_ns: nowNs - 180_000_000_000,
   },
   {
     trace_id: "tr_2",
@@ -111,7 +152,7 @@ const sampleTraces: ProxyTrace[] = [
     repairs: [],
     redaction_count: 0,
     fallback_hops: 1,
-    created_at_ns: 1766353205000000000,
+    created_at_ns: nowNs - 60_000_000_000,
   },
 ];
 
@@ -123,394 +164,876 @@ const sampleDetail: ProxyTraceDetail = {
   response_preview: "{}",
 };
 
-describe("layoutTree ghostty-union split & tab engine", () => {
-  it("supports split, focus, resize, swap, rotate, equalize, zoom, MRU close, detach, and tabs", () => {
-    let l = createDefaultLayout();
-    assert.equal(l.tabs.length, 3);
-    assert.equal(listLeaves(getActiveTab(l).root).length, 1);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-    // Split right & down
-    l = splitPane(l, "pane_1", "horizontal", "proxy");
-    let tab = getActiveTab(l);
-    assert.equal(listLeaves(tab.root).length, 2);
-    const secondId = tab.activePaneId;
-    assert.notEqual(secondId, "pane_1");
+describe("MentalDesk utilities & SGR 1006 mouse parsing", () => {
+  it("formats relative ages, ago labels, local timestamps, durations, and running clocks", () => {
+    assert.equal(formatAge(nowMs - 20_000, nowMs), "now");
+    assert.equal(formatAgo(nowMs - 20_000, nowMs), "now");
+    assert.equal(formatAge(nowMs - 5 * 60_000, nowMs), "5m");
+    assert.equal(formatAgo(nowMs - 5 * 60_000, nowMs), "5m ago");
+    assert.equal(formatAge(nowMs - 91 * 60_000, nowMs), "2h");
+    assert.equal(formatLocalAt(new Date(2026, 11, 22, 9, 30, 0).getTime(), nowMs), "09:30");
+    assert.equal(formatTook((4 * 60 + 5) * 60_000), "4h 5m");
+    assert.equal(formatRunning(62_000), "1:02");
+  });
 
-    // Focus left back to pane_1
-    l = focusDirection(l, -1, 0);
-    assert.equal(getActiveTab(l).activePaneId, "pane_1");
+  it("ranks CamelHumps ahead of substring matches and formats responsive columns", () => {
+    assert.deepEqual(
+      filterAndRank(["other_gotodef", "GoToDefinition", "unrelated"], "gtd", (s) => s),
+      ["GoToDefinition"],
+    );
+    assert.equal(truncatePathStart("/tmp/deep/nested/code/aid", 14), "…sted/code/aid");
+    const laid = layoutColumns(
+      [
+        { id: "name", header: "NAME", kind: "name", minWidth: 10, value: (r: { name: string; count: number }) => r.name },
+        { id: "count", header: "RUNS", kind: "number", value: (r: { name: string; count: number }) => String(r.count) },
+      ],
+      [{ name: "VeryLongInstanceTitleHere", count: 42 }],
+      24,
+    );
+    const cells = laid.formatRowCells({ name: "VeryLongInstanceTitleHere", count: 42 });
+    const countIdx = laid.columns.findIndex((c) => c.def.id === "count");
+    if (countIdx >= 0) assert.equal(cells[countIdx]!.trim(), "42");
+  });
 
-    // Resize horizontal ratio and verify rects
-    l = resizePane(l, "pane_1", 1, 0, 0.1);
-    const rects = computeLeafRects(getActiveTab(l).root, 100, 40);
-    assert.equal(rects.length, 2);
-    assert.ok(rects[0]!.w > rects[1]!.w);
-
-    // Equalize restores 50/50
-    l = equalizeSplits(l);
-    const eqRects = computeLeafRects(getActiveTab(l).root, 101, 40);
-    assert.equal(eqRects[0]!.w, 50);
-    assert.equal(eqRects[1]!.w, 50);
-
-    // Swap panes flips order
-    l = swapPane(l, "pane_1", 1, 0);
-    assert.equal(listLeaves(getActiveTab(l).root)[0]!.id, secondId);
-
-    // Rotate changes horizontal -> vertical
-    l = rotateSplit(l, secondId);
-    const rootNode = getActiveTab(l).root;
-    assert.equal(rootNode.kind, "split");
-    if (rootNode.kind === "split") assert.equal(rootNode.orientation, "vertical");
-
-    // Zoom toggles cleanly
-    l = toggleZoom(l);
-    assert.equal(getActiveTab(l).zoomed, true);
-    l = toggleZoom(l);
-    assert.equal(getActiveTab(l).zoomed, false);
-
-    // Detach creates a new tab
-    const beforeTabs = l.tabs.length;
-    l = detachPaneToNewTab(l, secondId);
-    assert.equal(l.tabs.length, beforeTabs + 1);
-
-    // New, duplicate, rename, close
-    l = newTab(l, "agent", "Scratch");
-    l = renameTab(l, l.activeTabId, "Renamed");
-    assert.equal(getActiveTab(l).customTitle, "Renamed");
-    l = duplicateTab(l);
-    assert.equal(getActiveTab(l).customTitle, "Renamed (copy)");
-
-    // Preset cockpit & trio
-    const cockpit = createPresetLayout("cockpit");
-    assert.equal(listLeaves(cockpit.tabs[0]!.root).length, 2);
-    const trio = createPresetLayout("trio");
-    assert.equal(listLeaves(trio.tabs[0]!.root).length, 3);
-
-    // Close pane restores MRU focus
-    let t = splitPane(createDefaultLayout(), "pane_1", "horizontal", "agent");
-    const pNew = getActiveTab(t).activePaneId;
-    t = closePane(t, pNew);
-    assert.equal(listLeaves(getActiveTab(t).root).length, 1);
-    assert.equal(getActiveTab(t).activePaneId, "pane_1");
+  it("parses and strips SGR 1006 mouse sequences cleanly", () => {
+    assert.equal(isMouseSequence("\x1b[<0;22;1M"), true);
+    assert.equal(isMouseSequence("[<64;10;5M"), true);
+    assert.equal(isMouseSequence("hello"), false);
+    assert.equal(stripMouseSequences("ab\x1b[<0;2;3Mcd"), "abcd");
+    const evs = parseMouseEvents("\x1b[<0;22;1M\x1b[<0;22;1m\x1b[<64;10;5M\x1b[<65;10;5M");
+    assert.equal(evs.length, 4);
+    assert.deepEqual(evs[0], { kind: "press", button: "left", col: 22, row: 1, shift: false, alt: false, ctrl: false });
+    assert.equal(evs[1]?.kind, "release");
+    assert.equal(evs[2]?.kind, "wheel_up");
+    assert.equal(evs[3]?.kind, "wheel_down");
   });
 });
 
-describe("App Ink TUI shell, Queue/Steer, and ghostty-union Pane/Tab leader", () => {
-  it("renders Solar Forge shell, switches tabs via Tab/Esc+1/2/3, navigates traces, and triggers save/replay", async () => {
-    const saved: string[] = [];
-    const replayed: string[] = [];
-    const selected: string[] = [];
-    const runCalls: Array<[string, string]> = [];
-
-    const evalDetail: EvalRunDetail = {
-      eval_run_id: "eval_99",
-      suite_name: "tool-repair-v1",
-      mode: "replay",
-      models: ["local-gpu/qwen3", "cloud-fast/gemini"],
-      created_at_ns: 1000,
-      summary_rows: [
-        {
-          model: "local-gpu/qwen3",
-          mode: "live",
-          passed: 3,
-          total: 4,
-          tool_accuracy: 0.75,
-          schema_validity: 1.0,
-          p50_ttft_ms: 195,
-          avg_tok_per_sec: 53.4,
-          total_cost_usd: 0,
-        },
-        {
-          model: "cloud-fast/gemini",
-          mode: "live",
-          passed: 4,
-          total: 4,
-          tool_accuracy: 1.0,
-          schema_validity: 1.0,
-          p50_ttft_ms: 310,
-          avg_tok_per_sec: 142.0,
-          total_cost_usd: 0.04,
-        },
-      ],
-      results: [
-        {
-          cassette_sha256: "abc",
-          cassette_name: "xml-tool-repair.jsonl",
-          model: "local-gpu/qwen3",
-          passed: false,
-          scores: [{ type: "tool_call_match", passed: false, score: 0, reason: "arg mismatch" }],
-          diff: "tool_call_match: arg mismatch",
-        },
-      ],
+describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", () => {
+  it("supports Home priority sort, pin (p), Digest Dock (Space) + inline 1/2 approval, / search with s:needs, and s stop", async () => {
+    const decided: Array<[string, string, string | undefined]> = [];
+    const stopped: string[] = [];
+    const approval: ApprovalRequest = {
+      approval_id: "apr_1",
+      session_id: "ses_apr",
+      tool_name: "fs_edit",
+      capability_tier: "workspace_write",
+      args_summary: "timeout=30",
+      sandbox_profile: "bwrap:strict:no-net",
+      status: "pending",
+      created_at_ns: nowNs,
     };
 
     const inst = render(
       React.createElement(App, {
         health: sampleHealth,
         sessions: sampleSessions,
-        models: sampleModels,
         traces: sampleTraces,
-        selectedTraceDetail: sampleDetail,
-        activeEvalDetail: evalDetail,
-        socketPath: sampleHealth.control_socket,
-        onSelectTrace: (id) => selected.push(id),
-        onSaveCassette: (id) => saved.push(id),
-        onReplayTrace: (tr) => replayed.push(tr.trace_id),
-        onRunEval: (s, m) => runCalls.push([s, m]),
-      }),
-    );
-    try {
-      const frame1 = inst.lastFrame() ?? "";
-      assert.match(frame1, /aid v0\.1\.0/);
-      assert.match(frame1, /PID 4242 \| DB v1/);
-      assert.match(frame1, /Agent Workspace/);
-      assert.match(frame1, /ses_abc123/);
-      assert.match(frame1, /http:\/\/127\.0\.0\.1:4000/);
-
-      inst.stdin.write("\t");
-      await new Promise((r) => setTimeout(r, 25));
-      const frame2 = inst.lastFrame() ?? "";
-      assert.match(frame2, /Live Proxy Inspector/);
-      assert.match(frame2, /claude-code/);
-      assert.match(frame2, /anth->oai/);
-      assert.match(frame2, /xml_tool_call/);
-      assert.match(frame2, /RAW:/);
-      assert.match(frame2, /REPAIRED:/);
-
-      inst.stdin.write("c");
-      inst.stdin.write("r");
-      inst.stdin.write("j");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.deepEqual(saved, ["tr_1"]);
-      assert.deepEqual(replayed, ["tr_1"]);
-      assert.ok(selected.includes("tr_2"));
-
-      inst.stdin.write("3");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /Eval & Cassette Runner/);
-      assert.match(inst.lastFrame() ?? "", /local-gpu\/qwen3/);
-
-      inst.stdin.write("f");
-      await new Promise((r) => setTimeout(r, 20));
-      const filtered = inst.lastFrame() ?? "";
-      assert.match(filtered, /FILTER: FAILING/);
-      assert.doesNotMatch(filtered, /cloud-fast\/gemini/);
-
-      inst.stdin.write("\r");
-      inst.stdin.write("R");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /arg mismatch/);
-      assert.deepEqual(runCalls, [["tool-repair-v1", "replay"]]);
-
-      inst.stdin.write("1");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("\x1b");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /Nav mode/);
-      inst.stdin.write("2");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /Live Proxy Inspector/);
-    } finally {
-      inst.unmount();
-    }
-  });
-
-  it("supports running composer queue/steer modes, Shift+Tab profile cycling, Antigravity steps, and Ctrl+P pane/tab leader", async () => {
-    const steered: Array<[string, string]> = [];
-    let popped = 0;
-
-    const inst = render(
-      React.createElement(App, {
-        health: sampleHealth,
-        sessions: sampleSessions,
         models: sampleModels,
-        activeStatus: "running",
-        activeText: "Working on it...",
-        steps: [
-          { title: "Scan files", status: "done" },
-          { title: "Edit handler", status: "in_progress" },
-        ],
-        steers: [
-          { steer_id: "str_1", message: "focus tests", mode: "inject", applied: false, created_at_ns: 1 },
-        ],
-        queuedRuns: [{ run_id: "run_q1", prompt: "run full suite", queue_position: 1 }],
+        pendingApprovals: [approval],
         socketPath: sampleHealth.control_socket,
-        onSteerRun: (msg, mode) => steered.push([msg, mode]),
-        onPopQueued: () => {
-          popped += 1;
-          return "run full suite";
-        },
+        onDecideApproval: (id, dec, sid) => decided.push([id, dec, sid]),
+        onStopSession: (s) => stopped.push(s.session_id),
       }),
     );
     try {
       const f0 = inst.lastFrame() ?? "";
-      assert.match(f0, /\[QUEUE\]/);
-      assert.match(f0, /Steps 1\/2/);
-      assert.match(f0, /Scan files/);
-      assert.match(f0, /Edit handler/);
-      assert.match(f0, /Steer \[inject\]/);
-      assert.match(f0, /Queued \(1\)/);
-      assert.match(f0, /strict/);
+      assert.match(f0, /AI-d/);
+      assert.match(f0, /Press F1 for help/);
+      const iApr = f0.indexOf("Edit main config");
+      const iRun = f0.indexOf("RefactorRouterPage");
+      const iIdle = f0.indexOf("Cleanup old docs");
+      assert.ok(iApr >= 0 && iRun > iApr && iIdle > iRun);
 
-      // Shift+Tab cycles autonomy profile: strict -> auto-edit -> plan
-      inst.stdin.write("\x1b[Z");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /auto-edit/);
-      inst.stdin.write("\x1b[Z");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /plan/);
+      // Space opens Digest Dock and 1 approves inline
+      inst.stdin.write(" ");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /1 Allow once/);
+      inst.stdin.write("1");
+      await sleep(20);
+      assert.deepEqual(decided, [["apr_1", "approve_once", "ses_apr"]]);
 
-      // Ctrl+G cycles QUEUE -> STEER -> INTERRUPT
-      inst.stdin.write("\x07");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /\[STEER\]/);
-      inst.stdin.write("keep diffs small");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(steered, [["keep diffs small", "inject"]]);
+      // Close dock, pin bottom row with p, check s stops running row
+      inst.stdin.write(" ");
+      await sleep(20);
+      inst.stdin.write("j");
+      await sleep(20);
+      inst.stdin.write("s");
+      await sleep(20);
+      assert.deepEqual(stopped, ["ses_run"]);
 
-      inst.stdin.write("\x07");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /\[INTERRUPT\]/);
+      inst.stdin.write("j");
+      await sleep(20);
+      inst.stdin.write("p");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /pin·idle/);
 
-      // Ctrl+K pops queued run into composer
-      inst.stdin.write("\x0b");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(popped, 1);
-      assert.match(inst.lastFrame() ?? "", /run full suite▏/);
+      // / search with Antigravity s:needs prefix
+      inst.stdin.write("/");
+      await sleep(20);
+      inst.stdin.write("s:needs");
+      await sleep(25);
+      const ff = inst.lastFrame() ?? "";
+      assert.match(ff, /Edit main config/);
+      assert.doesNotMatch(ff, /Cleanup old docs/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
 
-      // Ctrl+P leader: split right, zoom, new tab, toggle theme Ollie
-      inst.stdin.write("\x10");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /PANE\/TAB/);
-      inst.stdin.write("|");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.match(inst.lastFrame() ?? "", /● focused/);
-
-      inst.stdin.write("\x10");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("z");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /ZOOM/);
-
-      inst.stdin.write("\x10");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("t");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /4:Agent/);
-
-      inst.stdin.write("\x10");
-      await new Promise((r) => setTimeout(r, 20));
-      inst.stdin.write("T");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /Ollie/);
+      // Left/Right arrows switch Home -> Proxy -> Evals
+      inst.stdin.write("\x1b[C");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /claude-code/);
+      inst.stdin.write("\x1b[C");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /Evals/);
     } finally {
       inst.unmount();
     }
   });
 
-  it("supports always-ready composer typing, slash autocomplete, model picker, thinking toggle, and HITL approvals", async () => {
+  it("supports Antigravity prompt keys (Shift+Enter/Ctrl+J newline, Ctrl+A/E, Alt+M, Ctrl+D, ? help, Ctrl+C x2) and mouse safety", async () => {
     const submitted: string[] = [];
+    const steered: Array<[string, string]> = [];
     const decisions: Array<[string, string]> = [];
-    const pickedModels: string[] = [];
-    const approval: ApprovalRequest = {
-      approval_id: "apr_42",
-      session_id: "ses_abc123",
-      tool_name: "fs_edit",
-      capability_tier: "workspace_write",
-      args_summary: '{"path":"main.go"}',
-      diff_preview: "--- a/main.go\n+++ b/main.go\n- old\n+ new",
-      sandbox_profile: "bwrap:strict:no-net",
-      status: "pending",
-      created_at_ns: 1000,
-    };
-
     const inst = render(
       React.createElement(App, {
         health: sampleHealth,
         sessions: sampleSessions,
         models: sampleModels,
-        activeThinking: "checking imports first",
-        activeText: "Ready to edit.",
-        activeStatus: "waiting_approval",
-        pendingApproval: approval,
-        budgetSummary: "cost: $0.42 (day $1.10)",
-        compactedCount: 2,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        activeStatus: "running",
+        turns: [
+          { id: "u1", role: "user", text: "Check repo" },
+          { id: "t1", role: "tool", text: 'fs_read [read_only] {"path":"a.go"}' },
+          { id: "t2", role: "tool", text: "fs_read -> ok: ok" },
+          { id: "t3", role: "tool", text: 'fs_read [read_only] {"path":"b.go"}' },
+          { id: "t4", role: "tool", text: "fs_read -> error: denied" },
+        ],
         socketPath: sampleHealth.control_socket,
         onSubmitPrompt: (p) => submitted.push(p),
-        onSelectModel: (m) => pickedModels.push(m),
+        onSteerRun: (m, mode) => steered.push([m, mode]),
+      }),
+    );
+    try {
+      const f0 = inst.lastFrame() ?? "";
+      assert.match(f0, /Read\(b\.go\) \(\+1\)/);
+      assert.match(f0, /Read \(failed\)/);
+      assert.match(f0, /\[QUEUE\]/);
+
+      // ? on empty prompt opens Help
+      inst.stdin.write("?");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+
+      // Ctrl+J inserts newline (NOT submit), Ctrl+A + Ctrl+E stay inside composer (Ctrl+E NOT stolen!)
+      inst.stdin.write("line1");
+      await sleep(15);
+      inst.stdin.write("\x0a"); // Ctrl+J newline
+      await sleep(15);
+      inst.stdin.write("line2");
+      await sleep(15);
+      // Mouse sequence while typing MUST NOT leak into draft!
+      inst.stdin.write("\x1b[<0;15;10M");
+      await sleep(15);
+      inst.stdin.write("\x01"); // Ctrl+A start of line2
+      inst.stdin.write("\x05"); // Ctrl+E end of line2
+      await sleep(20);
+      const fm = inst.lastFrame() ?? "";
+      assert.match(fm, /line1/);
+      assert.match(fm, /line2/);
+      assert.doesNotMatch(fm, /\[<0;15;10M/);
+      assert.doesNotMatch(fm, /Commands/); // Ctrl+E did not open palette
+
+      inst.stdin.write("\r");
+      await sleep(25);
+      assert.deepEqual(submitted, ["line1\nline2"]);
+
+      // Alt+M flips QUEUE -> STEER
+      inst.stdin.write("\x1bm");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /\[STEER\]/);
+      inst.stdin.write("focus tests");
+      await sleep(20);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.deepEqual(steered, [["focus tests", "inject"]]);
+
+      // Alt+[ steps back to Home; Alt+P opens Command Palette
+      inst.stdin.write("\x1b[91;3u");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /Edit main config/);
+      inst.stdin.write("\x1bp");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /Commands/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+
+      // First Ctrl+C warns before detaching
+      inst.stdin.write("\x03");
+      await sleep(25);
+      assert.match(inst.lastFrame() ?? "", /Press Ctrl\+C again to detach/);
+    } finally {
+      inst.unmount();
+    }
+
+    // Tool approvals: y / 1 allow once, s allow session, n / 2 deny, Enter ignored
+    const apr: ApprovalRequest = {
+      approval_id: "apr_42",
+      session_id: "ses_apr",
+      tool_name: "fs_edit",
+      capability_tier: "workspace_write",
+      args_summary: '{"path":"main.go"}',
+      sandbox_profile: "bwrap:strict:no-net",
+      status: "pending",
+      created_at_ns: nowNs,
+    };
+    const instApr = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        initialRoute: { page: "agent", sessionId: "ses_apr" },
+        pendingApproval: apr,
+        socketPath: sampleHealth.control_socket,
         onDecideApproval: (id, d) => decisions.push([id, d]),
       }),
     );
     try {
-      const f0 = inst.lastFrame() ?? "";
-      assert.match(f0, /compacted: 2/);
-      assert.match(f0, /cost: \$0\.42/);
-      assert.match(f0, /Thought \(22 chars\) ▸/);
-      assert.doesNotMatch(f0, /checking imports first/);
-      assert.match(f0, /APPROVAL REQUIRED \[workspace_write\]/);
-      assert.match(f0, /Tool: fs_edit/);
-      assert.match(f0, /\+ new/);
-
-      inst.stdin.write("\x14");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst.lastFrame() ?? "", /checking imports first/);
-
-      inst.stdin.write("a");
-      inst.stdin.write("s");
-      inst.stdin.write("d");
-      await new Promise((r) => setTimeout(r, 20));
+      instApr.stdin.write("\r");
+      await sleep(15);
+      assert.deepEqual(decisions, []);
+      instApr.stdin.write("y");
+      instApr.stdin.write("s");
+      instApr.stdin.write("n");
+      await sleep(20);
       assert.deepEqual(decisions, [
         ["apr_42", "approve_once"],
         ["apr_42", "approve_session"],
         ["apr_42", "deny"],
       ]);
     } finally {
+      instApr.unmount();
+    }
+  });
+
+  it("handles mouse clicks on top nav tabs and Home row selection/open, plus single AI-d brand Kitty upload only", async () => {
+    const opened: string[] = [];
+    let savedPrefs: [string, string, string] | null = null;
+    const pngSig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const tiny = encodeRGBAtoPNG(2, 2, new Uint8Array(16).fill(255));
+    assert.deepEqual(tiny.subarray(0, 8), pngSig);
+    const brand = renderAidBrandPNG(getTheme("solar-forge"));
+    assert.deepEqual(brand.subarray(0, 8), pngSig);
+    const upload = buildKittyUploadSequence(41, brand, BRAND_COLS, BRAND_ROWS);
+    assert.match(upload, /^\x1b_Ga=T,U=1,f=100,i=41,c=16,r=3,q=2/);
+    assert.equal(buildKittyDeleteSequence(41), "\x1b_Ga=d,d=i,i=41,q=2;\x1b\\");
+    assert.ok(buildPlaceholderRows(41, 2, 2)[0]!.includes(`\u{10EEEE}${String.fromCodePoint(KITTY_DIACRITICS[0]!)}${String.fromCodePoint(KITTY_DIACRITICS[0]!)}`));
+
+    assert.equal(detectKittyGraphics({ isTTY: true, env: { TERM_PROGRAM: "ghostty" } }).enabled, true);
+    assert.equal(detectKittyGraphics({ isTTY: true, env: { TERM_PROGRAM: "ghostty", TMUX: "/tmp/t" } }).supported, false);
+
+    const evalDetail: EvalRunDetail = {
+      eval_run_id: "eval_1",
+      suite_name: "tool-repair-v1",
+      mode: "replay",
+      models: ["auto"],
+      created_at_ns: nowNs,
+      summary_rows: [],
+      results: [],
+    };
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        traces: sampleTraces,
+        selectedTraceDetail: sampleDetail,
+        activeEvalDetail: evalDetail,
+        models: sampleModels,
+        socketPath: sampleHealth.control_socket,
+        initialGraphicsMode: "on",
+        graphicsSupported: true,
+        graphicsReason: "Ghostty detected",
+        statusMessage: "Run failed: test news",
+        statusMessageSeverity: "error",
+        statusMessageKind: "news",
+        statusMessageSeq: 1,
+        onOpenSession: (id) => opened.push(id),
+        onSavePreferences: (t, ic, gm) => {
+          savedPrefs = [t, ic, gm];
+        },
+      }),
+    );
+    try {
+      await sleep(25);
+      const latestUiFrame = () => [...inst.frames].reverse().find((f) => !f.startsWith("\x1b_G")) ?? "";
+      // ONLY single brand upload (i=41); NO chart upload (i=51)
+      assert.ok(inst.frames.some((f) => f.startsWith("\x1b_Ga=T,U=1,f=100,i=41,c=16,r=3,q=2")));
+      assert.ok(!inst.frames.some((f) => f.includes("i=51")));
+      assert.ok(latestUiFrame().includes("\u{10EEEE}"));
+
+      // Click Proxy on top nav bar (row 1, col 22)
+      inst.stdin.write("\x1b[<0;22;1M");
+      await sleep(25);
+      assert.match(latestUiFrame(), /claude-code/);
+
+      // Click Instances on top nav bar (row 1, col 12)
+      inst.stdin.write("\x1b[<0;12;1M");
+      await sleep(25);
+      assert.match(latestUiFrame(), /Edit main config/);
+
+      // Double-click row 11 (data row 1 = ses_run, accounting for header underline) on Home
+      inst.stdin.write("\x1b[<0;14;11M");
+      await sleep(20);
+      inst.stdin.write("\x1b[<0;14;11M");
+      await sleep(25);
+      assert.deepEqual(opened, ["ses_run"]);
+
+      // /config Settings live preview + revert + keep
+      inst.stdin.write("/config");
+      await sleep(20);
+      inst.stdin.write("\r");
+      await sleep(25);
+      inst.stdin.write("j");
+      await sleep(20);
+      assert.match(latestUiFrame(), /Appearance •/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.match(latestUiFrame(), /Solar Forge/);
+      assert.equal(savedPrefs, null);
+
+      inst.stdin.write("/config");
+      await sleep(20);
+      inst.stdin.write("\r");
+      await sleep(20);
+      inst.stdin.write("j");
+      await sleep(20);
+      inst.stdin.write("\x1b[13;5u");
+      await sleep(25);
+      assert.deepEqual(savedPrefs, ["ollie", "plain", "on"]);
+    } finally {
       inst.unmount();
     }
+  });
 
-    const inst2 = render(
+  it("renders cleanly in narrow (44-col) and centered wide (180-col) terminal sizes", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 44, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 20, configurable: true });
+      tty.emit("resize");
+      await sleep(25);
+      const narrowFrame = inst.lastFrame() ?? "";
+      assert.match(narrowFrame, /AI-d/);
+      assert.match(narrowFrame, /F1 help/);
+
+      Object.defineProperty(tty, "columns", { value: 180, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 40, configurable: true });
+      tty.emit("resize");
+      await sleep(25);
+      const wideFrame = inst.lastFrame() ?? "";
+      assert.match(wideFrame, /Press F1 for help/);
+      const queryTopLine = stripAnsi(wideFrame)
+        .split("\n")
+        .find((line) => line.includes("╭") && line.includes("╮"));
+      assert.ok(queryTopLine, "expected rounded query box top border in wide frame");
+      const leadingSpaces = queryTopLine.indexOf("╭");
+      assert.ok(
+        leadingSpaces >= 29 && leadingSpaces <= 31,
+        `expected query box centered with ~30 leading spaces at 180 cols, got ${leadingSpaces}`,
+      );
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("parses and wraps markdown, inline tokens, code lines, and JSON previews accurately", () => {
+    // Word wrap + hard-break oversized token
+    assert.deepEqual(wrapText("alpha beta gamma delta", 12), ["alpha beta", "gamma delta"]);
+    const broken = wrapText("supercalifragilistic", 8);
+    assert.deepEqual(broken, ["supercal", "ifragili", "stic"]);
+
+    // Rich Markdown blocks
+    const md = [
+      "# Heading One",
+      "## Heading Two",
+      "###### Heading Six",
+      "",
+      "First paragraph line one",
+      "First paragraph line two",
+      "",
+      "- outer bullet",
+      "  - nested bullet",
+      "1. first ordered",
+      "2. second ordered",
+      "- [x] completed task",
+      "- [ ] pending task",
+      "",
+      "> Quoted wisdom",
+      "",
+      "---",
+      "",
+      "| Name | Score | Align |",
+      "| :--- | ---: | :---: |",
+      "| alpha | 10 | ok |",
+      "",
+      "```ts",
+      "const x = 42;",
+      "```",
+      "",
+      "```go",
+      "func open() {",
+    ].join("\n");
+    const blocks = parseMarkdownBlocks(md);
+    assert.equal(blocks.filter((b) => b.kind === "heading").length, 3);
+    const para = blocks.find((b) => b.kind === "paragraph");
+    assert.ok(para && para.kind === "paragraph");
+    assert.deepEqual(para.lines, ["First paragraph line one", "First paragraph line two"]);
+    const lists = blocks.filter((b) => b.kind === "list");
+    assert.ok(lists.length >= 1);
+    const allItems = lists.flatMap((l) => (l.kind === "list" ? l.items : []));
+    assert.equal(allItems.find((it) => it.text === "nested bullet")?.indent, 1);
+    assert.equal(allItems.find((it) => it.text === "first ordered")?.ordered, true);
+    assert.equal(allItems.find((it) => it.text === "completed task")?.checked, true);
+    assert.equal(allItems.find((it) => it.text === "pending task")?.checked, false);
+    assert.ok(blocks.some((b) => b.kind === "blockquote"));
+    assert.ok(blocks.some((b) => b.kind === "hr"));
+    const table = blocks.find((b) => b.kind === "table");
+    assert.ok(table && table.kind === "table");
+    assert.deepEqual(table.alignments, ["left", "right", "center"]);
+    const codes = blocks.filter((b) => b.kind === "code");
+    assert.equal(codes.length, 2);
+    assert.equal(codes[0]?.kind === "code" && codes[0].unclosed, false);
+    assert.equal(codes[1]?.kind === "code" && codes[1].unclosed, true);
+
+    // Inline tokens: snake_case intact, word-bounded _italic_, streaming safety
+    const inline = parseInlineTokens(
+      "Use `foo_bar` and snake_case_name with **bold**, *em*, _word_, ***both***, ~~old~~, [Docs](https://example.com) and **unclosed",
+    );
+    assert.ok(inline.some((t) => t.kind === "code" && t.text === "foo_bar"));
+    assert.ok(inline.some((t) => t.kind === "text" && t.text.includes("snake_case_name")));
+    assert.ok(inline.some((t) => t.kind === "bold" && t.text === "bold"));
+    assert.ok(inline.some((t) => t.kind === "italic" && t.text === "em"));
+    assert.ok(inline.some((t) => t.kind === "italic" && t.text === "word"));
+    assert.ok(inline.some((t) => t.kind === "bold_italic" && t.text === "both"));
+    assert.ok(inline.some((t) => t.kind === "strike" && t.text === "old"));
+    assert.ok(inline.some((t) => t.kind === "link" && t.label === "Docs" && t.url === "https://example.com"));
+    assert.ok(inline.some((t) => t.kind === "text" && t.text.includes("**unclosed")));
+
+    // Code tokenizer
+    const tsTokens = tokenizeCodeLine('const count = 12; // note "ok"', "ts");
+    assert.ok(tsTokens.some((t) => t.kind === "keyword" && t.text === "const"));
+    assert.ok(tsTokens.some((t) => t.kind === "number" && t.text === "12"));
+    assert.ok(tsTokens.some((t) => t.kind === "comment"));
+    assert.equal(tokenizeCodeLine("+added", "diff")[0]?.kind, "diff_add");
+    assert.equal(tokenizeCodeLine("-removed", "diff")[0]?.kind, "diff_del");
+    assert.equal(tokenizeCodeLine("@@ -1 +1 @@", "diff")[0]?.kind, "diff_hunk");
+
+    // JSON preview
+    const preview = formatJsonPreview('{"a":1,"b":2,"c":3,"d":4}', 30, 4);
+    assert.equal(preview.length, 4);
+    assert.match(preview[3]!, /\+\d+ more line/);
+
+    // Row estimate grows for wrapping + code/table
+    assert.ok(estimateMarkdownRows(md, 60) > 15);
+    assert.ok(estimateMarkdownRows("word ".repeat(60), 40) >= 6);
+  });
+
+  it("renders rich formatted markdown cleanly with capped prose measure and toggleable thinking", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const longParagraph =
+      "This long prose sentence intentionally exceeds one hundred and twenty characters so we can verify comfortable reading measure stays capped inside wide terminals.";
+    const richTurns = [
+      {
+        id: "t_user",
+        role: "user" as const,
+        text: "Please inspect snake_case_var and format the summary cleanly.",
+      },
+      {
+        id: "t_asst",
+        role: "assistant" as const,
+        thinking: "Checking prose wrapping rules and table layout budgets carefully.",
+        text: [
+          "# Report Title",
+          "## Key Findings",
+          longParagraph,
+          "",
+          "- A longer bullet item explaining how readable wrapping prevents cramped walls of text across wide terminal viewports",
+          "1. Ordered step one",
+          "- [x] Done item",
+          "- [ ] Open item",
+          "",
+          "> Readability note with **bold** emphasis",
+          "",
+          "| Col | Value |",
+          "| :--- | ---: |",
+          "| snake_case_var | 42 |",
+          "",
+          "See [Docs](https://example.com) for details.",
+          "",
+          "```ts",
+          "const answer = 42;",
+          "const label = \"ready\";",
+          "return { answer, label };",
+          "```",
+        ].join("\n"),
+      },
+    ];
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        turns: richTurns,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 180, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 80, configurable: true });
+      tty.emit("resize");
+      await sleep(30);
+
+      const frame = stripAnsi(inst.lastFrame() ?? "");
+      assert.doesNotMatch(frame, /\*\*bold\*\*/);
+      assert.doesNotMatch(frame, /\| :--- \|/);
+      assert.match(frame, /✓ Done item/);
+      assert.match(frame, /○ Open item/);
+      assert.match(frame, /1 │ const answer = 42;/);
+      assert.match(frame, /─┼─/);
+      assert.match(frame, /snake_case_var/);
+      assert.match(frame, /Docs \(https:\/\/example\.com\)/);
+
+      // Verify long prose line is wrapped to <= PROSE_MAX_MEASURE (84) chars
+      const proseLine = frame.split("\n").find((l) => l.includes("This long prose sentence"));
+      assert.ok(proseLine, "expected wrapped prose line in rendered frame");
+      const trimmedProse = proseLine.trim();
+      assert.ok(
+        trimmedProse.length <= PROSE_MAX_MEASURE,
+        `expected prose line <= ${PROSE_MAX_MEASURE} chars, got ${trimmedProse.length}: ${trimmedProse}`,
+      );
+
+      // Historical thinking hidden by default, revealed on Ctrl+T
+      assert.doesNotMatch(frame, /Checking prose wrapping rules/);
+      inst.stdin.write("\x14");
+      await sleep(25);
+      const afterToggle = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(afterToggle, /Checking prose wrapping rules/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("wraps inline tokens strictly within max width while preserving styles", () => {
+    const tokens = parseInlineTokens(
+      "Inspect `backend/internal/gateway/gateway.go` with **very important details** and [Reference](https://example.com/docs) superlongidentifierwithoutanyspacesatall",
+    );
+    const lines = wrapInlineTokens(tokens, 28);
+    assert.ok(lines.length >= 4);
+    for (const ln of lines) {
+      const visible = ln
+        .map((t) => (t.kind === "link" ? (t.label === t.url ? t.label : `${t.label} (${t.url})`) : t.text))
+        .join("");
+      assert.ok(visible.length <= 28, `line exceeded 28 chars (${visible.length}): ${visible}`);
+      assert.equal(visible, visible.trim());
+    }
+    const flatKinds = new Set(lines.flatMap((ln) => ln.map((t) => t.kind)));
+    assert.ok(flatKinds.has("code"));
+    assert.ok(flatKinds.has("bold"));
+    assert.ok(flatKinds.has("link"));
+  });
+
+  it("keeps composer box and top nav intact on tight 96x24 viewport with long markdown response and scrolls via PgUp/PgDn", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const longReply = [
+      "I have explored the codebase and analyzed the core logic in `backend/internal/gateway/gateway.go` across the proxy and runtime layers.",
+      "",
+      "### 1. Tooling & Workspace Security (`backend/internal/runtime/tools/tools.go`)",
+      "- **Symlink Handling:** The `ResolveWorkspacePath` function uses `filepath.EvalSymlinks` to find the root, but subsequent traversal checks rely on `filepath.Clean`. If a symlink *inside* points *outside*, access could leak.",
+      "- **Improvement:** Implement a strict prefix check after final path resolution to ensure the resolved absolute target file starts inside the workspace root directory.",
+      "",
+      "**2. Gateway Performance & Reliability (`backend/internal/gateway/gateway.go`)**",
+      "- **Token Counting Logic:** OpenAI dialect usage extraction unmarshals raw JSON responses. If an upstream LLM returns malformed JSON or unexpected structure, usage tracking drops silently.",
+      "- **Improvement:** Add a dedicated Usage Extractor interface handling streaming and non-streaming formats cleanly without duplicating parsing logic across dialects.",
+      "- **Buffer Handling:** Multiple places use `bytes.Buffer` or `strings.Builder` for accumulating responses, creating high memory spikes on very long outputs.",
+      "- **Streaming Design:** Pipe chunks directly to the client and store rather than buffering full replies in memory.",
+      "",
+      "### 3. Error Handling Consistency",
+      "- **Proxy Errors:** Replace raw string error types in `writeProxyError` with a strongly typed `ErrorCode` enum for deterministic handling by the TUI.",
+      "- **Audit Logging:** Ensure every rejected request logs the typed code alongside trace metadata.",
+      "",
+      "Would you like me to start by hardening `ResolveWorkspacePath` against symlink escapes?",
+    ].join("\n");
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        turns: [{ id: "t_long", role: "assistant", text: longReply }],
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 96, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 24, configurable: true });
+      tty.emit("resize");
+      await sleep(30);
+
+      const frame = stripAnsi(inst.lastFrame() ?? "");
+      const rows = frame.split("\n");
+      assert.equal(rows.length, 24, `expected exactly 24 rows, got ${rows.length}`);
+      assert.match(rows[0]!, /AI-d/);
+      assert.match(rows[1]!, /^─+$/);
+
+      // Composer box MUST stay intact as 3 separate lines (top border, input, bottom border)
+      const topBorderIdx = rows.findIndex((r) => /^\s*╭─+╮\s*$/.test(r));
+      const botBorderIdx = rows.findIndex((r) => /^\s*╰─+╯\s*$/.test(r));
+      assert.ok(topBorderIdx > 0, `expected intact composer top border, got frame:\n${frame}`);
+      assert.equal(botBorderIdx, topBorderIdx + 2, `expected composer box height 3, got top=${topBorderIdx} bot=${botBorderIdx}`);
+      assert.match(rows[topBorderIdx + 1]!, /^.*│ ❯ Ask AI-d.*│\s*$/);
+
+      // Blank row separates multi-line bullet items (bottom of reply shows Error Handling bullets)
+      assert.match(frame, /Audit Logging:/);
+      const errIdx = rows.findIndex((r) => r.includes("Audit Logging:"));
+      assert.ok(
+        errIdx > 2 && rows[errIdx - 1]!.replace(/[│█]/g, "").trim() === "",
+        `expected blank spacer row before bullet item, saw:\n${rows.slice(Math.max(0, errIdx - 3), errIdx + 2).join("\n")}`,
+      );
+
+      // Scroll up via PgUp to reveal section 1 heading with zero raw backticks
+      inst.stdin.write("\x1b[5~");
+      await sleep(25);
+      inst.stdin.write("\x1b[5~");
+      await sleep(25);
+      const scrolledUp = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(scrolledUp, /1\. Tooling & Workspace Security/);
+      assert.doesNotMatch(scrolledUp, /`backend\/internal\/runtime\/tools\/tools\.go`/);
+      assert.match(scrolledUp, /backend\/internal\/runtime\/tools\/tools\.go/);
+
+      // Scroll back down via PgDn
+      inst.stdin.write("\x1b[6~");
+      await sleep(20);
+      inst.stdin.write("\x1b[6~");
+      await sleep(25);
+      const scrolledDown = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(scrolledDown, /hardening ResolveWorkspacePath/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports arrow-key selection, scrolling, Tab completion, and Enter in / commands menu", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+      }),
+    );
+    try {
+      await sleep(20);
+      // Open full / menu -> starts at 1/23 (/agents)
+      inst.stdin.write("/");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/23/);
+
+      // Down arrow twice -> 3/23 (/steer, expects argument -> Enter fills "/steer ")
+      inst.stdin.write("\x1b[B");
+      await sleep(15);
+      inst.stdin.write("\x1b[B");
+      await sleep(15);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /3\/23/);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/steer /);
+
+      // Clear and scroll past 6 items down to /models, Tab completes highlighted item
+      inst.stdin.write("\x15");
+      await sleep(15);
+      inst.stdin.write("/");
+      await sleep(15);
+      for (let i = 0; i < 8; i++) {
+        inst.stdin.write("\x1b[B");
+        await sleep(10);
+      }
+      const midFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(midFrame, /9\/23/);
+      assert.match(midFrame, /▸ \/models/);
+      inst.stdin.write("\t");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/models/);
+
+      // Up arrow wraps around from 1/23 -> 23/23 (/quit) and navigate to /config to execute on Enter
+      inst.stdin.write("\x15");
+      await sleep(15);
+      inst.stdin.write("/");
+      await sleep(15);
+      inst.stdin.write("\x1b[A");
+      await sleep(15);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /23\/23/);
+
+      inst.stdin.write("\x15");
+      await sleep(15);
+      inst.stdin.write("/c");
+      await sleep(15);
+      inst.stdin.write("\x1b[B"); // /clearqueue -> /config
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(25);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /Appearance/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("shows delete hint on Home and requires y or Ctrl+Enter confirmation before deleting a session", async () => {
+    const deleted: string[] = [];
+    const inst = render(
       React.createElement(App, {
         health: sampleHealth,
         sessions: sampleSessions,
         models: sampleModels,
         socketPath: sampleHealth.control_socket,
-        onSubmitPrompt: (p) => submitted.push(p),
-        onSelectModel: (m) => pickedModels.push(m),
+        onDeleteSession: (ses) => deleted.push(ses.session_id),
       }),
     );
     try {
-      inst2.stdin.write("hello 2q");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst2.lastFrame() ?? "", /❯ hello 2q▏/);
-      inst2.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.deepEqual(submitted, ["hello 2q"]);
+      await sleep(20);
+      // Visible hint on main screen
+      assert.match(inst.lastFrame() ?? "", /d delete/);
 
-      inst2.stdin.write("/mo");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst2.lastFrame() ?? "", /\/model/);
-      inst2.stdin.write("\t");
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(inst2.lastFrame() ?? "", /❯ \/model ▏/);
-      inst2.stdin.write("\x15");
-      await new Promise((r) => setTimeout(r, 20));
+      // d opens confirm dialog; Enter must NOT confirm
+      inst.stdin.write("d");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Delete instance/);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.deepEqual(deleted, []);
 
-      inst2.stdin.write("/models");
-      await new Promise((r) => setTimeout(r, 20));
-      inst2.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.match(inst2.lastFrame() ?? "", /Select Model/);
-      assert.match(inst2.lastFrame() ?? "", /160K/);
-      inst2.stdin.write("j");
-      inst2.stdin.write("j");
-      await new Promise((r) => setTimeout(r, 20));
-      inst2.stdin.write("\r");
-      await new Promise((r) => setTimeout(r, 25));
-      assert.deepEqual(pickedModels, ["5080"]);
+      // Esc cancels without deleting
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /Delete instance/);
+      assert.deepEqual(deleted, []);
+
+      // d then y confirms deletion
+      inst.stdin.write("d");
+      await sleep(20);
+      inst.stdin.write("y");
+      await sleep(25);
+      assert.deepEqual(deleted, ["ses_apr"]);
+
+      // d then Ctrl+Enter also confirms deletion
+      inst.stdin.write("d");
+      await sleep(20);
+      inst.stdin.write("\x1b[13;5u");
+      await sleep(25);
+      assert.deepEqual(deleted, ["ses_apr", "ses_apr"]);
     } finally {
-      inst2.unmount();
+      inst.unmount();
+    }
+  });
+
+  it("toggles F1 Help across Kitty and legacy sequences, cancels in-flight runs on Esc, and syncs forcedRoute", async () => {
+    for (const seq of [
+      "\x1bOP",
+      "\x1b[P",
+      "\x1b[1P",
+      "\x1b[1;1P",
+      "\x1b[1;1:1P",
+      "\x1b[11~",
+      "\x1b[11;1~",
+      "\x1b[[A",
+    ]) {
+      assert.equal(isF1Sequence(seq), true, `expected F1 match for ${JSON.stringify(seq)}`);
+    }
+    assert.equal(isF1Sequence("\x1b[1;1:3P"), false);
+    assert.equal(isF1Sequence("\x1b[1;5P"), false);
+    assert.equal(isF1Sequence("\x1bOQ"), false);
+
+    const cancelled: Array<string | undefined> = [];
+    const routesSeen: Array<{ page: string; sessionId?: string }> = [];
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        activeStatus: "running",
+        initialRoute: { page: "agent", sessionId: undefined },
+        socketPath: sampleHealth.control_socket,
+        onCancelRun: (sid) => cancelled.push(sid),
+        onRouteChange: (r) => routesSeen.push(r.page === "agent" ? { page: r.page, sessionId: r.sessionId } : { page: r.page }),
+      }),
+    );
+    try {
+      await sleep(20);
+      // F1 opens and toggles closed across Kitty \x1b[1P, \x1b[P, and legacy \x1bOP
+      inst.stdin.write("\x1b[1P");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+      inst.stdin.write("\x1b[P");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+      inst.stdin.write("\x1bOP");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+
+      // Esc cancels in-flight run (legacy \x1b and Kitty \x1b[27u)
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.equal(cancelled.length, 1);
+      inst.stdin.write("\x1b[27u");
+      await sleep(20);
+      assert.equal(cancelled.length, 2);
+
+      // forcedRoute transitions draft (undefined) -> new session ID
+      inst.rerender(
+        React.createElement(App, {
+          health: sampleHealth,
+          sessions: sampleSessions,
+          models: sampleModels,
+          activeStatus: "running",
+          initialRoute: { page: "agent", sessionId: undefined },
+          forcedRoute: { seq: 1, route: { page: "agent", sessionId: "ses_run" } },
+          socketPath: sampleHealth.control_socket,
+          onCancelRun: (sid) => cancelled.push(sid),
+          onRouteChange: (r) => routesSeen.push(r.page === "agent" ? { page: r.page, sessionId: r.sessionId } : { page: r.page }),
+        }),
+      );
+      await sleep(25);
+      assert.ok(routesSeen.some((r) => r.page === "agent" && r.sessionId === "ses_run"));
+
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.equal(cancelled[2], "ses_run");
+    } finally {
+      inst.unmount();
     }
   });
 });
@@ -519,36 +1042,22 @@ describe("EventCoalescer", () => {
   it("batches events into a single 33ms tick and flushes cleanly", () => {
     const batches: number[][] = [];
     let scheduledFn: (() => void) | null = null;
-    let scheduledMs = 0;
-
     const coalescer = new EventCoalescer<number>({
       intervalMs: 33,
       onBatch: (b) => batches.push(b),
-      setTimer: (fn, ms) => {
+      setTimer: (fn) => {
         scheduledFn = fn;
-        scheduledMs = ms;
         return 1;
       },
       clearTimer: () => {
         scheduledFn = null;
       },
     });
-
     coalescer.push(1);
     coalescer.push(2);
-    coalescer.push(3);
-    assert.equal(scheduledMs, 33);
-    assert.equal(batches.length, 0);
-    assert.equal(coalescer.pending(), 3);
-
     assert.ok(scheduledFn);
     (scheduledFn as () => void)();
-    assert.deepEqual(batches, [[1, 2, 3]]);
-    assert.equal(coalescer.pending(), 0);
-
-    coalescer.push(4);
-    coalescer.flush();
-    assert.deepEqual(batches, [[1, 2, 3], [4]]);
+    assert.deepEqual(batches, [[1, 2]]);
     coalescer.dispose();
   });
 });

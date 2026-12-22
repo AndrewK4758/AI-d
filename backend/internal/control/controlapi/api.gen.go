@@ -316,6 +316,54 @@ func (e RunSummaryStatus) Valid() bool {
 	}
 }
 
+// Defines values for SessionStatus.
+const (
+	SessionStatusFailed          SessionStatus = "failed"
+	SessionStatusIdle            SessionStatus = "idle"
+	SessionStatusQueued          SessionStatus = "queued"
+	SessionStatusRunning         SessionStatus = "running"
+	SessionStatusWaitingApproval SessionStatus = "waiting_approval"
+)
+
+// Valid indicates whether the value is a known member of the SessionStatus enum.
+func (e SessionStatus) Valid() bool {
+	switch e {
+	case SessionStatusFailed:
+		return true
+	case SessionStatusIdle:
+		return true
+	case SessionStatusQueued:
+		return true
+	case SessionStatusRunning:
+		return true
+	case SessionStatusWaitingApproval:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SessionTurnRole.
+const (
+	Assistant SessionTurnRole = "assistant"
+	Tool      SessionTurnRole = "tool"
+	User      SessionTurnRole = "user"
+)
+
+// Valid indicates whether the value is a known member of the SessionTurnRole enum.
+func (e SessionTurnRole) Valid() bool {
+	switch e {
+	case Assistant:
+		return true
+	case Tool:
+		return true
+	case User:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SteerRecordMode.
 const (
 	SteerRecordModeInject    SteerRecordMode = "inject"
@@ -506,6 +554,12 @@ type CreateSessionRequest struct {
 	PolicyProfile *string `json:"policy_profile,omitempty"`
 	Title         *string `json:"title,omitempty"`
 	WorkspaceRoot string  `json:"workspace_root"`
+}
+
+// DeleteSessionResponse defines model for DeleteSessionResponse.
+type DeleteSessionResponse struct {
+	Deleted   bool   `json:"deleted"`
+	SessionId string `json:"session_id"`
 }
 
 // ErrorResponse defines model for ErrorResponse.
@@ -745,16 +799,26 @@ type SaveCassetteRequest struct {
 
 // Session defines model for Session.
 type Session struct {
-	AgentName     string  `json:"agent_name"`
-	CreatedAtNs   int64   `json:"created_at_ns"`
-	ParentId      *string `json:"parent_id"`
-	PolicyProfile string  `json:"policy_profile"`
-	SessionId     string  `json:"session_id"`
-	StateJson     string  `json:"state_json"`
-	Title         string  `json:"title"`
-	UpdatedAtNs   int64   `json:"updated_at_ns"`
-	WorkspaceRoot string  `json:"workspace_root"`
+	ActiveModel       *string        `json:"active_model,omitempty"`
+	ActiveRunId       *string        `json:"active_run_id,omitempty"`
+	ActiveStartedAtNs *int64         `json:"active_started_at_ns,omitempty"`
+	AgentName         string         `json:"agent_name"`
+	CreatedAtNs       int64          `json:"created_at_ns"`
+	LastPrompt        *string        `json:"last_prompt,omitempty"`
+	ParentId          *string        `json:"parent_id"`
+	PendingApprovals  *int64         `json:"pending_approvals,omitempty"`
+	PolicyProfile     string         `json:"policy_profile"`
+	QueuedCount       *int64         `json:"queued_count,omitempty"`
+	SessionId         string         `json:"session_id"`
+	StateJson         string         `json:"state_json"`
+	Status            *SessionStatus `json:"status,omitempty"`
+	Title             string         `json:"title"`
+	UpdatedAtNs       int64          `json:"updated_at_ns"`
+	WorkspaceRoot     string         `json:"workspace_root"`
 }
+
+// SessionStatus defines model for Session.Status.
+type SessionStatus string
 
 // SessionListResponse defines model for SessionListResponse.
 type SessionListResponse struct {
@@ -767,6 +831,30 @@ type SessionQueueResponse struct {
 	Queued      []RunSummary `json:"queued"`
 	SessionId   string       `json:"session_id"`
 }
+
+// SessionSnapshotResponse defines model for SessionSnapshotResponse.
+type SessionSnapshotResponse struct {
+	ActiveRun        *RunDetail        `json:"active_run,omitempty"`
+	PendingApprovals []ApprovalRequest `json:"pending_approvals"`
+	Queued           []RunSummary      `json:"queued"`
+	Session          Session           `json:"session"`
+	Turns            []SessionTurn     `json:"turns"`
+}
+
+// SessionTurn defines model for SessionTurn.
+type SessionTurn struct {
+	CreatedAtNs int64           `json:"created_at_ns"`
+	Id          string          `json:"id"`
+	Role        SessionTurnRole `json:"role"`
+	Text        string          `json:"text"`
+	Thinking    *string         `json:"thinking,omitempty"`
+	ToolArgs    *string         `json:"tool_args,omitempty"`
+	ToolName    *string         `json:"tool_name,omitempty"`
+	ToolStatus  *string         `json:"tool_status,omitempty"`
+}
+
+// SessionTurnRole defines model for SessionTurn.Role.
+type SessionTurnRole string
 
 // StartRunRequest defines model for StartRunRequest.
 type StartRunRequest struct {
@@ -920,6 +1008,9 @@ type ServerInterface interface {
 	// CreateSession Create a new session
 	// (POST /v1/sessions)
 	CreateSession(w http.ResponseWriter, r *http.Request)
+	// DeleteSession Delete a session and cancel any active runs, queued runs, or pending approvals
+	// (DELETE /v1/sessions/{session_id})
+	DeleteSession(w http.ResponseWriter, r *http.Request, sessionId string)
 	// ForkSession Fork a session copying its state and event history without duplicating artifacts
 	// (POST /v1/sessions/{session_id}/fork)
 	ForkSession(w http.ResponseWriter, r *http.Request, sessionId string)
@@ -929,6 +1020,9 @@ type ServerInterface interface {
 	// GetSessionQueue Get active run ID and queued follow-up runs for a session
 	// (GET /v1/sessions/{session_id}/queue)
 	GetSessionQueue(w http.ResponseWriter, r *http.Request, sessionId string)
+	// GetSessionSnapshot Hydrate a session's persisted turns, active run, queued runs, and pending approvals
+	// (GET /v1/sessions/{session_id}/snapshot)
+	GetSessionSnapshot(w http.ResponseWriter, r *http.Request, sessionId string)
 	// ListTraces List Plane 1 proxy traces ordered newest-first
 	// (GET /v1/traces)
 	ListTraces(w http.ResponseWriter, r *http.Request, params ListTracesParams)
@@ -1308,6 +1402,32 @@ func (siw *ServerInterfaceWrapper) CreateSession(w http.ResponseWriter, r *http.
 	handler.ServeHTTP(w, r)
 }
 
+// DeleteSession operation middleware
+func (siw *ServerInterfaceWrapper) DeleteSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteSession(w, r, sessionId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ForkSession operation middleware
 func (siw *ServerInterfaceWrapper) ForkSession(w http.ResponseWriter, r *http.Request) {
 
@@ -1377,6 +1497,32 @@ func (siw *ServerInterfaceWrapper) GetSessionQueue(w http.ResponseWriter, r *htt
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetSessionQueue(w, r, sessionId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetSessionSnapshot operation middleware
+func (siw *ServerInterfaceWrapper) GetSessionSnapshot(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetSessionSnapshot(w, r, sessionId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1619,8 +1765,10 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/runs/{run_id}", wrapper.GetRun)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/cancel", wrapper.CancelRun)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/steer", wrapper.SteerRun)
+	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/sessions/{session_id}", wrapper.DeleteSession)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/sessions/{session_id}/queue", wrapper.ClearSessionQueue)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/queue", wrapper.GetSessionQueue)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/snapshot", wrapper.GetSessionSnapshot)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/sessions/{session_id}/fork", wrapper.ForkSession)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/budgets", wrapper.GetBudgets)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/approvals/audit", wrapper.ListApprovalAudit)

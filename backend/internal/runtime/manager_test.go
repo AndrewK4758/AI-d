@@ -337,6 +337,70 @@ func TestManagerPerSessionQueueFIFOAndCancel(t *testing.T) {
 	t.Fatalf("r3 did not complete after r1 finished")
 }
 
+type cancelEventSpy struct {
+	ch chan string
+}
+
+func (s *cancelEventSpy) PublishEvent(topic, _, _, _ string, _ map[string]any) {
+	if topic == "run.cancelled" {
+		select {
+		case s.ch <- topic:
+		default:
+		}
+	}
+}
+
+func TestManagerCancelActiveRunPublishesCancelled(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "active_cancel.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	bm := &blockingModel{
+		started: make(chan string, 4),
+		release: make(chan struct{}),
+		order:   make(chan string, 4),
+	}
+	spy := &cancelEventSpy{ch: make(chan string, 4)}
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		Publisher:    spy,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return bm },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	r1, err := mgr.StartRun(ctx, runtime.StartRunParams{SessionID: "ses_c", Prompt: "block-first", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	<-bm.started
+
+	cancelled, err := mgr.CancelRun(r1.RunID)
+	if err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	if cancelled.Status != runtime.RunStatusCancelled {
+		t.Fatalf("expected status cancelled, got %s", cancelled.Status)
+	}
+
+	select {
+	case topic := <-spy.ch:
+		if topic != "run.cancelled" {
+			t.Fatalf("expected run.cancelled, got %s", topic)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for run.cancelled event")
+	}
+}
+
 type steerTestModel struct {
 	step         atomic.Int32
 	injectSeen   chan string
@@ -505,4 +569,89 @@ func TestManagerMidRunSteeringInjectAndInterrupt(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("inject run did not complete")
+}
+
+func TestManagerSessionLiveSnapshotAndTurns(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "snap.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	sm := &scriptedModel{}
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return sm },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "hello.txt"), []byte("hello world"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	run, err := mgr.StartRun(ctx, runtime.StartRunParams{
+		Prompt:        "Inspect hello.txt and update greeting",
+		WorkspaceRoot: ws,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	sesRec, err := db.GetSession(ctx, run.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if sesRec.Title != "Inspect hello.txt and update greeting" {
+		t.Fatalf("auto-generated title = %q, want prompt text", sesRec.Title)
+	}
+
+	// Wait until waiting_approval.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		live := mgr.SessionLiveSnapshot(run.SessionID)
+		if live.Status == "waiting_approval" && len(live.PendingApprovals) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	live := mgr.SessionLiveSnapshot(run.SessionID)
+	if live.Status != "waiting_approval" || len(live.PendingApprovals) != 1 || live.ActiveRun == nil {
+		t.Fatalf("unexpected live snapshot while waiting approval: %+v", live)
+	}
+	if _, err := mgr.DecideApproval(ctx, live.PendingApprovals[0].ApprovalID, "deny", "stop", "test"); err != nil {
+		t.Fatalf("DecideApproval: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := mgr.GetRun(run.RunID)
+		if got.Status == runtime.RunStatusCompleted || got.Status == runtime.RunStatusFailed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	turns, err := mgr.ListSessionTurns(ctx, run.SessionID)
+	if err != nil {
+		t.Fatalf("ListSessionTurns: %v", err)
+	}
+	if len(turns) == 0 {
+		t.Fatalf("expected non-empty persisted turns")
+	}
+	var sawUser, sawTool bool
+	for _, tr := range turns {
+		if tr.Role == "user" && strings.Contains(tr.Text, "Inspect hello.txt") {
+			sawUser = true
+		}
+		if tr.Role == "tool" {
+			sawTool = true
+		}
+	}
+	if !sawUser || !sawTool {
+		t.Fatalf("expected user and tool turns in snapshot, got %+v", turns)
+	}
 }

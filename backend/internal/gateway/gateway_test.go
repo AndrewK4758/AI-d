@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -617,5 +618,86 @@ func TestNonStreamSameDialectPassthroughRecordsUsage(t *testing.T) {
 	tr := traces[0]
 	if tr.InputTokens != 42 || tr.OutputTokens != 18 || tr.CachedTokens != 12 {
 		t.Fatalf("expected usage (in=42, out=18, cached=12), got (%d, %d, %d)", tr.InputTokens, tr.OutputTokens, tr.CachedTokens)
+	}
+}
+
+func TestExecuteIRAbortsImmediatelyOnCancel(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(started)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	db, err := sqlite.Open(context.Background(), filepath.Join(t.TempDir(), "cancel.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Lanes["local-gpu"] = config.LaneConfig{
+		Driver:        "llamacpp",
+		BaseURL:       upstream.URL,
+		MaxConcurrent: 1,
+		Retries:       config.RetryConfig{MaxAttempts: 3, BackoffBase: 250 * time.Millisecond},
+		CircuitBreaker: config.CircuitBreakerConfig{
+			FailureThreshold:  1,
+			OpenDuration:      time.Second,
+			HalfOpenMaxProbes: 1,
+		},
+	}
+	gw, err := gateway.New(gateway.Options{Config: cfg, Store: db, CassettesDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		var lastErr error
+		for _, err := range gw.ExecuteIR(reqCtx, &ir.Request{
+			Model:  "local-gpu/auto",
+			Stream: true,
+			Messages: []ir.Message{{
+				Role:    "user",
+				Content: []ir.ContentBlock{{Type: "text", Text: "stream forever"}},
+			}},
+		}) {
+			if err != nil {
+				lastErr = err
+				break
+			}
+		}
+		done <- lastErr
+	}()
+
+	<-started
+	cancelAt := time.Now()
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsed := time.Since(cancelAt); elapsed > 2*time.Second {
+			t.Fatalf("ExecuteIR took too long to abort: %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExecuteIR did not abort after cancel")
+	}
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream attempt (no retry on cancel), got %d", got)
 	}
 }

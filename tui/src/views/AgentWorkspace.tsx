@@ -8,8 +8,29 @@ import type {
   SteerRecord,
   StepItem,
 } from "../client/uds-client.js";
-import { MarkdownText } from "./MarkdownText.js";
-import { Badge, Divider, Spinner, formatCtx, progressBar, truncateText, useTheme } from "./theme.js";
+import { isCtrlEnterKey, isNewlineKey, useRawSpecialKeys } from "./keys.js";
+import { renderMarkdownLines } from "./MarkdownText.js";
+import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
+import { formatJsonPreview, proseMeasure, wrapText } from "./textFormat.js";
+import {
+  Divider,
+  deriveAppSchemes,
+  formatCtx,
+  iconGlyph,
+  progressBar,
+  truncateText,
+  useIcons,
+  useTheme,
+} from "./theme.js";
+import { formatRunning } from "./times.js";
+import {
+  AlertBlock,
+  AppButton,
+  InlineSpinner,
+  PaintedInput,
+  ScrollRail,
+  countPaintedInputLines,
+} from "./ui.js";
 
 export type PolicyProfile = "default-strict" | "auto-edit" | "plan-readonly";
 export type ComposerSendMode = "queue" | "steer" | "interrupt";
@@ -34,11 +55,14 @@ export interface ComposerState {
 }
 
 export interface AgentWorkspaceProps {
+  sessionTitle?: string;
+  sessionId?: string;
   sessions: Session[];
   turns: TurnItem[];
   activeThinking: string;
   activeText: string;
   activeStatus: string;
+  activeStartedAtMs?: number;
   activeModel?: string;
   policyProfile?: PolicyProfile;
   steps?: StepItem[];
@@ -48,13 +72,12 @@ export interface AgentWorkspaceProps {
   workspaceRoot?: string;
   proxyListen?: string;
   pendingApproval: ApprovalRequest | null;
-  statusMessage: string;
   budgetSummary?: string;
   compactedCount?: number;
   viewportRows?: number;
   innerWidth?: number;
+  mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
-  multiPane?: boolean;
   clearDraftSignal?: number;
   injectedDraft?: { seq: number; text: string } | null;
   onComposerStateChange?: (state: ComposerState) => void;
@@ -68,28 +91,34 @@ export interface AgentWorkspaceProps {
   onDecideApproval?: (approvalId: string, decision: "approve_once" | "approve_session" | "deny") => void;
   onOpenModelPicker?: () => void;
   onOpenHelp?: () => void;
+  onBackHome?: () => void;
+  onRequestExit?: () => void;
 }
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
+  { cmd: "/agents", desc: "Open Instances list", complete: "/agents" },
+  { cmd: "/home", desc: "Return to Instances list", complete: "/home" },
   { cmd: "/steer", desc: "Inject steering into active run", complete: "/steer " },
   { cmd: "/now", desc: "Interrupt turn & redirect run", complete: "/now " },
   { cmd: "/queue", desc: "Enqueue follow-up run", complete: "/queue " },
   { cmd: "/pop", desc: "Pop latest queued prompt to edit", complete: "/pop" },
   { cmd: "/clearqueue", desc: "Cancel all queued runs", complete: "/clearqueue" },
   { cmd: "/model", desc: "Switch active model", complete: "/model " },
-  { cmd: "/models", desc: "Open live Model Picker", complete: "/models" },
+  { cmd: "/models", desc: "Open model picker", complete: "/models" },
   { cmd: "/mode", desc: "strict | auto-edit | plan", complete: "/mode " },
-  { cmd: "/split", desc: "Split pane right (r) or down (d)", complete: "/split " },
-  { cmd: "/pane", desc: "zoom|close|swap|rotate|equal|detach", complete: "/pane " },
-  { cmd: "/tab", desc: "new|dup|close|rename <name>", complete: "/tab " },
-  { cmd: "/layout", desc: "save|single|cockpit|dual|trio", complete: "/layout " },
-  { cmd: "/theme", desc: "solar-forge | ollie", complete: "/theme " },
-  { cmd: "/new", desc: "Start a fresh session", complete: "/new" },
+  { cmd: "/branch", desc: "Fork current instance", complete: "/branch" },
+  { cmd: "/fork", desc: "Fork current instance", complete: "/fork" },
+  { cmd: "/proxy", desc: "Open Proxy screen", complete: "/proxy" },
+  { cmd: "/eval", desc: "Open Evals screen", complete: "/eval" },
+  { cmd: "/config", desc: "Open Settings dialog", complete: "/config" },
+  { cmd: "/settings", desc: "Open Settings dialog", complete: "/settings" },
+  { cmd: "/messages", desc: "Open Messages log", complete: "/messages" },
+  { cmd: "/new", desc: "Start a new instance", complete: "/new" },
   { cmd: "/clear", desc: "Clear visible transcript", complete: "/clear" },
-  { cmd: "/proxy", desc: "Open Proxy Inspector tab", complete: "/proxy" },
-  { cmd: "/eval", desc: "Open Eval Runner tab", complete: "/eval" },
-  { cmd: "/help", desc: "Show shortcuts & commands", complete: "/help" },
-  { cmd: "/quit", desc: "Detach TUI (daemon keeps running)", complete: "/quit" },
+  { cmd: "/help", desc: "Show shortcuts & mouse", complete: "/help" },
+  { cmd: "/detach", desc: "Detach (daemon keeps running)", complete: "/detach" },
+  { cmd: "/exit", desc: "Detach TUI", complete: "/exit" },
+  { cmd: "/quit", desc: "Detach TUI", complete: "/quit" },
 ];
 
 const SEND_MODES: ComposerSendMode[] = ["queue", "steer", "interrupt"];
@@ -134,23 +163,124 @@ function summarizeToolArgs(rawArgs: string): string {
     if (typeof obj.file_name === "string") return obj.file_name;
     if (Array.isArray(obj.steps)) return `${obj.steps.length} steps`;
   } catch {
-    // Non-JSON summary; return trimmed text.
+    // Non-JSON summary.
   }
   return truncateText(rawArgs, 48);
 }
 
-function estimateTurnLines(item: TurnItem): number {
-  const bodyLines = item.text ? item.text.split("\n").length : 1;
-  if (item.role === "tool") return 1;
-  return bodyLines + 2;
+interface DisplayEntry {
+  key: string;
+  kind: "user" | "assistant" | "tool_single" | "tool_folded" | "tool_failed";
+  item?: TurnItem;
+  label?: string;
+  extraCount?: number;
+  estimatedRows: number;
+}
+
+function buildDisplayEntries(turns: TurnItem[], expanded: boolean): DisplayEntry[] {
+  const out: DisplayEntry[] = [];
+  let i = 0;
+
+  const parseTool = (item: TurnItem) => {
+    const arrowIdx = item.text.indexOf(" -> ");
+    if (arrowIdx >= 0) {
+      const toolName = item.text.slice(0, arrowIdx).trim();
+      const rest = item.text.slice(arrowIdx + 4);
+      const colonIdx = rest.indexOf(": ");
+      const status = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
+      const summary = colonIdx >= 0 ? rest.slice(colonIdx + 2) : "";
+      return { isResult: true, name: prettyToolName(toolName), status, summary };
+    }
+    const spIdx = item.text.indexOf(" ");
+    const rawName = spIdx >= 0 ? item.text.slice(0, spIdx) : item.text;
+    const brClose = item.text.indexOf("] ");
+    const rawArgs = brClose >= 0 ? item.text.slice(brClose + 2) : spIdx >= 0 ? item.text.slice(spIdx + 1) : "";
+    return { isResult: false, name: prettyToolName(rawName), status: "ok", summary: rawArgs };
+  };
+
+  while (i < turns.length) {
+    const item = turns[i]!;
+    if (item.role !== "tool") {
+      out.push({ key: item.id, kind: item.role, item, estimatedRows: 1 });
+      i++;
+      continue;
+    }
+
+    if (expanded) {
+      out.push({ key: item.id, kind: "tool_single", item, estimatedRows: 1 });
+      i++;
+      continue;
+    }
+
+    const run: TurnItem[] = [];
+    while (i < turns.length && turns[i]!.role === "tool") {
+      run.push(turns[i]!);
+      i++;
+    }
+    const okCalls: string[] = [];
+    const failedRows: DisplayEntry[] = [];
+    for (const t of run) {
+      const parsed = parseTool(t);
+      if (parsed.isResult && parsed.status !== "ok") {
+        failedRows.push({
+          key: t.id,
+          kind: "tool_failed",
+          label: `${parsed.name} (failed)${parsed.summary ? `: ${truncateText(parsed.summary, 42)}` : ""}`,
+          estimatedRows: 1,
+        });
+      } else if (!parsed.isResult) {
+        okCalls.push(`${parsed.name}(${summarizeToolArgs(parsed.summary)})`);
+      } else if (okCalls.length === 0) {
+        okCalls.push(`${parsed.name}: ${truncateText(parsed.summary || parsed.status, 40)}`);
+      }
+    }
+    if (okCalls.length > 0) {
+      out.push({
+        key: `tg_${run[0]!.id}`,
+        kind: "tool_folded",
+        label: okCalls[okCalls.length - 1]!,
+        extraCount: Math.max(0, okCalls.length - 1),
+        estimatedRows: 1,
+      });
+    }
+    out.push(...failedRows);
+  }
+  return out;
+}
+
+function prevWordIndex(text: string, cursor: number): number {
+  let i = Math.max(0, cursor);
+  while (i > 0 && /\s/.test(text[i - 1]!)) i--;
+  while (i > 0 && !/\s/.test(text[i - 1]!)) i--;
+  return i;
+}
+
+function nextWordIndex(text: string, cursor: number): number {
+  let i = Math.max(0, cursor);
+  while (i < text.length && !/\s/.test(text[i]!)) i++;
+  while (i < text.length && /\s/.test(text[i]!)) i++;
+  return i;
+}
+
+function lineStartIndex(text: string, cursor: number): number {
+  const prevNl = text.lastIndexOf("\n", Math.max(0, cursor - 1));
+  return prevNl === -1 ? 0 : prevNl + 1;
+}
+
+function lineEndIndex(text: string, cursor: number): number {
+  const nextNl = text.indexOf("\n", cursor);
+  return nextNl === -1 ? text.length : nextNl;
 }
 
 export function AgentWorkspace({
+  sessionTitle = "",
+  sessionId,
   sessions,
   turns,
   activeThinking,
   activeText,
   activeStatus,
+  activeStartedAtMs = 0,
   activeModel = "",
   policyProfile = "default-strict",
   steps = [],
@@ -160,13 +290,12 @@ export function AgentWorkspace({
   workspaceRoot = "",
   proxyListen = "127.0.0.1:4000",
   pendingApproval,
-  statusMessage,
   budgetSummary = "",
   compactedCount = 0,
-  viewportRows = 16,
+  viewportRows = 22,
   innerWidth = 92,
+  mouseEvent = null,
   isActive,
-  multiPane = false,
   clearDraftSignal = 0,
   injectedDraft = null,
   onComposerStateChange,
@@ -180,24 +309,52 @@ export function AgentWorkspace({
   onDecideApproval,
   onOpenModelPicker,
   onOpenHelp,
+  onBackHome,
+  onRequestExit,
 }: AgentWorkspaceProps): React.ReactElement {
   const th = useTheme();
+  const appSchemes = deriveAppSchemes(th);
+  const icons = useIcons();
+
   const [showThinking, setShowThinking] = useState(false);
   const [toolVerbose, setToolVerbose] = useState(false);
   const [showFullDiff, setShowFullDiff] = useState(false);
+  const [approvalFocus, setApprovalFocus] = useState(2); // 0: Allow once, 1: Allow session, 2: Deny
+  const [approvalAlert, setApprovalAlert] = useState("");
   const [typing, setTyping] = useState(true);
   const [sendMode, setSendMode] = useState<ComposerSendMode>("queue");
   const [draft, setDraft] = useState("");
   const [cursor, setCursor] = useState(0);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const undoStackRef = useRef<Array<{ draft: string; cursor: number }>>([]);
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
   const savedDraftRef = useRef("");
   const [scrollOffset, setScrollOffset] = useState(0);
+  const scrollMetaRef = useRef({ maxScroll: 0, pageStep: 6 });
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const localRunStartRef = useRef<number>(Date.now());
   const lastClearSignalRef = useRef(clearDraftSignal);
   const lastInjectedSeqRef = useRef<number>(-1);
+  const lastMouseSeqRef = useRef(-1);
+
+  useEffect(() => {
+    if (pendingApproval) {
+      setApprovalFocus(2);
+      setApprovalAlert("");
+    }
+  }, [pendingApproval?.approval_id]);
+
+  useEffect(() => {
+    if (activeStatus !== "running") return;
+    localRunStartRef.current = activeStartedAtMs > 0 ? activeStartedAtMs : Date.now();
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [activeStatus, activeStartedAtMs]);
 
   const slashMatches = useMemo(() => {
-    if (!draft.startsWith("/")) return [];
+    if (!draft.startsWith("/") || draft.includes("\n")) return [];
     const first = draft.split(/\s+/)[0] ?? "";
     if (draft.includes(" ")) return [];
     return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(first.toLowerCase()));
@@ -205,16 +362,22 @@ export function AgentWorkspace({
 
   const slashCompleting =
     typing && !pendingApproval && slashMatches.length > 0 && draft.startsWith("/") && !draft.includes(" ");
+  const clampedSlashIdx = slashMatches.length === 0 ? 0 : Math.min(slashIdx, slashMatches.length - 1);
+
+  useEffect(() => {
+    setSlashIdx(0);
+  }, [draft]);
 
   useEffect(() => {
     if (clearDraftSignal !== lastClearSignalRef.current) {
       lastClearSignalRef.current = clearDraftSignal;
+      undoStackRef.current.push({ draft, cursor });
       setDraft("");
       setCursor(0);
       setHistoryIdx(-1);
       onComposerStateChange?.({ typing, slashCompleting: false, hasDraft: false });
     }
-  }, [clearDraftSignal, typing, onComposerStateChange]);
+  }, [clearDraftSignal, typing, draft, cursor, onComposerStateChange]);
 
   useEffect(() => {
     if (injectedDraft && injectedDraft.seq !== lastInjectedSeqRef.current) {
@@ -233,22 +396,43 @@ export function AgentWorkspace({
     });
   }, [typing, pendingApproval, slashCompleting, draft.length, onComposerStateChange]);
 
+  const displayEntries = useMemo(
+    () => buildDisplayEntries(turns, toolVerbose),
+    [turns, toolVerbose],
+  );
+
+  // Mouse wheel scrolling + click-to-focus composer
   useEffect(() => {
-    if (scrollOffset > 0 && scrollOffset >= turns.length) {
-      setScrollOffset(Math.max(0, turns.length - 1));
+    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
+    lastMouseSeqRef.current = mouseEvent.seq;
+    const ev = mouseEvent.event;
+    if (ev.kind === "wheel_up") {
+      setScrollOffset((o) => Math.min(scrollMetaRef.current.maxScroll, o + 3));
+    } else if (ev.kind === "wheel_down") {
+      setScrollOffset((o) => Math.max(0, o - 3));
+    } else if (ev.kind === "press" && ev.button === "left" && !pendingApproval && !typing) {
+      setTyping(true);
     }
-  }, [turns.length, scrollOffset]);
+  }, [isActive, mouseEvent, pendingApproval, typing]);
 
   const modelMeta = useMemo(() => models.find((m) => m.id === activeModel), [models, activeModel]);
   const modelCtx = formatCtx(modelMeta?.contextWindow);
 
-  const setDraftAndCursor = (nextDraft: string, nextCursor: number) => {
+  const pushUndo = () => {
+    const stk = undoStackRef.current;
+    stk.push({ draft, cursor });
+    if (stk.length > 40) stk.shift();
+  };
+
+  const setDraftAndCursor = (nextDraft: string, nextCursor: number, recordUndo = true) => {
+    if (recordUndo && nextDraft !== draft) pushUndo();
     const clamped = Math.max(0, Math.min(nextDraft.length, nextCursor));
     const nextSlash =
       typing &&
       !pendingApproval &&
       nextDraft.startsWith("/") &&
       !nextDraft.includes(" ") &&
+      !nextDraft.includes("\n") &&
       SLASH_COMMANDS.some((c) => c.cmd.startsWith(nextDraft.toLowerCase()));
     onComposerStateChange?.({
       typing: typing && !pendingApproval,
@@ -259,10 +443,60 @@ export function AgentWorkspace({
     setCursor(clamped);
   };
 
+  const triggerApprovalAction = (idx: number) => {
+    if (!pendingApproval || !onDecideApproval) return;
+    if (idx === 0) onDecideApproval(pendingApproval.approval_id, "approve_once");
+    else if (idx === 1) onDecideApproval(pendingApproval.approval_id, "approve_session");
+    else onDecideApproval(pendingApproval.approval_id, "deny");
+  };
+
+  useRawSpecialKeys({
+    isActive: isActive && Boolean(pendingApproval),
+    onCtrlEnter: () => triggerApprovalAction(0),
+  });
+
   useInput(
     (input, key) => {
-      if (!isActive) return;
+      if (!isActive || isMouseSequence(input)) return;
 
+      // Antigravity tool confirmation keys + safe button focus (starts on Deny, Enter ignored).
+      if (pendingApproval) {
+        if (key.escape || input === "n" || input === "2") {
+          triggerApprovalAction(2);
+          return;
+        }
+        if (isCtrlEnterKey(input, key) || (key.ctrl && input === "k") || input === "y" || input === "1") {
+          triggerApprovalAction(0);
+          return;
+        }
+        if (key.return) {
+          return;
+        }
+        if (key.leftArrow || (key.tab && key.shift)) {
+          setApprovalFocus((f) => (f + 2) % 3);
+          return;
+        }
+        if (key.rightArrow || key.tab) {
+          setApprovalFocus((f) => (f + 1) % 3);
+          return;
+        }
+        if (input === " ") {
+          triggerApprovalAction(approvalFocus);
+          return;
+        }
+        const low = input.toLowerCase();
+        if (low === "s" || low === "a") triggerApprovalAction(1);
+        else if (low === "i") setShowFullDiff((v) => !v);
+        return;
+      }
+
+      // Stop an in-flight run on Esc whether the composer is focused or unfocused.
+      if (key.escape && activeStatus === "running" && onCancelRun) {
+        onCancelRun();
+        return;
+      }
+
+      // Antigravity global prompt/view shortcuts
       if (key.ctrl && input === "t") {
         setShowThinking((v) => !v);
         return;
@@ -271,7 +505,7 @@ export function AgentWorkspace({
         setToolVerbose((v) => !v);
         return;
       }
-      if (key.ctrl && input === "g") {
+      if (key.meta && input.toLowerCase() === "m") {
         setSendMode((m) => SEND_MODES[(SEND_MODES.indexOf(m) + 1) % SEND_MODES.length]!);
         return;
       }
@@ -284,40 +518,22 @@ export function AgentWorkspace({
         }
         return;
       }
-      if (key.tab && key.shift && !pendingApproval && onCyclePolicyProfile) {
+      if (key.tab && key.shift && onCyclePolicyProfile) {
         onCyclePolicyProfile();
         return;
       }
-
-      if (key.pageUp && turns.length > 0) {
-        setScrollOffset((o) => Math.min(Math.max(0, turns.length - 1), o + 3));
+      if (key.pageUp || (key.upArrow && key.shift)) {
+        const step = key.shift
+          ? Math.max(1, Math.floor(scrollMetaRef.current.pageStep / 2))
+          : scrollMetaRef.current.pageStep;
+        setScrollOffset((o) => Math.min(scrollMetaRef.current.maxScroll, o + step));
         return;
       }
-      if (key.pageDown) {
-        setScrollOffset((o) => Math.max(0, o - 3));
-        return;
-      }
-
-      if (pendingApproval) {
-        if (input === "a" && onDecideApproval) {
-          onDecideApproval(pendingApproval.approval_id, "approve_once");
-          return;
-        }
-        if (input === "s" && onDecideApproval) {
-          onDecideApproval(pendingApproval.approval_id, "approve_session");
-          return;
-        }
-        if (input === "d" && onDecideApproval) {
-          onDecideApproval(pendingApproval.approval_id, "deny");
-          return;
-        }
-        if (input === "i") {
-          setShowFullDiff((v) => !v);
-          return;
-        }
-        if (key.escape && activeStatus === "running" && onCancelRun) {
-          onCancelRun();
-        }
+      if (key.pageDown || (key.downArrow && key.shift)) {
+        const step = key.shift
+          ? Math.max(1, Math.floor(scrollMetaRef.current.pageStep / 2))
+          : scrollMetaRef.current.pageStep;
+        setScrollOffset((o) => Math.max(0, o - step));
         return;
       }
 
@@ -327,13 +543,33 @@ export function AgentWorkspace({
             onCancelRun();
             return;
           }
-          onComposerStateChange?.({ typing: false, slashCompleting: false, hasDraft: draft.length > 0 });
-          setTyping(false);
+          if (draft.length > 0) {
+            setDraftAndCursor("", 0);
+            return;
+          }
+          onBackHome?.();
           return;
         }
-        if (key.tab && !key.shift && slashCompleting && slashMatches[0]) {
+        if (input === "?" && draft.length === 0) {
+          onOpenHelp?.();
+          return;
+        }
+        if (slashCompleting && key.downArrow) {
+          setSlashIdx((i) => (i + 1) % slashMatches.length);
+          return;
+        }
+        if (slashCompleting && key.upArrow) {
+          setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+          return;
+        }
+        if (key.tab && !key.shift && slashCompleting && slashMatches[clampedSlashIdx]) {
+          const target = slashMatches[clampedSlashIdx]!;
           onSlashTabConsumed?.();
-          setDraftAndCursor(slashMatches[0].complete, slashMatches[0].complete.length);
+          setDraftAndCursor(target.complete, target.complete.length);
+          return;
+        }
+        if (isNewlineKey(input, key)) {
+          setDraftAndCursor(draft.slice(0, cursor) + "\n" + draft.slice(cursor), cursor + 1);
           return;
         }
         if (key.ctrl && input === "s" && activeStatus === "running") {
@@ -344,9 +580,36 @@ export function AgentWorkspace({
           }
           return;
         }
+        if (key.ctrl && input === "d") {
+          if (draft.length === 0) {
+            onRequestExit?.();
+          } else if (cursor < draft.length) {
+            setDraftAndCursor(draft.slice(0, cursor) + draft.slice(cursor + 1), cursor);
+          }
+          return;
+        }
+        if ((key.ctrl && input === "_") || (key.ctrl && input === "z")) {
+          const prev = undoStackRef.current.pop();
+          if (prev) setDraftAndCursor(prev.draft, prev.cursor, false);
+          return;
+        }
         if (key.return) {
+          if (slashCompleting && slashMatches[clampedSlashIdx]) {
+            const target = slashMatches[clampedSlashIdx]!;
+            if (target.complete.endsWith(" ") && draft.trim().toLowerCase() !== target.cmd) {
+              setDraftAndCursor(target.complete, target.complete.length);
+              return;
+            }
+            setDraftAndCursor("", 0, false);
+            setHistoryIdx(-1);
+            savedDraftRef.current = "";
+            setHistory((prev) => (prev[prev.length - 1] === target.cmd ? prev : [...prev.slice(-49), target.cmd]));
+            setScrollOffset(0);
+            onSubmitPrompt?.(target.cmd);
+            return;
+          }
           const text = draft.trim();
-          setDraftAndCursor("", 0);
+          setDraftAndCursor("", 0, false);
           setHistoryIdx(-1);
           savedDraftRef.current = "";
           if (text) {
@@ -364,6 +627,26 @@ export function AgentWorkspace({
           }
           return;
         }
+        if (key.leftArrow && key.meta && draft.length === 0 && cursor === 0) {
+          onBackHome?.();
+          return;
+        }
+        if (key.leftArrow && (key.ctrl || key.meta)) {
+          setCursor((c) => prevWordIndex(draft, c));
+          return;
+        }
+        if (key.rightArrow && (key.ctrl || key.meta)) {
+          setCursor((c) => nextWordIndex(draft, c));
+          return;
+        }
+        if (key.meta && input === "b") {
+          setCursor((c) => prevWordIndex(draft, c));
+          return;
+        }
+        if (key.meta && input === "f") {
+          setCursor((c) => nextWordIndex(draft, c));
+          return;
+        }
         if (key.leftArrow) {
           setCursor((c) => Math.max(0, c - 1));
           return;
@@ -372,12 +655,12 @@ export function AgentWorkspace({
           setCursor((c) => Math.min(draft.length, c + 1));
           return;
         }
-        if (key.ctrl && input === "a") {
-          setCursor(0);
+        if (key.home || (key.ctrl && input === "a")) {
+          setCursor((c) => lineStartIndex(draft, c));
           return;
         }
-        if (key.ctrl && input === "e") {
-          setCursor(draft.length);
+        if (key.end || (key.ctrl && input === "e")) {
+          setCursor((c) => lineEndIndex(draft, c));
           return;
         }
         if (key.ctrl && input === "u") {
@@ -385,64 +668,62 @@ export function AgentWorkspace({
           return;
         }
         if (key.ctrl && input === "w") {
-          const before = draft.slice(0, cursor).replace(/\s+$/, "");
-          const cut = before.lastIndexOf(" ") + 1;
-          const next = before.slice(0, cut) + draft.slice(cursor);
-          setDraftAndCursor(next, cut);
+          const cut = prevWordIndex(draft, cursor);
+          setDraftAndCursor(draft.slice(0, cut) + draft.slice(cursor), cut);
           return;
         }
-        if (key.upArrow && history.length > 0 && !slashCompleting) {
+        if (key.upArrow && history.length > 0 && !slashCompleting && !draft.includes("\n")) {
           if (historyIdx === -1) {
             savedDraftRef.current = draft;
             const nextIdx = history.length - 1;
             const entry = history[nextIdx] ?? "";
             setHistoryIdx(nextIdx);
-            setDraftAndCursor(entry, entry.length);
+            setDraftAndCursor(entry, entry.length, false);
           } else if (historyIdx > 0) {
             const nextIdx = historyIdx - 1;
             const entry = history[nextIdx] ?? "";
             setHistoryIdx(nextIdx);
-            setDraftAndCursor(entry, entry.length);
+            setDraftAndCursor(entry, entry.length, false);
           }
           return;
         }
-        if (key.downArrow && historyIdx !== -1 && !slashCompleting) {
+        if (key.downArrow && historyIdx !== -1 && !slashCompleting && !draft.includes("\n")) {
           if (historyIdx < history.length - 1) {
             const nextIdx = historyIdx + 1;
             const entry = history[nextIdx] ?? "";
             setHistoryIdx(nextIdx);
-            setDraftAndCursor(entry, entry.length);
+            setDraftAndCursor(entry, entry.length, false);
           } else {
             setHistoryIdx(-1);
             const restored = savedDraftRef.current;
-            setDraftAndCursor(restored, restored.length);
+            setDraftAndCursor(restored, restored.length, false);
           }
           return;
         }
         if (key.backspace || key.delete) {
           if (cursor > 0) {
-            const next = draft.slice(0, cursor - 1) + draft.slice(cursor);
-            setDraftAndCursor(next, cursor - 1);
+            setDraftAndCursor(draft.slice(0, cursor - 1) + draft.slice(cursor), cursor - 1);
           }
           return;
         }
         if (input && !key.ctrl && !key.meta) {
-          const clean = input.replace(/\r/g, "");
+          const clean = stripMouseSequences(input).replace(/\r/g, "");
           if (clean) {
-            const next = draft.slice(0, cursor) + clean + draft.slice(cursor);
-            setDraftAndCursor(next, cursor + clean.length);
+            setDraftAndCursor(draft.slice(0, cursor) + clean + draft.slice(cursor), cursor + clean.length);
           }
         }
         return;
       }
 
-      if (input === "t") {
+      if (key.escape || key.backspace) {
+        onBackHome?.();
+      } else if (input === "t") {
         setShowThinking((v) => !v);
       } else if (input === "m" && onOpenModelPicker) {
         onOpenModelPicker();
       } else if (input === "?" && onOpenHelp) {
         onOpenHelp();
-      } else if (input === "p" || input === "i" || key.return) {
+      } else if (input === "i" || input === "p" || key.return) {
         onComposerStateChange?.({ typing: true, slashCompleting: false, hasDraft: draft.length > 0 });
         setTyping(true);
       }
@@ -453,437 +734,509 @@ export function AgentWorkspace({
   const renderDiffLine = (line: string, idx: number): React.ReactElement => {
     let color = th.muted;
     if (line.startsWith("+++") || line.startsWith("---")) color = th.subtext;
-    else if (line.startsWith("+")) color = th.emerald;
-    else if (line.startsWith("-")) color = th.rose;
-    else if (line.startsWith("@@")) color = th.accent;
+    else if (line.startsWith("+")) color = appSchemes.diffAdded;
+    else if (line.startsWith("-")) color = appSchemes.diffRemoved;
+    else if (line.startsWith("@@")) color = appSchemes.diffHunk;
+    const maxDiffW = Math.max(20, innerWidth - 10);
+    const clipped = line.length > maxDiffW ? `${line.slice(0, maxDiffW - 1)}…` : line;
     return (
       <Text key={`diff-${idx}`} color={color}>
-        {line}
+        {clipped}
       </Text>
     );
   };
 
-  const endIdx = Math.max(0, turns.length - scrollOffset);
-  const visibleTurns: TurnItem[] = [];
-  let usedRows = 0;
-  const chromeRows =
-    (activeThinking || activeText ? 5 : 0) +
-    (pendingApproval ? 8 : 0) +
-    (steps.length > 0 ? Math.min(steps.length + 2, 7) : 0) +
-    (queuedRuns.length > 0 || steers.length > 0 ? 4 : 0);
-  const maxTurnRows = Math.max(4, viewportRows - chromeRows);
-  for (let i = endIdx - 1; i >= 0; i--) {
-    const item = turns[i];
-    if (!item) continue;
-    const cost = estimateTurnLines(item);
-    if (visibleTurns.length > 0 && usedRows + cost > maxTurnRows) {
-      break;
-    }
-    visibleTurns.unshift(item);
-    usedRows += cost;
-  }
-  const hiddenAbove = Math.max(0, endIdx - visibleTurns.length);
-  const hiddenBelow = Math.max(0, turns.length - endIdx);
-
-  const statusColor =
-    activeStatus === "running"
-      ? th.gold
-      : activeStatus === "waiting_approval"
-        ? th.amber
-        : activeStatus === "failed"
-          ? th.rose
-          : th.emerald;
-
-  const profileBadge =
+  const profileLabel =
     policyProfile === "plan-readonly"
-      ? { label: "◎ plan", color: th.accent }
+      ? "◎ plan"
       : policyProfile === "auto-edit"
-        ? { label: "✎ auto-edit", color: th.amber }
-        : { label: "🛡 strict", color: th.emerald };
+        ? "◐ auto-edit"
+        : "● strict";
+  const profileColor =
+    policyProfile === "plan-readonly"
+      ? th.info
+      : policyProfile === "auto-edit"
+        ? th.warning
+        : th.success;
 
   const sendBadgeColor =
-    sendMode === "interrupt" ? th.vermilion : sendMode === "steer" ? th.gold : th.accent;
+    sendMode === "interrupt" ? th.error : sendMode === "steer" ? th.gold : th.info;
 
-  const isEmpty = turns.length === 0 && !activeThinking && !activeText && !pendingApproval && steps.length === 0;
+  const isEmpty =
+    displayEntries.length === 0 && !activeThinking && !activeText && !pendingApproval && steps.length === 0;
   const diffLines = pendingApproval?.diff_preview ? pendingApproval.diff_preview.split("\n") : [];
   const shownDiffLines = showFullDiff ? diffLines : diffLines.slice(0, 6);
-  const beforeCursor = draft.slice(0, cursor);
-  const afterCursor = draft.slice(cursor);
   const doneSteps = steps.filter((s) => s.status === "done").length;
+  const displayTitle = sessionTitle || sessionId || "New instance";
+  const approvalArgsLines = pendingApproval
+    ? formatJsonPreview(pendingApproval.args_summary, Math.max(20, innerWidth - 10), 5)
+    : [];
+  const runElapsedMs = Math.max(0, nowMs - (activeStartedAtMs > 0 ? activeStartedAtMs : localRunStartRef.current));
+  const composerPrefix = activeStatus === "running" ? `[${sendMode.toUpperCase()}] ❯ ` : "❯ ";
+  const composerMaxW = Math.max(16, innerWidth - 4);
+  const composerContentLines =
+    typing && !pendingApproval
+      ? countPaintedInputLines(draft, composerPrefix.length, composerMaxW, 6)
+      : 1;
+  const composerBoxHeight = Math.max(3, composerContentLines + 2);
+
+  // Exact row budgets for locked non-transcript chrome
+  const showSpinner = activeStatus === "running" && !pendingApproval;
+  const stepsRows = steps.length > 0 ? Math.min(steps.length, 8) + 4 : 0;
+  const approvalDiffRows =
+    shownDiffLines.length > 0
+      ? shownDiffLines.length + 2 + (!showFullDiff && diffLines.length > shownDiffLines.length ? 1 : 0)
+      : 0;
+  const approvalRows = pendingApproval
+    ? 1 + 4 + 2 + approvalArgsLines.length + approvalDiffRows + 2 + (approvalAlert ? 2 : 0)
+    : 0;
+  const queueSteerRows =
+    steers.length > 0 || queuedRuns.length > 0
+      ? 1 + Math.min(3, steers.length) + (queuedRuns.length > 0 ? 1 + Math.min(3, queuedRuns.length) : 0)
+      : 0;
+  const slashRows = slashCompleting
+    ? 1 + 2 + Math.min(6, slashMatches.length) + (slashMatches.length > 1 ? 1 : 0)
+    : 0;
+  const spinnerRows = showSpinner ? 1 : 0;
+  const fixedChromeRows =
+    2 + // metadata strip + Divider
+    1 + // transcript top margin
+    stepsRows +
+    approvalRows +
+    queueSteerRows +
+    slashRows +
+    spinnerRows +
+    composerBoxHeight;
+  const availableTranscriptRows = Math.max(2, viewportRows - fixedChromeRows);
+
+  // Build exact 1-row virtualized transcript lines (zero Flexbox collapse/overlap)
+  const buildTranscriptRows = (withScrollbar: boolean): React.ReactElement[] => {
+    const transcriptW = Math.max(24, innerWidth - (withScrollbar ? 2 : 0));
+    const proseW = proseMeasure(transcriptW);
+    const thoughtWrapW = Math.max(16, proseW - 2);
+    const mdW = Math.max(24, transcriptW - 2);
+    const rows: React.ReactElement[] = [];
+
+    for (let idx = 0; idx < displayEntries.length; idx++) {
+      const ent = displayEntries[idx]!;
+      const nextEnt = displayEntries[idx + 1];
+      const toolGap = nextEnt?.kind === "assistant" || nextEnt?.kind === "user";
+
+      if (ent.kind === "user" && ent.item) {
+        const userLines = wrapText(ent.item.text, Math.max(12, proseW - 4));
+        for (let uIdx = 0; uIdx < userLines.length; uIdx++) {
+          rows.push(
+            <Text key={`u-${ent.key}-${uIdx}`}>
+              <Text color={th.gold}>{"│ "}</Text>
+              {uIdx === 0 ? (
+                <Text bold color={th.gold}>{"❯ "}</Text>
+              ) : (
+                <Text color={th.muted}>{"  "}</Text>
+              )}
+              <Text color={th.text}>{userLines[uIdx] || " "}</Text>
+            </Text>,
+          );
+        }
+        rows.push(<Text key={`usp-${ent.key}`}> </Text>);
+        continue;
+      }
+
+      if (ent.kind === "tool_folded") {
+        rows.push(
+          <Text key={`tf-${ent.key}`} color={th.muted}>
+            {"  ▸ "}
+            {truncateText(ent.label ?? "", Math.max(16, transcriptW - 14))}
+            {ent.extraCount && ent.extraCount > 0 ? ` (+${ent.extraCount})` : ""}
+          </Text>,
+        );
+        if (toolGap) rows.push(<Text key={`tfsp-${ent.key}`}> </Text>);
+        continue;
+      }
+
+      if (ent.kind === "tool_failed") {
+        rows.push(
+          <Text key={`te-${ent.key}`} color={th.error}>
+            {"  ▸ "}
+            {truncateText(ent.label ?? "", Math.max(16, transcriptW - 10))}
+          </Text>,
+        );
+        if (toolGap) rows.push(<Text key={`tesp-${ent.key}`}> </Text>);
+        continue;
+      }
+
+      if (ent.kind === "tool_single" && ent.item) {
+        const isRes = ent.item.text.includes(" -> ");
+        rows.push(
+          <Text key={`ts-${ent.key}`} color={isRes ? th.readOnly : th.success}>
+            {isRes ? "    ⎿ " : "  ▸ "}
+            <Text color={ent.item.text.includes(" -> error:") ? th.error : th.subtext}>
+              {truncateText(ent.item.text, Math.max(16, transcriptW - 10))}
+            </Text>
+          </Text>,
+        );
+        if (toolGap) rows.push(<Text key={`tssp-${ent.key}`}> </Text>);
+        continue;
+      }
+
+      // Assistant turn
+      if (showThinking && ent.item?.thinking) {
+        rows.push(
+          <Text key={`thh-${ent.key}`} color={th.violet}>
+            {`▎ Thought (${ent.item.thinking.length} chars) ▾`}
+          </Text>,
+        );
+        const tLines = wrapText(ent.item.thinking, thoughtWrapW).slice(0, 8);
+        for (let lIdx = 0; lIdx < tLines.length; lIdx++) {
+          rows.push(
+            <Text key={`thl-${ent.key}-${lIdx}`}>
+              <Text color={th.violet}>{"│ "}</Text>
+              <Text italic color={th.subtext}>
+                {tLines[lIdx] || " "}
+              </Text>
+            </Text>,
+          );
+        }
+        rows.push(<Text key={`thsp-${ent.key}`}> </Text>);
+      }
+      rows.push(
+        <Text key={`ah-${ent.key}`} color={th.teal} bold>
+          {iconGlyph("brand", icons)}AI-d
+        </Text>,
+      );
+      const mdLines = renderMarkdownLines(
+        ent.item?.text ?? "",
+        mdW,
+        th,
+        undefined,
+        false,
+        `a-${ent.key}`,
+      );
+      for (let mIdx = 0; mIdx < mdLines.length; mIdx++) {
+        rows.push(
+          <Text key={`al-${ent.key}-${mIdx}`}>
+            {"  "}
+            {mdLines[mIdx]}
+          </Text>,
+        );
+      }
+      rows.push(<Text key={`asp-${ent.key}`}> </Text>);
+    }
+
+    if (activeThinking) {
+      rows.push(
+        <Text key="act-th-h" color={th.violet}>
+          {`▎ Thought (${activeThinking.length} chars) ${showThinking ? "▾" : "▸"}`}
+        </Text>,
+      );
+      if (showThinking) {
+        const tLines = wrapText(activeThinking, thoughtWrapW);
+        for (let lIdx = 0; lIdx < tLines.length; lIdx++) {
+          rows.push(
+            <Text key={`act-th-${lIdx}`}>
+              <Text color={th.violet}>{"│ "}</Text>
+              <Text italic color={th.subtext}>
+                {tLines[lIdx] || " "}
+              </Text>
+            </Text>,
+          );
+        }
+      }
+      if (activeText) rows.push(<Text key="act-th-sp"> </Text>);
+    }
+
+    if (activeText) {
+      rows.push(
+        <Text key="act-h" color={th.teal} bold>
+          {iconGlyph("brand", icons)}AI-d
+        </Text>,
+      );
+      const mdLines = renderMarkdownLines(activeText, mdW, th, undefined, false, "act");
+      for (let mIdx = 0; mIdx < mdLines.length; mIdx++) {
+        rows.push(
+          <Text key={`act-l-${mIdx}`}>
+            {"  "}
+            {mdLines[mIdx]}
+          </Text>,
+        );
+      }
+    }
+
+    return rows;
+  };
+
+  let transcriptRows = buildTranscriptRows(false);
+  const hasScrollbar = transcriptRows.length > availableTranscriptRows;
+  if (hasScrollbar) {
+    transcriptRows = buildTranscriptRows(true);
+  }
+  const maxScroll = Math.max(0, transcriptRows.length - availableTranscriptRows);
+  scrollMetaRef.current = { maxScroll, pageStep: availableTranscriptRows };
+  const clampedScroll = Math.max(0, Math.min(scrollOffset, maxScroll));
+  const endRow = Math.max(0, transcriptRows.length - clampedScroll);
+  const startRow = Math.max(0, endRow - availableTranscriptRows);
+  const visibleRows = transcriptRows.slice(startRow, endRow);
 
   return (
-    <Box flexDirection="column" width={innerWidth}>
-      {/* Wrapped-safe workspace metadata strip */}
-      <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-        <Box flexWrap="wrap" gap={1}>
-          {!multiPane && (
-            <Box flexShrink={0}>
-              <Text bold color={th.gold}>
-                Agent Workspace
-              </Text>
-            </Box>
-          )}
-          <Box flexShrink={0}>
-            <Badge label={`⚡ ${activeModel || "default"}`} color={th.text} bg={th.activeBg} bold />
+    <Box flexDirection="column" width={innerWidth} height={viewportRows} flexGrow={1}>
+      {/* Locked 2-row metadata strip + divider */}
+      <Box flexDirection="column" flexShrink={0} height={2} width={innerWidth}>
+        <Box justifyContent="space-between" width={innerWidth}>
+          <Box gap={1} flexShrink={1}>
+            <Text bold color={th.text}>
+              {truncateText(displayTitle, Math.max(12, Math.floor(innerWidth * 0.45)))}
+            </Text>
+            <Text color={th.readOnly}>
+              {truncateText(`${activeModel || "default"}${modelCtx ? ` (${modelCtx})` : ""}`, Math.max(8, Math.floor(innerWidth * 0.25)))}
+            </Text>
           </Box>
-          {modelCtx && (
-            <Box flexShrink={0}>
-              <Badge label={modelCtx} color={th.accent} bg={th.pillBg} />
-            </Box>
-          )}
+          <Box gap={2} flexShrink={0}>
+            <Text color={profileColor}>{profileLabel}</Text>
+            {compactedCount > 0 && innerWidth >= 68 && <Text color={th.violet}>compacted {compactedCount}</Text>}
+            {budgetSummary && innerWidth >= 78 ? <Text color={th.success}>{budgetSummary}</Text> : null}
+          </Box>
         </Box>
-        <Box flexWrap="wrap" gap={1}>
-          <Box flexShrink={0}>
-            <Badge label={`sessions: ${sessions.length}`} color={th.subtext} bg={th.pillBg} />
-          </Box>
-          <Box flexShrink={0}>
-            <Badge label={activeStatus || "idle"} color={statusColor} bg={th.pillBg} bold />
-          </Box>
-          {compactedCount > 0 && (
-            <Box flexShrink={0}>
-              <Badge label={`compacted: ${compactedCount}`} color={th.violet} bg={th.pillBg} />
-            </Box>
-          )}
-          {budgetSummary && (
-            <Box flexShrink={0}>
-              <Badge label={budgetSummary} color={th.emerald} bg={th.pillBg} />
-            </Box>
-          )}
-        </Box>
+        <Divider width={innerWidth} />
       </Box>
 
-      <Divider width={innerWidth} />
-
-      {/* Welcome / Empty State (frameless editorial style) */}
-      {isEmpty && (
-        <Box marginTop={1} flexDirection="column" paddingX={1}>
-          <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-            <Text bold color={th.text}>
-              ✦ Ready to work with your local llama-swap server
+      {/* Scrollable 1-row virtualized transcript area (strictly bounded height, never shrinks composer) */}
+      <Box
+        marginTop={1}
+        flexDirection="column"
+        flexGrow={1}
+        flexShrink={1}
+        height={availableTranscriptRows}
+        overflowY="hidden"
+        width={innerWidth}
+      >
+        {isEmpty && (
+          <Box flexDirection="column" paddingX={1}>
+            <Text color={th.subtext}>
+              Ready on <Text color={th.gold} bold>{activeModel || "default (config route)"}</Text>
+              {modelCtx ? <Text color={th.readOnly}> ({modelCtx} ctx)</Text> : null}
             </Text>
-            <Text color={th.emerald}>● connected</Text>
+            <Text color={th.readOnly}>
+              http://{proxyListen}
+              {workspaceRoot && innerWidth >= 56 ? `  •  ${truncateText(workspaceRoot, Math.max(12, innerWidth - 36))}` : ""}
+              {`  •  ${sessions.length} instance${sessions.length === 1 ? "" : "s"}`}
+            </Text>
+            <Box marginTop={1}>
+              <Text color={th.muted}>Shift+Tab mode  •  / commands  •  ? shortcuts</Text>
+            </Box>
           </Box>
-          <Text color={th.subtext}>
-            Model: <Text color={th.gold} bold>{activeModel || "default (config route)"}</Text>
-            {modelCtx ? <Text color={th.muted}> ({modelCtx} ctx)</Text> : null}
-            {workspaceRoot && innerWidth >= 70 ? (
-              <Text color={th.muted}>  ·  {truncateText(workspaceRoot, 38)}</Text>
-            ) : null}
-          </Text>
-          <Text color={th.muted}>
-            Proxy: <Text color={th.emerald}>http://{proxyListen}</Text>  ·  <Text color={th.gold}>Ctrl+P</Text> splits/tabs  ·  <Text color={th.gold}>/models</Text> picker  ·  <Text color={th.gold}>/help</Text> guide
-          </Text>
+        )}
 
-          {sessions.length > 0 && (
-            <Box marginTop={1} flexDirection="column">
-              <Text bold color={th.subtext}>
-                Recent sessions
-              </Text>
-              {sessions.slice(0, multiPane ? 2 : 4).map((s) => (
-                <Text key={s.session_id} color={th.muted}>
-                  • <Text color={th.accent}>{s.session_id}</Text>{" "}
-                  <Text color={th.subtext}>({s.agent_name})</Text>{" "}
-                  {truncateText(s.title || s.workspace_root, Math.max(16, innerWidth - 36))}
-                </Text>
-              ))}
+        {transcriptRows.length > 0 && (
+          <Box flexDirection="row" width={innerWidth} height={availableTranscriptRows}>
+            <Box flexDirection="column" flexGrow={1} flexShrink={1} paddingRight={hasScrollbar ? 1 : 0}>
+              {visibleRows}
             </Box>
-          )}
-        </Box>
-      )}
+            <ScrollRail
+              totalRows={transcriptRows.length}
+              viewportRows={availableTranscriptRows}
+              scrollTop={startRow}
+            />
+          </Box>
+        )}
+      </Box>
 
-      {/* Claude-Code-style Scrollable Transcript */}
-      {turns.length > 0 && (
-        <Box flexDirection="column" marginTop={1}>
-          {hiddenAbove > 0 && (
-            <Text color={th.muted}>
-              ↑ {hiddenAbove} earlier message{hiddenAbove === 1 ? "" : "s"} (PgUp)
-            </Text>
-          )}
-          {visibleTurns.map((item) => {
-            if (item.role === "user") {
-              return (
-                <Box key={item.id} flexDirection="column" marginBottom={1}>
-                  <Text color={th.text}>
-                    <Text bold color={th.gold}>❯ </Text>
-                    {item.text}
-                  </Text>
-                </Box>
-              );
-            }
-            if (item.role === "tool") {
-              const arrowIdx = item.text.indexOf(" -> ");
-              if (arrowIdx >= 0) {
-                const rest = item.text.slice(arrowIdx + 4);
-                const colonIdx = rest.indexOf(": ");
-                const status = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
-                const summary = colonIdx >= 0 ? rest.slice(colonIdx + 2) : "";
-                const ok = status === "ok";
-                return (
-                  <Box key={item.id}>
-                    <Text color={ok ? th.muted : th.rose}>
-                      {"  ⎿ "}
-                      <Text color={ok ? th.subtext : th.rose}>
-                        {toolVerbose ? `${status}: ${summary}` : truncateText(summary || status, Math.max(24, innerWidth - 8))}
-                      </Text>
-                    </Text>
-                  </Box>
-                );
-              }
-              const spIdx = item.text.indexOf(" ");
-              const rawName = spIdx >= 0 ? item.text.slice(0, spIdx) : item.text;
-              const brClose = item.text.indexOf("] ");
-              const rawArgs = brClose >= 0 ? item.text.slice(brClose + 2) : "";
-              return (
-                <Box key={item.id}>
-                  <Text color={th.emerald}>
-                    {"● "}
-                    <Text bold color={th.text}>{prettyToolName(rawName)}</Text>
-                    <Text color={th.subtext}>
-                      ({toolVerbose ? rawArgs : summarizeToolArgs(rawArgs)})
-                    </Text>
-                  </Text>
-                </Box>
-              );
-            }
-            return (
-              <Box key={item.id} flexDirection="column" marginBottom={1}>
-                <Text color={th.teal} bold>
-                  ✦ aid
-                </Text>
-                <Box paddingLeft={2} flexDirection="column">
-                  <MarkdownText text={item.text} />
-                </Box>
-              </Box>
-            );
-          })}
-          {hiddenBelow > 0 && (
-            <Text color={th.muted}>
-              ↓ {hiddenBelow} newer message{hiddenBelow === 1 ? "" : "s"} (PgDn)
-            </Text>
-          )}
-        </Box>
-      )}
-
-      {/* Live Streaming / Collapsible Thinking */}
-      {(activeStatus === "running" || activeThinking || activeText) && (
-        <Box marginTop={1} flexDirection="column">
-          {activeThinking && (
-            <Box flexDirection="column" marginBottom={activeText ? 1 : 0}>
-              <Text color={th.violet}>
-                ▎ Thought ({activeThinking.length} chars) {showThinking ? "▾" : "▸"}{" "}
-                <Text color={th.muted}>[Ctrl+T / t]</Text>
-              </Text>
-              {showThinking && (
-                <Box paddingLeft={2} flexDirection="column">
-                  <Text color={th.subtext}>{activeThinking}</Text>
-                </Box>
-              )}
-            </Box>
-          )}
-          {activeStatus === "running" && !activeText && (
-            <Box gap={2}>
-              <Spinner label={activeThinking ? "Thinking…" : "Working…"} />
-              <Text color={th.muted}>[Esc] cancel · [Ctrl+G] steer/queue</Text>
-            </Box>
-          )}
-          {activeText && (
-            <Box flexDirection="column">
-              <Text color={th.teal} bold>
-                ✦ aid {activeStatus === "running" ? <Text color={th.muted}>streaming…</Text> : null}
-              </Text>
-              <Box paddingLeft={2} flexDirection="column">
-                <MarkdownText text={activeText} />
-              </Box>
-            </Box>
-          )}
-        </Box>
-      )}
-
-      {/* Antigravity Live Steps Checklist */}
+      {/* Locked non-transcript widgets */}
       {steps.length > 0 && (
         <Box
           marginTop={1}
+          flexShrink={0}
           flexDirection="column"
           borderStyle="round"
           borderColor={th.border}
           paddingX={1}
+          width={innerWidth}
         >
-          <Text bold color={th.gold}>
-            ✦ Steps {doneSteps}/{steps.length} <Text color={th.emerald}>{progressBar(doneSteps, steps.length, 8)}</Text>
-          </Text>
-          {steps.slice(0, 8).map((st, idx) => {
-            const glyph =
-              st.status === "done"
-                ? "✓"
-                : st.status === "in_progress"
-                  ? "▸"
-                  : st.status === "failed"
-                    ? "✗"
-                    : st.status === "skipped"
-                      ? "–"
-                      : "○";
-            const color =
-              st.status === "done"
-                ? th.emerald
-                : st.status === "in_progress"
-                  ? th.gold
-                  : st.status === "failed"
-                    ? th.rose
-                    : th.muted;
-            return (
-              <Text key={`${idx}-${st.title}`} color={color} bold={st.status === "in_progress"}>
-                {glyph} {st.title}
-              </Text>
-            );
-          })}
-        </Box>
-      )}
-
-      {/* Colorized HITL Approval Card */}
-      {pendingApproval && (
-        <Box
-          marginTop={1}
-          flexDirection="column"
-          borderStyle="round"
-          borderColor={th.amber}
-          paddingX={1}
-        >
-          <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-            <Box gap={1}>
-              <Text bold color={th.amber}>
-                APPROVAL REQUIRED [{pendingApproval.capability_tier}]
-              </Text>
-              <Text color={th.subtext}>({pendingApproval.sandbox_profile})</Text>
-            </Box>
-            <Badge label={`🛡 ${pendingApproval.sandbox_profile}`} color={th.emerald} bg={th.pillBg} />
+            <Text bold color={th.gold}>
+              Steps {doneSteps}/{steps.length}{" "}
+              <Text color={th.success}>{progressBar(doneSteps, steps.length, 8)}</Text>
+            </Text>
+            {steps.slice(0, 8).map((st, idx) => {
+              const glyph =
+                st.status === "done"
+                  ? iconGlyph("done", icons)
+                  : st.status === "in_progress"
+                    ? iconGlyph("running", icons)
+                    : st.status === "failed"
+                      ? iconGlyph("failed", icons)
+                      : st.status === "skipped"
+                        ? iconGlyph("skipped", icons)
+                        : iconGlyph("pending", icons);
+              const color =
+                st.status === "done"
+                  ? th.success
+                  : st.status === "in_progress"
+                    ? th.gold
+                    : st.status === "failed"
+                      ? th.error
+                      : th.readOnly;
+              return (
+                <Text key={`${idx}-${st.title}`} color={color} bold={st.status === "in_progress"}>
+                  {glyph}
+                  {truncateText(st.title, Math.max(12, innerWidth - 6))}
+                </Text>
+              );
+            })}
           </Box>
-          <Text color={th.text}>
-            Tool: <Text bold color={th.accent}>{pendingApproval.tool_name}</Text>
-          </Text>
-          <Text color={th.subtext}>
-            Args: {truncateText(pendingApproval.args_summary, Math.max(24, innerWidth - 10))}
-          </Text>
-          {shownDiffLines.length > 0 && (
+        )}
+
+        {pendingApproval && (
+          <Box
+            marginTop={1}
+            flexShrink={0}
+            flexDirection="column"
+            borderStyle="round"
+            borderColor={th.warning}
+            paddingX={2}
+            paddingY={1}
+            width={innerWidth}
+          >
+            <Box justifyContent="space-between" flexWrap="wrap">
+              <Text bold color={th.warning}>
+                Approval required [{pendingApproval.capability_tier}]
+              </Text>
+              <Text color={th.readOnly}>{pendingApproval.sandbox_profile}</Text>
+            </Box>
+            <Text color={th.text}>
+              Tool: <Text bold color={th.info}>{pendingApproval.tool_name}</Text>
+            </Text>
+            <Box flexDirection="column" paddingLeft={2}>
+              {approvalArgsLines.map((ln, idx) => (
+                <Text key={`arg-${idx}`} color={th.subtext}>
+                  {ln}
+                </Text>
+              ))}
+            </Box>
+            {shownDiffLines.length > 0 && (
+              <Box
+                marginTop={1}
+                flexDirection="column"
+                borderStyle="single"
+                borderColor={th.border}
+                paddingX={1}
+              >
+                {shownDiffLines.map(renderDiffLine)}
+                {!showFullDiff && diffLines.length > shownDiffLines.length && (
+                  <Text color={th.readOnly}>… {diffLines.length - shownDiffLines.length} more lines (i expand)</Text>
+                )}
+              </Box>
+            )}
+            <Box marginTop={1} justifyContent="flex-end" gap={2} flexWrap="wrap">
+              <AppButton label="y / 1 Allow once" variant="primary" focused={approvalFocus === 0} />
+              <AppButton label="s Allow session" variant="secondary" focused={approvalFocus === 1} />
+              <AppButton label="n / 2 Deny" variant="secondary" focused={approvalFocus === 2} />
+            </Box>
+            <AlertBlock message={approvalAlert} severity="error" />
+          </Box>
+        )}
+
+        {(steers.length > 0 || queuedRuns.length > 0) && (
+          <Box marginTop={1} flexShrink={0} flexDirection="column" paddingX={1}>
+            {steers.slice(-3).map((sr) => (
+              <Text key={sr.steer_id} color={sr.applied ? th.success : th.gold}>
+                ↪ Steer [{sr.mode}]: "{truncateText(sr.message, Math.max(16, innerWidth - 36))}"{" "}
+                <Text color={sr.applied ? th.success : th.warning}>{sr.applied ? "applied" : "pending"}</Text>
+              </Text>
+            ))}
+            {queuedRuns.length > 0 && (
+              <Box flexDirection="column">
+                <Text color={th.info}>Queued ({queuedRuns.length})</Text>
+                {queuedRuns.slice(0, 3).map((q) => (
+                  <Text key={q.run_id} color={th.subtext}>
+                    {"  "}
+                    {q.queue_position}. "{truncateText(q.prompt, Math.max(16, innerWidth - 14))}"
+                  </Text>
+                ))}
+              </Box>
+            )}
+          </Box>
+        )}
+
+        {slashCompleting && (() => {
+          const slashMaxVisible = 6;
+          const slashWinStart = Math.max(
+            0,
+            Math.min(
+              Math.max(0, slashMatches.length - slashMaxVisible),
+              clampedSlashIdx - Math.floor(slashMaxVisible / 2),
+            ),
+          );
+          const visibleSlashMatches = slashMatches.slice(slashWinStart, slashWinStart + slashMaxVisible);
+          return (
             <Box
               marginTop={1}
+              flexShrink={0}
               flexDirection="column"
               borderStyle="single"
               borderColor={th.border}
               paddingX={1}
+              width={innerWidth}
             >
-              {shownDiffLines.map(renderDiffLine)}
-              {!showFullDiff && diffLines.length > shownDiffLines.length && (
-                <Text color={th.muted}>… {diffLines.length - shownDiffLines.length} more lines ([i] expand)</Text>
+              {visibleSlashMatches.map((entry, localIdx) => {
+                const isSel = slashWinStart + localIdx === clampedSlashIdx;
+                const rowBg = isSel ? th.activeBg : undefined;
+                return (
+                  <Text key={entry.cmd} backgroundColor={rowBg}>
+                    <Text color={isSel ? th.gold : th.success} backgroundColor={rowBg} bold={isSel}>
+                      {isSel ? "▸ " : "  "}
+                      {entry.cmd}
+                    </Text>
+                    <Text color={isSel ? th.text : th.readOnly} backgroundColor={rowBg}>
+                      {"  "}
+                      {truncateText(entry.desc, Math.max(10, innerWidth - entry.cmd.length - 8))}
+                    </Text>
+                  </Text>
+                );
+              })}
+              {slashMatches.length > 1 && (
+                <Text color={th.muted}>
+                  {truncateText(
+                    `↑/↓ select  ·  Enter run  ·  Tab complete  ·  ${clampedSlashIdx + 1}/${slashMatches.length}`,
+                    Math.max(16, innerWidth - 4),
+                  )}
+                </Text>
               )}
             </Box>
-          )}
-          <Box marginTop={1} gap={2} flexWrap="wrap">
-            <Text><Text bold color={th.emerald}>[a]</Text> Approve once</Text>
-            <Text><Text bold color={th.accent}>[s]</Text> Session grant</Text>
-            <Text><Text bold color={th.rose}>[d]</Text> Deny</Text>
-            <Text><Text bold color={th.subtext}>[i]</Text> Toggle diff</Text>
-          </Box>
+          );
+        })()}
+
+      {/* Work-you-started row while active run is executing */}
+      {showSpinner && (
+        <Box flexShrink={0} height={1} paddingX={1}>
+          <InlineSpinner
+            label={`${activeThinking && !activeText ? "Thinking…" : "Working…"} ${formatRunning(runElapsedMs)}  •  Esc stop`}
+            color={th.readOnly}
+          />
         </Box>
       )}
 
-      {/* Live Queue & Steer Dock */}
-      {(steers.length > 0 || queuedRuns.length > 0) && (
-        <Box marginTop={1} flexDirection="column" paddingX={1}>
-          {steers.slice(-3).map((sr) => (
-            <Text key={sr.steer_id} color={sr.applied ? th.emerald : th.gold}>
-              ↪ Steer [{sr.mode}]: "{truncateText(sr.message, Math.max(20, innerWidth - 36))}"{" "}
-              <Text color={sr.applied ? th.emerald : th.amber}>{sr.applied ? "✓ applied" : "⏳ pending"}</Text>
-            </Text>
-          ))}
-          {queuedRuns.length > 0 && (
-            <Box flexDirection="column">
-              <Text color={th.accent}>
-                ↳ Queued ({queuedRuns.length}):{" "}
-                <Text color={th.muted}>[Ctrl+K] pop  [/clearqueue] clear</Text>
-              </Text>
-              {queuedRuns.slice(0, 3).map((q) => (
-                <Text key={q.run_id} color={th.subtext}>
-                  {"  "}
-                  {q.queue_position}. "{truncateText(q.prompt, Math.max(20, innerWidth - 14))}"
-                </Text>
-              ))}
-            </Box>
-          )}
-        </Box>
-      )}
-
-      {/* Slash Command Autocomplete Strip */}
-      {slashCompleting && (
-        <Box
-          marginTop={1}
-          flexDirection="column"
-          borderStyle="single"
-          borderColor={th.border}
-          paddingX={1}
-        >
-          {slashMatches.slice(0, 6).map((entry, idx) => (
-            <Text key={entry.cmd}>
-              <Text color={idx === 0 ? th.gold : th.emerald} bold={idx === 0}>
-                {idx === 0 ? "▸ " : "  "}
-                {entry.cmd}
-              </Text>
-              <Text color={th.muted}>  {entry.desc}</Text>
-              {idx === 0 ? <Text color={th.muted}>  [Tab]</Text> : null}
-            </Text>
-          ))}
-        </Box>
-      )}
-
-      {/* Always-Unlocked Floating Composer */}
+      {/* Centered full-width responsive query/composer box (locked height, never collapses) */}
       <Box
-        marginTop={1}
+        width={innerWidth}
+        height={composerBoxHeight}
+        minHeight={3}
+        flexShrink={0}
         borderStyle="round"
         borderColor={pendingApproval ? th.border : isActive && typing ? th.gold : th.border}
         paddingX={1}
-        flexDirection="column"
       >
         {typing && !pendingApproval ? (
-          <Text>
-            {activeStatus === "running" && (
-              <Text bold color={sendBadgeColor}>
-                [{sendMode.toUpperCase()}]{" "}
-              </Text>
-            )}
-            <Text bold color={th.gold}>❯ </Text>
-            <Text color={th.text}>{beforeCursor}</Text>
-            <Text color={th.gold} bold>▏</Text>
-            <Text color={th.text}>{afterCursor}</Text>
-          </Text>
+          <PaintedInput
+            value={draft}
+            cursor={cursor}
+            placeholder={activeStatus === "running" ? "Follow-up or steer…" : "Ask AI-d or type / for commands (? shortcuts)"}
+            focused={isActive && typing}
+            prefix={composerPrefix}
+            prefixColor={activeStatus === "running" ? sendBadgeColor : th.gold}
+            maxWidth={composerMaxW}
+            maxLines={6}
+          />
         ) : (
-          <Text color={th.muted}>
-            {pendingApproval
-              ? "Waiting for approval decision [a/s/d/i]…"
-              : "Nav mode — [p/Enter] type · [t] thinking · [m] model · [1/2/3] views · [?] help"}
-          </Text>
-        )}
-      </Box>
-
-      {/* Claude-Code-style Footer Status Strip */}
-      <Box justifyContent="space-between" flexWrap="wrap" gap={1}>
-        <Text color={th.muted}>
-          <Text color={profileBadge.color} bold>{profileBadge.label}</Text>
-          {"  ·  "}
-          <Text color={th.gold}>Shift+Tab</Text> mode
-          {activeStatus === "running" ? (
-            <>
-              {"  ·  "}<Text color={sendBadgeColor}>Ctrl+G</Text> send
-              {"  ·  "}<Text color={th.gold}>Ctrl+S</Text> steer
-            </>
-          ) : (
-            <>
-              {"  ·  "}<Text color={th.gold}>Ctrl+P</Text> panes
-              {"  ·  "}<Text color={th.gold}>Ctrl+O</Text> tools
-            </>
-          )}
-        </Text>
-        {statusMessage && (
-          <Text color={statusMessage.toLowerCase().includes("fail") || statusMessage.toLowerCase().includes("error") ? th.rose : th.emerald}>
-            {truncateText(statusMessage, Math.max(20, Math.floor(innerWidth / 2)))}
+          <Text color={th.readOnly}>
+            {pendingApproval ? "Waiting for approval decision" : "Click or press Enter to type"}
           </Text>
         )}
       </Box>
