@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { GraphicsMode } from "../views/kittyGraphics.js";
 import type { IconStyle, ThemeId } from "../views/theme.js";
 
 export type SavedRoutePage = "home" | "agent" | "proxy" | "eval";
@@ -9,6 +10,7 @@ export interface SavedUIState {
   version: 2;
   theme: ThemeId;
   iconStyle: IconStyle;
+  graphicsMode?: GraphicsMode;
   lastRoute: SavedRoutePage;
   lastSessionId?: string;
 }
@@ -29,6 +31,8 @@ export function loadUIState(filePath = defaultUIStatePath()): SavedUIState | nul
     if (parsed.version !== 2) return null;
     const theme: ThemeId = parsed.theme === "ollie" ? "ollie" : "solar-forge";
     const iconStyle: IconStyle = parsed.iconStyle === "nerd" ? "nerd" : "plain";
+    const graphicsMode: GraphicsMode =
+      parsed.graphicsMode === "on" || parsed.graphicsMode === "off" ? parsed.graphicsMode : "auto";
     const validRoutes = new Set<SavedRoutePage>(["home", "agent", "proxy", "eval"]);
     const lastRoute: SavedRoutePage =
       parsed.lastRoute && validRoutes.has(parsed.lastRoute) ? parsed.lastRoute : "home";
@@ -40,6 +44,7 @@ export function loadUIState(filePath = defaultUIStatePath()): SavedUIState | nul
       version: 2,
       theme,
       iconStyle,
+      graphicsMode,
       lastRoute,
       lastSessionId,
     };
@@ -56,6 +61,7 @@ export function saveUIState(state: SavedUIState, filePath = defaultUIStatePath()
     version: 2,
     theme: state.theme,
     iconStyle: state.iconStyle,
+    ...(state.graphicsMode ? { graphicsMode: state.graphicsMode } : {}),
     lastRoute: state.lastRoute,
     ...(state.lastSessionId ? { lastSessionId: state.lastSessionId } : {}),
   };

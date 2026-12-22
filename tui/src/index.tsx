@@ -43,6 +43,7 @@ import {
 import { loadUIState, saveUIState } from "./client/ui-store.js";
 import type { PolicyProfile, QueuedRunView, TurnItem } from "./views/AgentWorkspace.js";
 import { App, type Route, type SessionAgentState } from "./views/App.js";
+import { detectKittyGraphics, type GraphicsMode } from "./views/kittyGraphics.js";
 import type { IconStyle, ThemeId } from "./views/theme.js";
 
 const SUBSCRIBED_TOPICS = [
@@ -145,6 +146,9 @@ interface LiveShellProps {
   initialRoute: Route;
   initialTheme: ThemeId;
   initialIconStyle: IconStyle;
+  initialGraphicsMode: GraphicsMode;
+  graphicsSupported: boolean;
+  graphicsReason: string;
   persistUI: boolean;
 }
 
@@ -168,6 +172,9 @@ function LiveShell({
   initialRoute,
   initialTheme,
   initialIconStyle,
+  initialGraphicsMode,
+  graphicsSupported,
+  graphicsReason,
   persistUI,
 }: LiveShellProps): React.ReactElement {
   const [sessions, setSessions] = useState<Session[]>(initialSessions);
@@ -183,6 +190,7 @@ function LiveShell({
   const [route, setRoute] = useState<Route>(initialRoute);
   const [theme, setTheme] = useState<ThemeId>(initialTheme);
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
+  const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
 
   const [sessionStates, setSessionStates] = useState<Record<string, SessionAgentState>>(() => {
     const map: Record<string, SessionAgentState> = { [DRAFT_KEY]: emptySessionState() };
@@ -568,6 +576,7 @@ function LiveShell({
             version: 2,
             theme,
             iconStyle,
+            graphicsMode,
             lastRoute: next.page,
             lastSessionId: next.page === "agent" ? next.sessionId : undefined,
           });
@@ -576,19 +585,21 @@ function LiveShell({
         }
       }
     },
-    [persistUI, theme, iconStyle],
+    [persistUI, theme, iconStyle, graphicsMode],
   );
 
   const handleSavePreferences = useCallback(
-    (nextTheme: ThemeId, nextIcons: IconStyle) => {
+    (nextTheme: ThemeId, nextIcons: IconStyle, nextGraphics: GraphicsMode) => {
       setTheme(nextTheme);
       setIconStyle(nextIcons);
+      setGraphicsMode(nextGraphics);
       if (persistUI) {
         try {
           saveUIState({
             version: 2,
             theme: nextTheme,
             iconStyle: nextIcons,
+            graphicsMode: nextGraphics,
             lastRoute: routeRef.current.page,
             lastSessionId: routeRef.current.page === "agent" ? routeRef.current.sessionId : undefined,
           });
@@ -893,6 +904,9 @@ function LiveShell({
       initialRoute={initialRoute}
       initialTheme={theme}
       initialIconStyle={iconStyle}
+      initialGraphicsMode={graphicsMode}
+      graphicsSupported={graphicsSupported}
+      graphicsReason={graphicsReason}
       sessionStates={sessionStates}
       homeReloading={homeReloading}
       homeLoadError={homeLoadError}
@@ -974,6 +988,18 @@ async function main(): Promise<void> {
       ? themeArg
       : saved?.theme ?? "solar-forge";
   const initialIconStyle: IconStyle = saved?.iconStyle ?? "plain";
+  const savedGraphicsMode: GraphicsMode = saved?.graphicsMode ?? "auto";
+  const gfxDetect = detectKittyGraphics({
+    isTTY: Boolean(process.stdout.isTTY),
+    env: process.env,
+    args,
+    mode: savedGraphicsMode,
+  });
+  const effectiveGraphicsMode: GraphicsMode = args.includes("--no-graphics")
+    ? "off"
+    : args.includes("--graphics")
+      ? "on"
+      : savedGraphicsMode;
 
   render(
     <LiveShell
@@ -989,6 +1015,9 @@ async function main(): Promise<void> {
       initialRoute={initialRoute}
       initialTheme={initialTheme}
       initialIconStyle={initialIconStyle}
+      initialGraphicsMode={effectiveGraphicsMode}
+      graphicsSupported={gfxDetect.supported}
+      graphicsReason={gfxDetect.reason}
       persistUI={!noRestore}
     />,
     {

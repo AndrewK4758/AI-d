@@ -24,6 +24,7 @@ import { EvalRunner } from "./EvalRunner.js";
 import { HelpModal } from "./HelpModal.js";
 import { InstancesHome } from "./InstancesHome.js";
 import { useRawSpecialKeys } from "./keys.js";
+import type { GraphicsMode } from "./kittyGraphics.js";
 import { MessagesDialog } from "./MessagesDialog.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { ProxyInspector } from "./ProxyInspector.js";
@@ -106,6 +107,9 @@ export interface AppProps {
   initialRoute?: Route;
   initialTheme?: ThemeId;
   initialIconStyle?: IconStyle;
+  initialGraphicsMode?: GraphicsMode;
+  graphicsSupported?: boolean;
+  graphicsReason?: string;
   sessionStates?: Record<string, SessionAgentState>;
   homeLoading?: boolean;
   homeReloading?: boolean;
@@ -115,7 +119,7 @@ export interface AppProps {
   onForkSession?: (sessionId: string) => void;
   onStopSession?: (session: Session) => void;
   onRefreshSessions?: () => void;
-  onSavePreferences?: (theme: ThemeId, iconStyle: IconStyle) => void;
+  onSavePreferences?: (theme: ThemeId, iconStyle: IconStyle, graphicsMode: GraphicsMode) => void;
   onSubmitPrompt?: (prompt: string, sessionId?: string) => void;
   onSteerRun?: (message: string, mode: "inject" | "interrupt", sessionId?: string) => void;
   onPopQueued?: (sessionId?: string) => QueuedRunView | string | void;
@@ -186,6 +190,9 @@ export function App({
   initialRoute = { page: "home" },
   initialTheme = "solar-forge",
   initialIconStyle = "plain",
+  initialGraphicsMode = "auto",
+  graphicsSupported = false,
+  graphicsReason = "",
   sessionStates,
   homeLoading = false,
   homeReloading = false,
@@ -219,6 +226,9 @@ export function App({
   );
   const [themeId, setThemeId] = useState<ThemeId>(initialTheme);
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
+  const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
+  const graphicsEnabled =
+    graphicsMode === "on" || (graphicsMode === "auto" && graphicsSupported);
   const [localProfile, setLocalProfile] = useState<PolicyProfile>(policyProfile);
   const [modal, setModal] = useState<ModalKind>(null);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -793,7 +803,7 @@ export function App({
           >
             <Box gap={2}>
               <Text bold color={th.gold}>
-                {iconGlyph("brand", iconStyle)}aid
+                {iconGlyph("brand", iconStyle)}AI-d
               </Text>
               {route.page === "agent" ? (
                 <Text>
@@ -863,21 +873,26 @@ export function App({
               <SettingsDialog
                 initialTheme={themeId}
                 initialIconStyle={iconStyle}
+                initialGraphicsMode={graphicsMode}
+                graphicsReason={graphicsReason}
                 isActive={modal === "settings"}
-                onPreview={(t, ic) => {
+                onPreview={(t, ic, gm) => {
                   setThemeId(t);
                   setIconStyle(ic);
+                  setGraphicsMode(gm);
                 }}
-                onKeep={(t, ic) => {
+                onKeep={(t, ic, gm) => {
                   setThemeId(t);
                   setIconStyle(ic);
-                  onSavePreferences?.(t, ic);
+                  setGraphicsMode(gm);
+                  onSavePreferences?.(t, ic, gm);
                   addMessage("reply", "info", "Settings kept");
                   setModal(null);
                 }}
-                onCancel={(t, ic) => {
+                onCancel={(t, ic, gm) => {
                   setThemeId(t);
                   setIconStyle(ic);
+                  setGraphicsMode(gm);
                   setModal(null);
                 }}
               />
@@ -930,6 +945,10 @@ export function App({
                 sessions={sessions}
                 proxyListen={health.proxy_listen}
                 lanes={health.lanes}
+                version={health.version}
+                daemonStatus={health.status}
+                traces={traces}
+                graphicsEnabled={graphicsEnabled}
                 loading={homeLoading}
                 reloading={homeReloading}
                 loadError={homeLoadError}

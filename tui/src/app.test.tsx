@@ -14,7 +14,17 @@ import type {
 } from "./client/uds-client.js";
 import { App } from "./views/App.js";
 import { layoutColumns, truncatePathStart } from "./views/columns.js";
+import { renderActivityChartPNG, renderAidBrandPNG } from "./views/homeGraphics.js";
+import {
+  KITTY_DIACRITICS,
+  buildKittyDeleteSequence,
+  buildKittyUploadSequence,
+  buildPlaceholderRows,
+  detectKittyGraphics,
+  encodeRGBAtoPNG,
+} from "./views/kittyGraphics.js";
 import { filterAndRank } from "./views/listFilter.js";
+import { getTheme } from "./views/theme.js";
 import { formatAge, formatAgo, formatLocalAt, formatRunning, formatTook } from "./views/times.js";
 
 const nowMs = new Date(2026, 11, 22, 10, 30, 0).getTime(); // 22 Dec 2026 10:30 local
@@ -282,7 +292,7 @@ describe("Page-View Router & MentalDesk TUI", () => {
   });
 
   it("supports Ctrl+G routing, F1 context Help, Ctrl+E Command Palette, Settings live preview/revert/keep, and Messages unread badge", async () => {
-    let savedPrefs: [string, string] | null = null;
+    let savedPrefs: [string, string, string] | null = null;
     const evalDetail: EvalRunDetail = {
       eval_run_id: "eval_99",
       suite_name: "tool-repair-v1",
@@ -338,8 +348,8 @@ describe("Page-View Router & MentalDesk TUI", () => {
         statusMessageKind: "news",
         statusMessageSeq: 1,
         socketPath: sampleHealth.control_socket,
-        onSavePreferences: (t, ic) => {
-          savedPrefs = [t, ic];
+        onSavePreferences: (t, ic, gm) => {
+          savedPrefs = [t, ic, gm];
         },
       }),
     );
@@ -411,7 +421,7 @@ describe("Page-View Router & MentalDesk TUI", () => {
       await sleep(20);
       inst.stdin.write("\x1b[13;5u");
       await sleep(25);
-      assert.deepEqual(savedPrefs, ["ollie", "plain"]);
+      assert.deepEqual(savedPrefs, ["ollie", "plain", "auto"]);
       assert.match(inst.lastFrame() ?? "", /Ollie/);
 
       // Ctrl+E opens Command Palette and filters via CamelHumps
@@ -550,6 +560,148 @@ describe("Page-View Router & MentalDesk TUI", () => {
       ]);
     } finally {
       inst2.unmount();
+    }
+  });
+});
+
+describe("Kitty Graphics Protocol & AI-d Home visuals", () => {
+  it("encodes valid PNGs for AI-d brand and activity charts and builds compliant U=1 placeholder sequences", () => {
+    const pngSig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const tiny = encodeRGBAtoPNG(2, 2, new Uint8Array(16).fill(255));
+    assert.deepEqual(tiny.subarray(0, 8), pngSig);
+    assert.ok(tiny.includes(Buffer.from("IHDR", "ascii")));
+    assert.ok(tiny.includes(Buffer.from("IDAT", "ascii")));
+    assert.ok(tiny.includes(Buffer.from("IEND", "ascii")));
+
+    const sfBrand = renderAidBrandPNG(getTheme("solar-forge"));
+    const olBrand = renderAidBrandPNG(getTheme("ollie"));
+    assert.deepEqual(sfBrand.subarray(0, 8), pngSig);
+    assert.deepEqual(olBrand.subarray(0, 8), pngSig);
+    assert.notDeepEqual(sfBrand, olBrand);
+
+    const chartWithTraces = renderActivityChartPNG(getTheme("solar-forge"), sampleTraces, sampleSessions);
+    const chartEmpty = renderActivityChartPNG(getTheme("solar-forge"), [], []);
+    assert.deepEqual(chartWithTraces.subarray(0, 8), pngSig);
+    assert.deepEqual(chartEmpty.subarray(0, 8), pngSig);
+    assert.notDeepEqual(chartWithTraces, chartEmpty);
+
+    const upload = buildKittyUploadSequence(41, sfBrand, 18, 3);
+    assert.match(upload, /^\x1b_Ga=T,U=1,f=100,i=41,c=18,r=3,q=2/);
+    assert.match(upload, /\x1b\\$/);
+    assert.equal(buildKittyDeleteSequence(41), "\x1b_Ga=d,d=i,i=41,q=2;\x1b\\");
+
+    const rows = buildPlaceholderRows(41, 4, 2);
+    assert.equal(rows.length, 2);
+    assert.ok(rows[0]!.startsWith("\x1b[38;2;0;0;41m"));
+    assert.ok(rows[0]!.includes(`\u{10EEEE}${String.fromCodePoint(KITTY_DIACRITICS[0]!)}${String.fromCodePoint(KITTY_DIACRITICS[0]!)}`));
+    assert.ok(rows[1]!.includes(`\u{10EEEE}${String.fromCodePoint(KITTY_DIACRITICS[1]!)}${String.fromCodePoint(KITTY_DIACRITICS[0]!)}`));
+    assert.ok(rows[0]!.endsWith("\x1b[39m"));
+  });
+
+  it("detects Ghostty/Kitty/WezTerm and honors tmux, non-TTY, and explicit overrides", () => {
+    assert.equal(
+      detectKittyGraphics({ isTTY: true, env: { TERM_PROGRAM: "ghostty" } }).enabled,
+      true,
+    );
+    assert.equal(
+      detectKittyGraphics({ isTTY: true, env: { GHOSTTY_RESOURCES_DIR: "/usr/share/ghostty" } }).enabled,
+      true,
+    );
+    assert.equal(
+      detectKittyGraphics({ isTTY: true, env: { TERM_PROGRAM: "ghostty", TMUX: "/tmp/tmux-1000/default" } }).supported,
+      false,
+    );
+    assert.equal(
+      detectKittyGraphics({ isTTY: false, env: { TERM_PROGRAM: "ghostty" } }).enabled,
+      false,
+    );
+    assert.equal(
+      detectKittyGraphics({ isTTY: true, env: { TERM_PROGRAM: "ghostty" }, args: ["--no-graphics"] }).enabled,
+      false,
+    );
+    assert.equal(
+      detectKittyGraphics({ isTTY: true, env: { TERM: "xterm-256color" }, args: ["--graphics"] }).enabled,
+      true,
+    );
+  });
+
+  it("renders Kitty U+10EEEE placeholders on Home when enabled, clears them on modals/routes, and renders Unicode fallback when disabled", async () => {
+    const instGfx = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        traces: sampleTraces,
+        models: sampleModels,
+        socketPath: sampleHealth.control_socket,
+        initialGraphicsMode: "on",
+        graphicsSupported: true,
+        graphicsReason: "Ghostty detected",
+      }),
+    );
+    try {
+      await sleep(25);
+      const latestUiFrame = () =>
+        [...instGfx.frames].reverse().find((f) => !f.startsWith("\x1b_G")) ?? "";
+      const brandUpload = instGfx.frames.find((f) =>
+        f.startsWith("\x1b_Ga=T,U=1,f=100,i=41,c=18,r=3,q=2"),
+      );
+      const chartUpload = instGfx.frames.find((f) =>
+        f.startsWith("\x1b_Ga=T,U=1,f=100,i=51,c=18,r=3,q=2"),
+      );
+      assert.ok(brandUpload, "Expected Kitty brand PNG upload sequence (i=41)");
+      assert.ok(chartUpload, "Expected Kitty chart PNG upload sequence (i=51)");
+      if (brandUpload.includes(",m=1;")) {
+        assert.ok(brandUpload.includes("\x1b_Gm=0;") && brandUpload.endsWith("\x1b\\"));
+      } else {
+        assert.ok(brandUpload.endsWith("\x1b\\"));
+      }
+      if (chartUpload.includes(",m=1;")) {
+        assert.ok(chartUpload.includes("\x1b_Gm=0;") && chartUpload.endsWith("\x1b\\"));
+      } else {
+        assert.ok(chartUpload.endsWith("\x1b\\"));
+      }
+      const fHome = latestUiFrame();
+      assert.match(fHome, /AI-d/);
+      assert.match(fHome, /Local AI Daemon/);
+      assert.ok(fHome.includes("\u{10EEEE}"), "Expected Kitty U+10EEEE placeholder cells on Home");
+
+      // Opening Help replaces Home cells cleanly (zero ghosting) and emits Kitty delete APC
+      instGfx.stdin.write("\x1bOP");
+      await sleep(25);
+      assert.ok(!latestUiFrame().includes("\u{10EEEE}"));
+      assert.ok(instGfx.frames.some((f) => f === "\x1b_Ga=d,d=i,i=41,q=2;\x1b\\"));
+      instGfx.stdin.write("\x1b");
+      await sleep(20);
+
+      // Routing to Proxy removes Home placeholder cells cleanly
+      instGfx.stdin.write("\x07");
+      await sleep(15);
+      instGfx.stdin.write("p");
+      await sleep(25);
+      assert.ok(!latestUiFrame().includes("\u{10EEEE}"));
+    } finally {
+      instGfx.unmount();
+    }
+
+    const instFb = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        traces: sampleTraces,
+        models: sampleModels,
+        socketPath: sampleHealth.control_socket,
+        initialGraphicsMode: "off",
+        graphicsSupported: false,
+      }),
+    );
+    try {
+      await sleep(25);
+      const fFb = instFb.lastFrame() ?? "";
+      assert.ok(!fFb.includes("\u{10EEEE}"), "Disabled graphics must emit zero U+10EEEE cells");
+      assert.match(fFb, /▄▀▄/);
+      assert.match(fFb, /TTFT/);
+    } finally {
+      instFb.unmount();
     }
   });
 });

@@ -1,9 +1,20 @@
 import { Box, Text, useInput } from "ink";
 import React, { useEffect, useMemo, useState } from "react";
-import type { Session } from "../client/uds-client.js";
+import type { ProxyTrace, Session } from "../client/uds-client.js";
 import { layoutColumns, shortenHome, type ColumnDef } from "./columns.js";
+import {
+  AID_FALLBACK_LINES,
+  BRAND_COLS,
+  BRAND_ROWS,
+  CHART_COLS,
+  CHART_ROWS,
+  formatSparklineFallback,
+  renderActivityChartPNG,
+  renderAidBrandPNG,
+} from "./homeGraphics.js";
+import { KittyImage } from "./KittyImage.js";
 import { filterAndRank } from "./listFilter.js";
-import { iconGlyph, truncateText, useIcons, useTheme, type IconKind } from "./theme.js";
+import { Divider, iconGlyph, truncateText, useIcons, useTheme, type IconKind } from "./theme.js";
 import { formatAge, formatLocalAt, formatRunning } from "./times.js";
 import { InlineSpinner, LoadStateBox, PaintedInput, ScrollRail } from "./ui.js";
 
@@ -11,6 +22,10 @@ export interface InstancesHomeProps {
   sessions: Session[];
   proxyListen: string;
   lanes: Array<{ name: string; driver: string; state: string; active_requests: number; queued_requests: number }>;
+  version?: string;
+  daemonStatus?: string;
+  traces?: ProxyTrace[];
+  graphicsEnabled?: boolean;
   loading?: boolean;
   reloading?: boolean;
   loadError?: string;
@@ -85,6 +100,10 @@ export function InstancesHome({
   sessions,
   proxyListen,
   lanes,
+  version = "0.1.0",
+  daemonStatus = "ok",
+  traces = [],
+  graphicsEnabled = false,
   loading = false,
   reloading = false,
   loadError = "",
@@ -168,9 +187,30 @@ export function InstancesHome({
     visibleSessions.length === 0 ? 0 : Math.min(selectedIdx, visibleSessions.length - 1);
   const selected = visibleSessions[clampedIdx] ?? null;
 
-  const listRows = Math.max(4, viewportRows - (filterOpen ? 7 : 5));
+  const listRows = Math.max(4, viewportRows - (filterOpen ? 10 : 8));
   const scrollTop = Math.max(0, Math.min(visibleSessions.length - listRows, clampedIdx - Math.floor(listRows / 2)));
   const pageItems = visibleSessions.slice(scrollTop, scrollTop + listRows);
+
+  const traceKey = useMemo(
+    () =>
+      traces
+        .slice(0, 16)
+        .map((t) => `${t.trace_id}:${Math.round(t.ttft_ms)}:${t.repairs.length}`)
+        .join("|"),
+    [traces],
+  );
+  const sessionKey = useMemo(
+    () => sessions.map((s) => `${s.session_id}:${s.status ?? "idle"}`).join("|"),
+    [sessions],
+  );
+  const brandPng = useMemo(() => (graphicsEnabled ? renderAidBrandPNG(th) : Buffer.alloc(0)), [graphicsEnabled, th.id]);
+  const chartPng = useMemo(
+    () => (graphicsEnabled ? renderActivityChartPNG(th, traces, sessions) : Buffer.alloc(0)),
+    [graphicsEnabled, th.id, traceKey, sessionKey],
+  );
+  const showRightChart = innerWidth >= 84;
+  const brandImageId = th.id === "ollie" ? 42 : 41;
+  const chartImageId = th.id === "ollie" ? 52 : 51;
 
   const columns: ColumnDef<Session>[] = useMemo(
     () => [
@@ -373,31 +413,86 @@ export function InstancesHome({
     }
   };
 
+  const activityLabel =
+    traces.length > 0
+      ? `TTFT (${Math.min(16, traces.length)} traces)`
+      : sessions.length > 0
+        ? "instance status"
+        : "daemon pulse";
+
   return (
     <Box flexDirection="column" width={innerWidth}>
-      {/* Compact daemon & instance summary line */}
-      <Box justifyContent="space-between" width={innerWidth}>
-        <Box gap={1}>
-          {lanes.slice(0, 3).map((l) => {
-            const dotColor = l.state === "closed" ? th.success : l.state === "half_open" ? th.warning : th.error;
-            return (
-              <Text key={l.name}>
-                <Text color={dotColor}>● </Text>
-                <Text color={th.subtext}>{l.name}</Text>
+      {/* Frameless 3-row AI-d hero strip (Kitty graphics in Ghostty/Kitty/WezTerm, Unicode fallback otherwise) */}
+      <Box flexDirection="row" justifyContent="space-between" width={innerWidth} paddingY={0}>
+        <Box flexDirection="row" gap={2} flexShrink={1}>
+          <KittyImage
+            imageId={brandImageId}
+            cols={BRAND_COLS}
+            rows={BRAND_ROWS}
+            pngBytes={brandPng}
+            enabled={graphicsEnabled}
+            fallback={
+              <Box flexDirection="column" width={BRAND_COLS} flexShrink={0}>
+                {AID_FALLBACK_LINES.map((ln, idx) => (
+                  <Text key={idx} color={idx === 1 ? th.gold : th.text} bold={idx === 1}>
+                    {ln}
+                  </Text>
+                ))}
+              </Box>
+            }
+          />
+          <Box flexDirection="column" justifyContent="center">
+            <Text>
+              <Text bold color={th.gold}>AI-d</Text>
+              <Text color={th.readOnly}>  Local AI Daemon  •  v{version}  •  </Text>
+              <Text color={daemonStatus === "ok" ? th.success : th.error}>● {daemonStatus}</Text>
+            </Text>
+            <Box gap={1}>
+              {lanes.slice(0, 3).map((l) => {
+                const dotColor = l.state === "closed" ? th.success : l.state === "half_open" ? th.warning : th.error;
+                return (
+                  <Text key={l.name}>
+                    <Text color={dotColor}>● </Text>
+                    <Text color={th.subtext}>{l.name}</Text>
+                  </Text>
+                );
+              })}
+              <Text color={th.readOnly}>{"  •  "}http://{proxyListen}</Text>
+            </Box>
+            <Box gap={2}>
+              <Text color={th.readOnly}>
+                {runningCount} running
+                {approvalCount > 0 ? ` · ${approvalCount} approval` : ""}
+                {queuedCount > 0 ? ` · ${queuedCount} queued` : ""}
+                {` · ${sessions.length} total`}
               </Text>
-            );
-          })}
-          <Text color={th.readOnly}>
-            {"  •  "}http://{proxyListen}
-            {"  •  "}
-            {runningCount} running
-            {approvalCount > 0 ? ` · ${approvalCount} approval` : ""}
-            {queuedCount > 0 ? ` · ${queuedCount} queued` : ""}
-            {` · ${sessions.length} total`}
-          </Text>
+              {reloading ? <InlineSpinner label="Refreshing…" color={th.readOnly} /> : null}
+            </Box>
+          </Box>
         </Box>
-        {reloading ? <InlineSpinner label="Refreshing…" color={th.readOnly} /> : null}
+
+        {showRightChart && (
+          <Box flexDirection="column" alignItems="flex-end" flexShrink={0}>
+            <KittyImage
+              imageId={chartImageId}
+              cols={CHART_COLS}
+              rows={CHART_ROWS}
+              pngBytes={chartPng}
+              enabled={graphicsEnabled}
+              fallback={
+                <Box flexDirection="column" width={CHART_COLS} alignItems="flex-end" justifyContent="center" height={CHART_ROWS}>
+                  <Text color={traces.length > 0 ? th.success : th.info}>
+                    {formatSparklineFallback(traces, sessions)}
+                  </Text>
+                  <Text color={th.readOnly}>{activityLabel}</Text>
+                </Box>
+              }
+            />
+          </Box>
+        )}
       </Box>
+
+      <Divider width={innerWidth} />
 
       {/* Docked inline filter bar (Ctrl+F or /) */}
       {filterOpen && (
