@@ -142,6 +142,49 @@ func (b *ApprovalBroker) Decide(ctx context.Context, approvalID, decision, reaso
 	return res, nil
 }
 
+// CancelSession denies and unblocks any pending approval waiters for sessionID
+// and drops session-scoped tool grants.
+func (b *ApprovalBroker) CancelSession(ctx context.Context, sessionID, reason string) {
+	b.mu.Lock()
+	var waiters []*pendingWaiter
+	for id, pw := range b.pending {
+		if pw.approval.SessionID == sessionID {
+			waiters = append(waiters, pw)
+			delete(b.pending, id)
+		}
+	}
+	delete(b.grants, sessionID)
+	b.mu.Unlock()
+
+	if len(waiters) == 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	for _, pw := range waiters {
+		if b.store != nil {
+			_ = b.store.UpdateApprovalAudit(ctx, pw.approval.ApprovalID, "deny", "system", reason, now)
+		}
+		if b.pub != nil {
+			b.pub.PublishEvent("run.approval.resolved", "", pw.approval.SessionID, pw.approval.RunID, map[string]any{
+				"approval_id": pw.approval.ApprovalID,
+				"decision":    "deny",
+				"reason":      reason,
+			})
+		}
+		res := ApprovalResolution{
+			ApprovalID:  pw.approval.ApprovalID,
+			Decision:    "deny",
+			Reason:      reason,
+			DecidedAtNS: now,
+		}
+		select {
+		case pw.ch <- res:
+		default:
+		}
+		close(pw.ch)
+	}
+}
+
 func (b *ApprovalBroker) RequestAndWait(ctx context.Context, sessionID, runID, toolName string, tier Tier, args map[string]any) (ApprovalResolution, error) {
 	if b.HasSessionGrant(sessionID, toolName) {
 		return ApprovalResolution{Decision: "approve_session", DecidedAtNS: time.Now().UnixNano()}, nil

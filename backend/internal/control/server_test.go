@@ -304,4 +304,52 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 		t.Fatalf("GET missing snapshot: resp=%v err=%v", missSnap, err)
 	}
 	_ = missSnap.Body.Close()
+
+	// 12. DELETE /v1/sessions/{id} removes parent session, preserves forked child, and returns 404 on repeat
+	delParentReq, _ := http.NewRequest(http.MethodDelete, "http://unix/v1/sessions/"+created.SessionId, nil)
+	delParentResp, err := client.Do(delParentReq)
+	if err != nil || delParentResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE parent session: resp=%v err=%v", delParentResp, err)
+	}
+	var delOut controlapi.DeleteSessionResponse
+	if err := json.NewDecoder(delParentResp.Body).Decode(&delOut); err != nil {
+		t.Fatalf("decode delete response: %v", err)
+	}
+	_ = delParentResp.Body.Close()
+	if delOut.SessionId != created.SessionId || !delOut.Deleted {
+		t.Fatalf("unexpected delete response: %+v", delOut)
+	}
+
+	afterListResp, err := client.Get("http://unix/v1/sessions")
+	if err != nil || afterListResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/sessions after delete: resp=%v err=%v", afterListResp, err)
+	}
+	var afterList controlapi.SessionListResponse
+	if err := json.NewDecoder(afterListResp.Body).Decode(&afterList); err != nil {
+		t.Fatalf("decode sessions after delete: %v", err)
+	}
+	_ = afterListResp.Body.Close()
+	foundParent := false
+	foundChild := false
+	for _, s := range afterList.Sessions {
+		if s.SessionId == created.SessionId {
+			foundParent = true
+		}
+		if s.SessionId == forked.SessionId {
+			foundChild = true
+		}
+	}
+	if foundParent {
+		t.Fatalf("expected parent session %s to be deleted", created.SessionId)
+	}
+	if !foundChild {
+		t.Fatalf("expected forked child session %s to be preserved", forked.SessionId)
+	}
+
+	delAgainReq, _ := http.NewRequest(http.MethodDelete, "http://unix/v1/sessions/"+created.SessionId, nil)
+	delAgainResp, err := client.Do(delAgainReq)
+	if err != nil || delAgainResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on repeat DELETE, got resp=%v err=%v", delAgainResp, err)
+	}
+	_ = delAgainResp.Body.Close()
 }

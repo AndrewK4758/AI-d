@@ -214,8 +214,22 @@ function wrapLogicalLines(value: string, textWidth: number): VisualLine[] {
 }
 
 /**
+ * Counts how many visual rows PaintedInput will occupy (bounded to maxLines).
+ */
+export function countPaintedInputLines(
+  value: string,
+  prefixLength: number,
+  maxWidth?: number,
+  maxLines = 6,
+): number {
+  if (!value) return 1;
+  const textWidth = maxWidth ? Math.max(8, maxWidth - prefixLength) : Math.max(8, value.length + 1);
+  return Math.max(1, Math.min(maxLines, wrapLogicalLines(value, textWidth).length));
+}
+
+/**
  * Multi-line-capable text input with a non-blinking solid block caret that wraps
- * strictly within maxWidth so long or multi-line prompts stay inside the composer box.
+ * strictly within maxWidth and windows vertically to maxLines so the composer box never blows out.
  */
 export function PaintedInput({
   value,
@@ -225,6 +239,7 @@ export function PaintedInput({
   prefix = "",
   prefixColor,
   maxWidth,
+  maxLines = 6,
 }: {
   value: string;
   cursor: number;
@@ -233,6 +248,7 @@ export function PaintedInput({
   prefix?: string;
   prefixColor?: string;
   maxWidth?: number;
+  maxLines?: number;
 }): React.ReactElement {
   const th = useTheme();
   const clamped = Math.max(0, Math.min(value.length, cursor));
@@ -296,9 +312,17 @@ export function PaintedInput({
     );
   }
 
+  const safeMaxLines = Math.max(1, maxLines);
+  const winStart =
+    vLines.length > safeMaxLines
+      ? Math.max(0, Math.min(vLines.length - safeMaxLines, caretLineIdx - safeMaxLines + 1))
+      : 0;
+  const shownLines = vLines.slice(winStart, winStart + safeMaxLines);
+
   return (
     <Box flexDirection="column">
-      {vLines.map((ln, idx) => {
+      {shownLines.map((ln, localIdx) => {
+        const idx = winStart + localIdx;
         const pfx = ln.isFirst ? prefix : contPrefix;
         const pColor = ln.isFirst ? (prefixColor ?? th.gold) : th.muted;
         if (!focused || idx !== caretLineIdx) {
@@ -399,7 +423,7 @@ export function AppStatusBar({
     : th.statusFg;
 
   return (
-    <Box width={width} backgroundColor={th.statusBg} justifyContent="space-between" paddingX={1}>
+    <Box width={width} height={1} flexShrink={0} backgroundColor={th.statusBg} justifyContent="space-between" paddingX={1}>
       <Box flexShrink={1}>
         <Text color={th.text} backgroundColor={th.statusBg} bold>
           {truncateText(focusRegion, Math.max(4, leftBudget))}

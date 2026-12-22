@@ -2,6 +2,7 @@ import { Box, Text, useInput } from "ink";
 import React, { useEffect, useRef, useState } from "react";
 import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import type { StatusMessageEntry } from "./statusLog.js";
+import { wrapText } from "./textFormat.js";
 import { truncateText, useTheme } from "./theme.js";
 import { formatLocalAt } from "./times.js";
 import { AppButton, ScrollRail } from "./ui.js";
@@ -41,6 +42,8 @@ export function MessagesDialog({
   }, [isActive, mouseEvent, entries.length]);
 
   const clampedIdx = entries.length === 0 ? 0 : Math.min(selectedIdx, entries.length - 1);
+  const selectedEntry = entries[clampedIdx] ?? null;
+  const msgBudget = Math.max(10, boxWidth - 22);
   const scrollTop = Math.max(0, Math.min(entries.length - maxRows, clampedIdx - Math.floor(maxRows / 2)));
   const page = entries.slice(scrollTop, scrollTop + maxRows);
   const nowMs = Date.now();
@@ -85,7 +88,6 @@ export function MessagesDialog({
               const isSel = scrollTop + localIdx === clampedIdx;
               const rowBg = isSel ? th.activeBg : undefined;
               const when = formatLocalAt(entry.atMs, nowMs).padEnd(12, " ");
-              const msgBudget = Math.max(10, boxWidth - 22);
               return (
                 <Text
                   key={entry.id}
@@ -105,6 +107,31 @@ export function MessagesDialog({
         </Box>
         <ScrollRail totalRows={entries.length} viewportRows={maxRows} scrollTop={scrollTop} />
       </Box>
+
+      {selectedEntry && selectedEntry.text.length > msgBudget && (
+        <Box
+          marginTop={1}
+          flexDirection="column"
+          borderStyle="single"
+          borderTop
+          borderBottom={false}
+          borderLeft={false}
+          borderRight={false}
+          borderColor={th.border}
+          paddingTop={0}
+        >
+          {wrapText(selectedEntry.text, Math.max(16, boxWidth - 6))
+            .slice(0, 3)
+            .map((ln, idx) => (
+              <Text
+                key={`msg-prev-${idx}`}
+                color={selectedEntry.severity === "error" ? th.error : th.subtext}
+              >
+                {ln}
+              </Text>
+            ))}
+        </Box>
+      )}
 
       <Box marginTop={1} justifyContent="flex-end">
         <AppButton label="Esc Close" variant="secondary" />

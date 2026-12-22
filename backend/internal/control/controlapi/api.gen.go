@@ -556,6 +556,12 @@ type CreateSessionRequest struct {
 	WorkspaceRoot string  `json:"workspace_root"`
 }
 
+// DeleteSessionResponse defines model for DeleteSessionResponse.
+type DeleteSessionResponse struct {
+	Deleted   bool   `json:"deleted"`
+	SessionId string `json:"session_id"`
+}
+
 // ErrorResponse defines model for ErrorResponse.
 type ErrorResponse struct {
 	Error   string `json:"error"`
@@ -1002,6 +1008,9 @@ type ServerInterface interface {
 	// CreateSession Create a new session
 	// (POST /v1/sessions)
 	CreateSession(w http.ResponseWriter, r *http.Request)
+	// DeleteSession Delete a session and cancel any active runs, queued runs, or pending approvals
+	// (DELETE /v1/sessions/{session_id})
+	DeleteSession(w http.ResponseWriter, r *http.Request, sessionId string)
 	// ForkSession Fork a session copying its state and event history without duplicating artifacts
 	// (POST /v1/sessions/{session_id}/fork)
 	ForkSession(w http.ResponseWriter, r *http.Request, sessionId string)
@@ -1393,6 +1402,32 @@ func (siw *ServerInterfaceWrapper) CreateSession(w http.ResponseWriter, r *http.
 	handler.ServeHTTP(w, r)
 }
 
+// DeleteSession operation middleware
+func (siw *ServerInterfaceWrapper) DeleteSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteSession(w, r, sessionId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ForkSession operation middleware
 func (siw *ServerInterfaceWrapper) ForkSession(w http.ResponseWriter, r *http.Request) {
 
@@ -1730,6 +1765,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/runs/{run_id}", wrapper.GetRun)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/cancel", wrapper.CancelRun)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/runs/{run_id}/steer", wrapper.SteerRun)
+	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/sessions/{session_id}", wrapper.DeleteSession)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/sessions/{session_id}/queue", wrapper.ClearSessionQueue)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/queue", wrapper.GetSessionQueue)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/snapshot", wrapper.GetSessionSnapshot)

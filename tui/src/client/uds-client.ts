@@ -40,6 +40,7 @@ export type SteerRunRequest = components["schemas"]["SteerRunRequest"];
 export type SteerRunResponse = components["schemas"]["SteerRunResponse"];
 export type SessionQueueResponse = components["schemas"]["SessionQueueResponse"];
 export type ClearQueueResponse = components["schemas"]["ClearQueueResponse"];
+export type DeleteSessionResponse = components["schemas"]["DeleteSessionResponse"];
 export type SessionTurn = components["schemas"]["SessionTurn"];
 export type SessionSnapshotResponse = components["schemas"]["SessionSnapshotResponse"];
 
@@ -459,6 +460,21 @@ export async function forkSession(
   );
   if (status !== 201) {
     throw new Error(`POST /v1/sessions/${sessionId}/fork returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function deleteSession(
+  socketPath: string,
+  sessionId: string,
+): Promise<DeleteSessionResponse> {
+  const { status, data } = await unixRequest<DeleteSessionResponse>(
+    socketPath,
+    "DELETE",
+    `/v1/sessions/${encodeURIComponent(sessionId)}`,
+  );
+  if (status !== 200) {
+    throw new Error(`DELETE /v1/sessions/${sessionId} returned HTTP ${status}`);
   }
   return data;
 }

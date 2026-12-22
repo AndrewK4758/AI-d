@@ -11,6 +11,7 @@ import {
 import { KittyImage } from "./KittyImage.js";
 import { filterAndRank } from "./listFilter.js";
 import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
+import { wrapText } from "./textFormat.js";
 import { Divider, iconGlyph, truncateText, useIcons, useTheme, type IconKind } from "./theme.js";
 import { formatAge, formatLocalAt, formatRunning } from "./times.js";
 import { AppButton, InlineSpinner, LoadStateBox, PaintedInput, ScrollRail } from "./ui.js";
@@ -35,6 +36,7 @@ export interface InstancesHomeProps {
   onNewInstance: () => void;
   onForkSession: (sessionId: string) => void;
   onStopSession: (session: Session) => void;
+  onDeleteSession?: (session: Session) => void;
   onQuickDecideApproval?: (session: Session, decision: "approve_once" | "deny") => void;
   onStepPage?: (delta: -1 | 1) => void;
   onOpenHelp?: () => void;
@@ -139,6 +141,7 @@ export function InstancesHome({
   onNewInstance,
   onForkSession,
   onStopSession,
+  onDeleteSession,
   onQuickDecideApproval,
   onStepPage,
   onOpenHelp,
@@ -237,11 +240,11 @@ export function InstancesHome({
 
   const showHero = innerWidth >= 58;
   const heroOverhead = showHero ? 4 : 3;
-  const digestOverhead = digestOpen && selected ? 5 : 2;
-  const listRows = Math.max(3, viewportRows - heroOverhead - (filterOpen ? 2 : 0) - digestOverhead - 2);
+  const digestOverhead = digestOpen && selected ? 6 : 2;
+  const listRows = Math.max(3, viewportRows - heroOverhead - (filterOpen ? 2 : 0) - digestOverhead - 3);
   const scrollTop = Math.max(0, Math.min(visibleSessions.length - listRows, clampedIdx - Math.floor(listRows / 2)));
   const pageItems = visibleSessions.slice(scrollTop, scrollTop + listRows);
-  const tableDataStartRow = bodyTopRow + heroOverhead + (filterOpen ? 2 : 0) + 2;
+  const tableDataStartRow = bodyTopRow + heroOverhead + (filterOpen ? 2 : 0) + 3;
 
   const columns: ColumnDef<Session>[] = useMemo(
     () => [
@@ -490,6 +493,8 @@ export function InstancesHome({
         });
       } else if (input === "s" && selected) {
         onStopSession(selected);
+      } else if ((input === "d" || key.delete) && selected && onDeleteSession) {
+        onDeleteSession(selected);
       } else if (input === "F" && selected) {
         onForkSession(selected.session_id);
       } else if (input === "r" || input === "R") {
@@ -633,6 +638,7 @@ export function InstancesHome({
             <Box flexDirection="row" width={innerWidth}>
               <Box flexDirection="column" flexGrow={1}>
                 <Text color={th.readOnly}>{`  ${layout.headerLine}`}</Text>
+                <Text color={th.border}>{`  ${"─".repeat(Math.max(1, layout.headerLine.length))}`}</Text>
                 {pageItems.map((ses, localIdx) => {
                   const globalIdx = scrollTop + localIdx;
                   const isSel = globalIdx === clampedIdx;
@@ -696,21 +702,45 @@ export function InstancesHome({
               {formatLocalAt(Math.floor(selected.updated_at_ns / 1_000_000), nowMs)}
             </Text>
           </Box>
-          <Text color={th.subtext}>
-            {truncateText(
-              `${selected.session_id} · ${selected.policy_profile} · ${shortenHome(selected.workspace_root)}`,
-              Math.max(16, innerWidth - 4),
-            )}
+          <Text>
+            <Text color={th.readOnly}>Profile   </Text>
+            <Text color={th.subtext}>{selected.policy_profile}</Text>
+            <Text color={th.readOnly}>  •  ID </Text>
+            <Text color={th.subtext}>{selected.session_id}</Text>
+          </Text>
+          <Text>
+            <Text color={th.readOnly}>Workspace </Text>
+            <Text color={th.subtext}>
+              {truncateText(shortenHome(selected.workspace_root), Math.max(14, innerWidth - 16))}
+            </Text>
           </Text>
           {selected.last_prompt ? (
-            <Text color={th.muted}>
-              {truncateText(`Last: ${selected.last_prompt}`, Math.max(16, innerWidth - 4))}
-            </Text>
+            <Box flexDirection="row">
+              <Box width={10} flexShrink={0}>
+                <Text color={th.readOnly}>Last      </Text>
+              </Box>
+              <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+                {wrapText(selected.last_prompt, Math.max(14, innerWidth - 16))
+                  .slice(0, 2)
+                  .map((ln, idx) => (
+                    <Text key={`lp-${idx}`} color={th.muted}>
+                      {ln}
+                    </Text>
+                  ))}
+              </Box>
+            </Box>
           ) : null}
-          {selected.status === "waiting_approval" && (
-            <Box marginTop={1} justifyContent="flex-end" gap={2}>
-              <AppButton label="1 Allow once" variant="primary" />
-              <AppButton label="2 Deny" variant="secondary" />
+          {selected.status === "waiting_approval" ? (
+            <Box marginTop={1} justifyContent="space-between" alignItems="center">
+              <Text color={th.readOnly}>d delete · s stop · F fork</Text>
+              <Box gap={2}>
+                <AppButton label="1 Allow once" variant="primary" />
+                <AppButton label="2 Deny" variant="secondary" />
+              </Box>
+            </Box>
+          ) : (
+            <Box marginTop={1}>
+              <Text color={th.readOnly}>Enter open · d delete · F fork · s stop</Text>
             </Box>
           )}
         </Box>

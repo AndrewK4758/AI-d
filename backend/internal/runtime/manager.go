@@ -369,6 +369,46 @@ func (m *Manager) ClearSessionQueue(sessionID string) int {
 	return len(removed)
 }
 
+func (m *Manager) DeleteSession(ctx context.Context, sessionID string) error {
+	if _, err := m.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	m.broker.CancelSession(ctx, sessionID, "session deleted")
+	m.ClearSessionQueue(sessionID)
+
+	m.mu.RLock()
+	var activeRunID string
+	if sq := m.sessionsQ[sessionID]; sq != nil && sq.active != nil {
+		activeRunID = sq.active.entry.rec.RunID
+	}
+	m.mu.RUnlock()
+	if activeRunID != "" {
+		_, _ = m.CancelRun(activeRunID)
+	}
+
+	m.mu.Lock()
+	delete(m.sessionsQ, sessionID)
+	for id, e := range m.runs {
+		e.mu.RLock()
+		match := e.rec.SessionID == sessionID
+		e.mu.RUnlock()
+		if match {
+			delete(m.runs, id)
+		}
+	}
+	m.mu.Unlock()
+
+	if err := m.store.DeleteSession(ctx, sessionID); err != nil {
+		return err
+	}
+	if m.pub != nil {
+		m.pub.PublishEvent("session.deleted", "", sessionID, "", map[string]any{
+			"session_id": sessionID,
+		})
+	}
+	return nil
+}
+
 func (m *Manager) CancelRun(runID string) (RunRecord, error) {
 	m.mu.Lock()
 	e, ok := m.runs[runID]

@@ -63,7 +63,15 @@ export type Route =
   | { page: "proxy" }
   | { page: "eval" };
 
-type ModalKind = "palette" | "models" | "settings" | "messages" | "stop_confirm" | "quit_confirm" | null;
+type ModalKind =
+  | "palette"
+  | "models"
+  | "settings"
+  | "messages"
+  | "stop_confirm"
+  | "delete_confirm"
+  | "quit_confirm"
+  | null;
 
 const PAGE_CYCLE: Array<"home" | "proxy" | "eval"> = ["home", "proxy", "eval"];
 
@@ -129,6 +137,7 @@ export interface AppProps {
   onOpenSession?: (sessionId: string) => void;
   onForkSession?: (sessionId: string) => void;
   onStopSession?: (session: Session) => void;
+  onDeleteSession?: (session: Session) => void;
   onRefreshSessions?: () => void;
   onSavePreferences?: (theme: ThemeId, iconStyle: IconStyle, graphicsMode: GraphicsMode) => void;
   onSubmitPrompt?: (prompt: string, sessionId?: string) => void;
@@ -213,6 +222,7 @@ export function App({
   onOpenSession,
   onForkSession,
   onStopSession,
+  onDeleteSession,
   onRefreshSessions,
   onSavePreferences,
   onSubmitPrompt,
@@ -245,6 +255,7 @@ export function App({
   const [modal, setModal] = useState<ModalKind>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
   const [clearDraftSignal, setClearDraftSignal] = useState(0);
   const [statusLog, setStatusLog] = useState<StatusLogState>(createStatusLog);
   const [homeFiltering, setHomeFiltering] = useState(false);
@@ -825,10 +836,15 @@ export function App({
         ] as Array<[string, string]>,
       };
     }
-    if (modal === "stop_confirm" || modal === "quit_confirm") {
+    if (modal === "stop_confirm" || modal === "delete_confirm" || modal === "quit_confirm") {
       return {
         dialogMode: true,
-        areaTitle: modal === "stop_confirm" ? "Stop instance" : "Unsaved draft",
+        areaTitle:
+          modal === "stop_confirm"
+            ? "Stop instance"
+            : modal === "delete_confirm"
+              ? "Delete instance"
+              : "Unsaved draft",
         areaEntries: [
           ["Ctrl+Enter", "Confirm"],
           ["Left/Right", "Move button focus"],
@@ -848,6 +864,7 @@ export function App({
           ["1 / 2 (in dock)", "Allow once / deny"],
           ["Enter", "Open instance"],
           ["n / p / s / F", "New / pin / stop / fork"],
+          ["d / Del", "Delete instance"],
           ["/  s:needs w:dir", "Search & filter"],
           ["Left / Right", "Switch page"],
         ] as Array<[string, string]>,
@@ -901,6 +918,7 @@ export function App({
     if (modal === "settings") return "Settings";
     if (modal === "messages") return "Messages";
     if (modal === "stop_confirm") return "Stop instance";
+    if (modal === "delete_confirm") return "Delete instance";
     if (modal === "quit_confirm") return "Confirm";
     if (route.page === "home") return homeFiltering ? "Search" : "Instances";
     if (route.page === "proxy") return proxyFiltering ? "Search" : "Proxy";
@@ -914,7 +932,7 @@ export function App({
     route.page === "home"
       ? `${sessions.length} instance${sessions.length === 1 ? "" : "s"}`
       : route.page === "agent"
-        ? activeTitle || "New instance"
+        ? activeTitle || route.sessionId || "New instance"
         : route.page === "proxy"
           ? `${traces.length} trace${traces.length === 1 ? "" : "s"}`
           : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"}`;
@@ -928,6 +946,8 @@ export function App({
           {/* Full-width 1-row top navigation header (clickable tabs/breadcrumb) */}
           <Box
             width={termWidth}
+            height={2}
+            flexShrink={0}
             paddingX={1}
             justifyContent="space-between"
             borderStyle="single"
@@ -946,7 +966,7 @@ export function App({
                   <Text color={th.readOnly}>{instLabel}</Text>
                   <Text color={th.muted}> › </Text>
                   <Text color={th.text} bold>
-                    {truncateText(activeTitle || route.sessionId || "New instance", Math.max(10, termWidth - 28))}
+                    {truncateText(activeTitle || route.sessionId || "New instance", Math.max(10, termWidth - 34))}
                   </Text>
                 </Text>
               ) : (
@@ -963,17 +983,22 @@ export function App({
                 </>
               )}
             </Box>
-            <Text color={health.status === "ok" ? th.success : th.error}>
-              ● {health.status}
-              {termWidth >= 60 ? <Text color={th.readOnly}>  •  v{health.version}</Text> : null}
-            </Text>
+            <Box flexShrink={0}>
+              <Text color={health.status === "ok" ? th.success : th.error}>
+                ● {health.status}
+                {termWidth >= 60 ? <Text color={th.readOnly}>  •  v{health.version}</Text> : null}
+              </Text>
+            </Box>
           </Box>
 
           {/* Centered responsive main page column OR centered modal overlay */}
           <Box
             flexGrow={1}
+            flexShrink={1}
             flexDirection="column"
             width={termWidth}
+            height={bodyHeight}
+            overflowY="hidden"
             justifyContent={modal !== null || helpOpen ? "center" : "flex-start"}
             alignItems="center"
           >
@@ -1068,6 +1093,37 @@ export function App({
                   setModal(null);
                 }}
               />
+            ) : modal === "delete_confirm" && deleteTarget ? (
+              <ConfirmDialog
+                title="Delete instance"
+                lines={[
+                  `Delete "${truncateText(deleteTarget.title || deleteTarget.last_prompt || deleteTarget.session_id, 48)}"?`,
+                  deleteTarget.status === "running" ||
+                  deleteTarget.status === "waiting_approval" ||
+                  deleteTarget.status === "queued"
+                    ? "Active and queued runs will be cancelled and all saved turns and artifacts will be permanently removed."
+                    : "All saved turns and artifacts will be permanently removed.",
+                ]}
+                actions={[
+                  { id: "delete", label: "Ctrl+Enter Delete", variant: "danger", isConfirm: true },
+                  { id: "cancel", label: "Esc Cancel", variant: "secondary", isCancel: true },
+                ]}
+                maxWidth={termWidth}
+                isActive={modal === "delete_confirm"}
+                onAction={(id) => {
+                  if (id === "delete") {
+                    if (lastAgentSessionId === deleteTarget.session_id) {
+                      setLastAgentSessionId(undefined);
+                    }
+                    onDeleteSession?.(deleteTarget);
+                    if (!onDeleteSession) {
+                      addMessage("reply", "info", `Deleted ${deleteTarget.session_id}`);
+                    }
+                  }
+                  setDeleteTarget(null);
+                  setModal(null);
+                }}
+              />
             ) : modal === "quit_confirm" ? (
               <ConfirmDialog
                 title="Unsaved draft"
@@ -1113,6 +1169,10 @@ export function App({
                   } else {
                     addMessage("reply", "info", "Instance is not running");
                   }
+                }}
+                onDeleteSession={(ses) => {
+                  setDeleteTarget(ses);
+                  setModal("delete_confirm");
                 }}
                 onQuickDecideApproval={handleQuickDecideApproval}
                 onStepPage={stepPage}

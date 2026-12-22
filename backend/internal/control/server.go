@@ -165,6 +165,32 @@ func (s *Server) ForkSession(w http.ResponseWriter, r *http.Request, sessionId s
 	writeJSON(w, http.StatusCreated, sessionToAPI(rec))
 }
 
+func (s *Server) DeleteSession(w http.ResponseWriter, r *http.Request, sessionId string) {
+	var err error
+	if s.cfg.Runtime != nil {
+		err = s.cfg.Runtime.DeleteSession(r.Context(), sessionId)
+	} else {
+		err = s.cfg.Store.DeleteSession(r.Context(), sessionId)
+		if err == nil {
+			s.cfg.Broker.Publish("session.deleted", "", sessionId, "", map[string]any{
+				"session_id": sessionId,
+			})
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, controlapi.DeleteSessionResponse{
+		SessionId: sessionId,
+		Deleted:   true,
+	})
+}
+
 func (s *Server) GetBudgets(w http.ResponseWriter, r *http.Request, params controlapi.GetBudgetsParams) {
 	sid := derefStr(params.SessionId)
 	if s.cfg.Gateway == nil {

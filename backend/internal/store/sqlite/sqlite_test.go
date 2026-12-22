@@ -311,6 +311,34 @@ func TestADKEventsArtifactsAndApprovalsAudit(t *testing.T) {
 	if _, err := db.GetSession(ctx, ses.SessionID); err != store.ErrNotFound {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
+	if err := db.DeleteSession(ctx, "ses_does_not_exist"); err != store.ErrNotFound {
+		t.Fatalf("expected ErrNotFound deleting missing session, got %v", err)
+	}
+
+	// Deleting a parent session detaches forked children instead of failing FK constraint.
+	parent, err := db.CreateSession(ctx, store.CreateSessionParams{
+		SessionID:     "ses_del_parent",
+		Title:         "Parent",
+		AgentName:     "aid",
+		WorkspaceRoot: "/tmp/ws",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession parent: %v", err)
+	}
+	child, err := db.ForkSession(ctx, parent.SessionID, "Child")
+	if err != nil {
+		t.Fatalf("ForkSession child: %v", err)
+	}
+	if err := db.DeleteSession(ctx, parent.SessionID); err != nil {
+		t.Fatalf("DeleteSession parent with child: %v", err)
+	}
+	gotChild, err := db.GetSession(ctx, child.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession child after parent delete: %v", err)
+	}
+	if gotChild.ParentID != nil && *gotChild.ParentID != "" {
+		t.Fatalf("expected detached child parent_id nil/empty, got %v", *gotChild.ParentID)
+	}
 }
 
 func TestForkMemoryAndBudgetLedger(t *testing.T) {

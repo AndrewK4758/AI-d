@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { EvalModelSummary, EvalRunDetail, EvalRunSummary } from "../client/uds-client.js";
 import { layoutColumns, type ColumnDef } from "./columns.js";
 import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
+import { wrapText } from "./textFormat.js";
 import { iconGlyph, progressBar, useIcons, useTheme } from "./theme.js";
 import { LoadStateBox, ScrollRail } from "./ui.js";
 
@@ -47,10 +48,10 @@ export function EvalRunner({
   const visibleRows = failingOnly ? summaryRows.filter((r) => r.passed < r.total) : summaryRows;
 
   const clampedIdx = visibleRows.length === 0 ? 0 : Math.min(selectedIdx, visibleRows.length - 1);
-  const maxRows = Math.max(3, viewportRows - (showDiffs ? 10 : 5));
+  const maxRows = Math.max(3, viewportRows - (showDiffs ? 11 : 6));
   const scrollTop = Math.max(0, Math.min(visibleRows.length - maxRows, clampedIdx - Math.floor(maxRows / 2)));
   const page = visibleRows.slice(scrollTop, scrollTop + maxRows);
-  const tableDataStartRow = bodyTopRow + 3;
+  const tableDataStartRow = bodyTopRow + 4;
 
   useEffect(() => {
     if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
@@ -140,6 +141,7 @@ export function EvalRunner({
           <Box flexDirection="row" width={innerWidth}>
             <Box flexDirection="column" flexGrow={1}>
               <Text color={th.readOnly}>{`  ${table.headerLine}`}</Text>
+              <Text color={th.border}>{`  ${"─".repeat(Math.max(1, table.headerLine.length))}`}</Text>
               {page.map((row, localIdx) => {
                 const selected = scrollTop + localIdx === clampedIdx;
                 const allPass = row.passed === row.total;
@@ -196,9 +198,20 @@ export function EvalRunner({
             <Text color={th.success}>All cases passed.</Text>
           ) : (
             failingResults.slice(0, 6).map((c, idx) => (
-              <Text key={`${c.model}-${c.cassette_name}-${idx}`} color={th.error}>
-                • [{c.model}] {c.cassette_name}: {c.diff || "failed"}
-              </Text>
+              <Box key={`${c.model}-${c.cassette_name}-${idx}`} flexDirection="column" marginTop={idx === 0 ? 0 : 1}>
+                <Text color={th.error} bold>
+                  ✗ [{c.model}] {c.cassette_name}
+                </Text>
+                <Box flexDirection="column" paddingLeft={2}>
+                  {wrapText(c.diff || "failed", Math.max(16, innerWidth - 8))
+                    .slice(0, 2)
+                    .map((ln, lIdx) => (
+                      <Text key={`fc-${idx}-${lIdx}`} color={th.subtext}>
+                        {ln}
+                      </Text>
+                    ))}
+                </Box>
+              </Box>
             ))
           )}
         </Box>

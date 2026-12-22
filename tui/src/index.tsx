@@ -9,6 +9,7 @@ import {
   decideApproval,
   defaultDBPath,
   defaultSocketPath,
+  deleteSession,
   ensureDaemon,
   forkSession,
   getBudgets,
@@ -321,6 +322,24 @@ function LiveShell({
           switch (ev.topic) {
             case "session.created":
             case "session.forked":
+              refreshSessions = true;
+              break;
+            case "session.deleted":
+              if (ev.session_id) {
+                const delId = ev.session_id;
+                setSessions((prev) => prev.filter((s) => s.session_id !== delId));
+                setApprovals((prev) => prev.filter((a) => a.session_id !== delId));
+                setSessionStates((prev) => {
+                  if (!(delId in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[delId];
+                  sessionStatesRef.current = next;
+                  return next;
+                });
+                if (routeRef.current.page === "agent" && routeRef.current.sessionId === delId) {
+                  setRoute({ page: "home" });
+                }
+              }
               refreshSessions = true;
               break;
             case "proxy.trace.done":
@@ -706,6 +725,31 @@ function LiveShell({
     [socketPath, refreshSessionsList, hydrateSession, emitStatus],
   );
 
+  const handleDeleteSession = useCallback(
+    (ses: Session) => {
+      const label = ses.title || ses.session_id;
+      deleteSession(socketPath, ses.session_id)
+        .then(() => {
+          setSessions((prev) => prev.filter((s) => s.session_id !== ses.session_id));
+          setApprovals((prev) => prev.filter((a) => a.session_id !== ses.session_id));
+          setSessionStates((prev) => {
+            if (!(ses.session_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[ses.session_id];
+            sessionStatesRef.current = next;
+            return next;
+          });
+          if (routeRef.current.page === "agent" && routeRef.current.sessionId === ses.session_id) {
+            setRoute({ page: "home" });
+          }
+          refreshSessionsList(true);
+          emitStatus(`Deleted ${label}`);
+        })
+        .catch((err) => emitStatus(`Delete failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, refreshSessionsList, emitStatus],
+  );
+
   const handleSteerRun = useCallback(
     (message: string, mode: "inject" | "interrupt", sessionId?: string) => {
       const key = sessionId ?? DRAFT_KEY;
@@ -926,6 +970,7 @@ function LiveShell({
       onOpenSession={hydrateSession}
       onForkSession={handleForkSession}
       onStopSession={handleStopSession}
+      onDeleteSession={handleDeleteSession}
       onRefreshSessions={() => refreshSessionsList(false)}
       onSavePreferences={handleSavePreferences}
       onSubmitPrompt={handleSubmitPrompt}

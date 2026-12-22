@@ -4,6 +4,7 @@ import type { ProxyTrace, ProxyTraceDetail } from "../client/uds-client.js";
 import { layoutColumns, type ColumnDef } from "./columns.js";
 import { filterAndRank } from "./listFilter.js";
 import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
+import { formatJsonPreview } from "./textFormat.js";
 import { deriveAppSchemes, iconGlyph, useIcons, useTheme } from "./theme.js";
 import { formatAge } from "./times.js";
 import { LoadStateBox, PaintedInput, ScrollRail } from "./ui.js";
@@ -95,10 +96,10 @@ export function ProxyInspector({
     }
   }, [selected?.trace_id, onSelectTrace]);
 
-  const maxRows = Math.max(3, viewportRows - (filterOpen ? 10 : 8));
+  const maxRows = Math.max(3, viewportRows - (filterOpen ? 11 : 9));
   const scrollTop = Math.max(0, Math.min(visibleTraces.length - maxRows, clampedIdx - Math.floor(maxRows / 2)));
   const page = visibleTraces.slice(scrollTop, scrollTop + maxRows);
-  const tableDataStartRow = bodyTopRow + 1 + (filterOpen ? 2 : 0) + 2;
+  const tableDataStartRow = bodyTopRow + 1 + (filterOpen ? 2 : 0) + 3;
 
   useEffect(() => {
     if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
@@ -281,6 +282,7 @@ export function ProxyInspector({
             <Box flexDirection="row" width={innerWidth}>
               <Box flexDirection="column" flexGrow={1}>
                 <Text color={th.readOnly}>{`  ${table.headerLine}`}</Text>
+                <Text color={th.border}>{`  ${"─".repeat(Math.max(1, table.headerLine.length))}`}</Text>
                 {page.map((tr, localIdx) => {
                   const active = scrollTop + localIdx === clampedIdx;
                   const cells = table.formatRowCells(tr);
@@ -350,8 +352,20 @@ export function ProxyInspector({
           </Text>
           {selectedDetail?.raw_tool_preview ? (
             <Box marginTop={1} flexDirection="column">
-              <Text color={th.warning}>RAW:      {selectedDetail.raw_tool_preview}</Text>
-              <Text color={th.success}>REPAIRED: {selectedDetail.repaired_tool_preview}</Text>
+              <Text color={th.warning} bold>RAW</Text>
+              <Box flexDirection="column" paddingLeft={2}>
+                {formatJsonPreview(selectedDetail.raw_tool_preview, Math.max(20, innerWidth - 6), 4).map((ln, idx) => (
+                  <Text key={`raw-${idx}`} color={th.warning}>{ln}</Text>
+                ))}
+              </Box>
+              <Box marginTop={1} flexDirection="column">
+                <Text color={th.success} bold>REPAIRED</Text>
+                <Box flexDirection="column" paddingLeft={2}>
+                  {formatJsonPreview(selectedDetail.repaired_tool_preview, Math.max(20, innerWidth - 6), 4).map((ln, idx) => (
+                    <Text key={`rep-${idx}`} color={th.success}>{ln}</Text>
+                  ))}
+                </Box>
+              </Box>
             </Box>
           ) : (
             <Text color={th.readOnly}>

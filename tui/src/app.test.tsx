@@ -25,6 +25,16 @@ import {
 } from "./views/kittyGraphics.js";
 import { filterAndRank } from "./views/listFilter.js";
 import { isMouseSequence, parseMouseEvents, stripMouseSequences } from "./views/mouse.js";
+import {
+  PROSE_MAX_MEASURE,
+  estimateMarkdownRows,
+  formatJsonPreview,
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  tokenizeCodeLine,
+  wrapInlineTokens,
+  wrapText,
+} from "./views/textFormat.js";
 import { getTheme } from "./views/theme.js";
 import { formatAge, formatAgo, formatLocalAt, formatRunning, formatTook } from "./views/times.js";
 
@@ -475,10 +485,10 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       await sleep(25);
       assert.match(latestUiFrame(), /Edit main config/);
 
-      // Double-click row 10 (data row 1 = ses_run) on Home
-      inst.stdin.write("\x1b[<0;14;10M");
+      // Double-click row 11 (data row 1 = ses_run, accounting for header underline) on Home
+      inst.stdin.write("\x1b[<0;14;11M");
       await sleep(20);
-      inst.stdin.write("\x1b[<0;14;10M");
+      inst.stdin.write("\x1b[<0;14;11M");
       await sleep(25);
       assert.deepEqual(opened, ["ses_run"]);
 
@@ -545,6 +555,326 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
         leadingSpaces >= 29 && leadingSpaces <= 31,
         `expected query box centered with ~30 leading spaces at 180 cols, got ${leadingSpaces}`,
       );
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("parses and wraps markdown, inline tokens, code lines, and JSON previews accurately", () => {
+    // Word wrap + hard-break oversized token
+    assert.deepEqual(wrapText("alpha beta gamma delta", 12), ["alpha beta", "gamma delta"]);
+    const broken = wrapText("supercalifragilistic", 8);
+    assert.deepEqual(broken, ["supercal", "ifragili", "stic"]);
+
+    // Rich Markdown blocks
+    const md = [
+      "# Heading One",
+      "## Heading Two",
+      "###### Heading Six",
+      "",
+      "First paragraph line one",
+      "First paragraph line two",
+      "",
+      "- outer bullet",
+      "  - nested bullet",
+      "1. first ordered",
+      "2. second ordered",
+      "- [x] completed task",
+      "- [ ] pending task",
+      "",
+      "> Quoted wisdom",
+      "",
+      "---",
+      "",
+      "| Name | Score | Align |",
+      "| :--- | ---: | :---: |",
+      "| alpha | 10 | ok |",
+      "",
+      "```ts",
+      "const x = 42;",
+      "```",
+      "",
+      "```go",
+      "func open() {",
+    ].join("\n");
+    const blocks = parseMarkdownBlocks(md);
+    assert.equal(blocks.filter((b) => b.kind === "heading").length, 3);
+    const para = blocks.find((b) => b.kind === "paragraph");
+    assert.ok(para && para.kind === "paragraph");
+    assert.deepEqual(para.lines, ["First paragraph line one", "First paragraph line two"]);
+    const lists = blocks.filter((b) => b.kind === "list");
+    assert.ok(lists.length >= 1);
+    const allItems = lists.flatMap((l) => (l.kind === "list" ? l.items : []));
+    assert.equal(allItems.find((it) => it.text === "nested bullet")?.indent, 1);
+    assert.equal(allItems.find((it) => it.text === "first ordered")?.ordered, true);
+    assert.equal(allItems.find((it) => it.text === "completed task")?.checked, true);
+    assert.equal(allItems.find((it) => it.text === "pending task")?.checked, false);
+    assert.ok(blocks.some((b) => b.kind === "blockquote"));
+    assert.ok(blocks.some((b) => b.kind === "hr"));
+    const table = blocks.find((b) => b.kind === "table");
+    assert.ok(table && table.kind === "table");
+    assert.deepEqual(table.alignments, ["left", "right", "center"]);
+    const codes = blocks.filter((b) => b.kind === "code");
+    assert.equal(codes.length, 2);
+    assert.equal(codes[0]?.kind === "code" && codes[0].unclosed, false);
+    assert.equal(codes[1]?.kind === "code" && codes[1].unclosed, true);
+
+    // Inline tokens: snake_case intact, word-bounded _italic_, streaming safety
+    const inline = parseInlineTokens(
+      "Use `foo_bar` and snake_case_name with **bold**, *em*, _word_, ***both***, ~~old~~, [Docs](https://example.com) and **unclosed",
+    );
+    assert.ok(inline.some((t) => t.kind === "code" && t.text === "foo_bar"));
+    assert.ok(inline.some((t) => t.kind === "text" && t.text.includes("snake_case_name")));
+    assert.ok(inline.some((t) => t.kind === "bold" && t.text === "bold"));
+    assert.ok(inline.some((t) => t.kind === "italic" && t.text === "em"));
+    assert.ok(inline.some((t) => t.kind === "italic" && t.text === "word"));
+    assert.ok(inline.some((t) => t.kind === "bold_italic" && t.text === "both"));
+    assert.ok(inline.some((t) => t.kind === "strike" && t.text === "old"));
+    assert.ok(inline.some((t) => t.kind === "link" && t.label === "Docs" && t.url === "https://example.com"));
+    assert.ok(inline.some((t) => t.kind === "text" && t.text.includes("**unclosed")));
+
+    // Code tokenizer
+    const tsTokens = tokenizeCodeLine('const count = 12; // note "ok"', "ts");
+    assert.ok(tsTokens.some((t) => t.kind === "keyword" && t.text === "const"));
+    assert.ok(tsTokens.some((t) => t.kind === "number" && t.text === "12"));
+    assert.ok(tsTokens.some((t) => t.kind === "comment"));
+    assert.equal(tokenizeCodeLine("+added", "diff")[0]?.kind, "diff_add");
+    assert.equal(tokenizeCodeLine("-removed", "diff")[0]?.kind, "diff_del");
+    assert.equal(tokenizeCodeLine("@@ -1 +1 @@", "diff")[0]?.kind, "diff_hunk");
+
+    // JSON preview
+    const preview = formatJsonPreview('{"a":1,"b":2,"c":3,"d":4}', 30, 4);
+    assert.equal(preview.length, 4);
+    assert.match(preview[3]!, /\+\d+ more line/);
+
+    // Row estimate grows for wrapping + code/table
+    assert.ok(estimateMarkdownRows(md, 60) > 15);
+    assert.ok(estimateMarkdownRows("word ".repeat(60), 40) >= 6);
+  });
+
+  it("renders rich formatted markdown cleanly with capped prose measure and toggleable thinking", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const longParagraph =
+      "This long prose sentence intentionally exceeds one hundred and twenty characters so we can verify comfortable reading measure stays capped inside wide terminals.";
+    const richTurns = [
+      {
+        id: "t_user",
+        role: "user" as const,
+        text: "Please inspect snake_case_var and format the summary cleanly.",
+      },
+      {
+        id: "t_asst",
+        role: "assistant" as const,
+        thinking: "Checking prose wrapping rules and table layout budgets carefully.",
+        text: [
+          "# Report Title",
+          "## Key Findings",
+          longParagraph,
+          "",
+          "- A longer bullet item explaining how readable wrapping prevents cramped walls of text across wide terminal viewports",
+          "1. Ordered step one",
+          "- [x] Done item",
+          "- [ ] Open item",
+          "",
+          "> Readability note with **bold** emphasis",
+          "",
+          "| Col | Value |",
+          "| :--- | ---: |",
+          "| snake_case_var | 42 |",
+          "",
+          "See [Docs](https://example.com) for details.",
+          "",
+          "```ts",
+          "const answer = 42;",
+          "const label = \"ready\";",
+          "return { answer, label };",
+          "```",
+        ].join("\n"),
+      },
+    ];
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        turns: richTurns,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 180, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 80, configurable: true });
+      tty.emit("resize");
+      await sleep(30);
+
+      const frame = stripAnsi(inst.lastFrame() ?? "");
+      assert.doesNotMatch(frame, /\*\*bold\*\*/);
+      assert.doesNotMatch(frame, /\| :--- \|/);
+      assert.match(frame, /✓ Done item/);
+      assert.match(frame, /○ Open item/);
+      assert.match(frame, /1 │ const answer = 42;/);
+      assert.match(frame, /─┼─/);
+      assert.match(frame, /snake_case_var/);
+      assert.match(frame, /Docs \(https:\/\/example\.com\)/);
+
+      // Verify long prose line is wrapped to <= PROSE_MAX_MEASURE (84) chars
+      const proseLine = frame.split("\n").find((l) => l.includes("This long prose sentence"));
+      assert.ok(proseLine, "expected wrapped prose line in rendered frame");
+      const trimmedProse = proseLine.trim();
+      assert.ok(
+        trimmedProse.length <= PROSE_MAX_MEASURE,
+        `expected prose line <= ${PROSE_MAX_MEASURE} chars, got ${trimmedProse.length}: ${trimmedProse}`,
+      );
+
+      // Historical thinking hidden by default, revealed on Ctrl+T
+      assert.doesNotMatch(frame, /Checking prose wrapping rules/);
+      inst.stdin.write("\x14");
+      await sleep(25);
+      const afterToggle = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(afterToggle, /Checking prose wrapping rules/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("wraps inline tokens strictly within max width while preserving styles", () => {
+    const tokens = parseInlineTokens(
+      "Inspect `backend/internal/gateway/gateway.go` with **very important details** and [Reference](https://example.com/docs) superlongidentifierwithoutanyspacesatall",
+    );
+    const lines = wrapInlineTokens(tokens, 28);
+    assert.ok(lines.length >= 4);
+    for (const ln of lines) {
+      const visible = ln
+        .map((t) => (t.kind === "link" ? (t.label === t.url ? t.label : `${t.label} (${t.url})`) : t.text))
+        .join("");
+      assert.ok(visible.length <= 28, `line exceeded 28 chars (${visible.length}): ${visible}`);
+      assert.equal(visible, visible.trim());
+    }
+    const flatKinds = new Set(lines.flatMap((ln) => ln.map((t) => t.kind)));
+    assert.ok(flatKinds.has("code"));
+    assert.ok(flatKinds.has("bold"));
+    assert.ok(flatKinds.has("link"));
+  });
+
+  it("keeps composer box and top nav intact on tight 96x24 viewport with long markdown response and scrolls via PgUp/PgDn", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const longReply = [
+      "I have explored the codebase and analyzed the core logic in `backend/internal/gateway/gateway.go` across the proxy and runtime layers.",
+      "",
+      "### 1. Tooling & Workspace Security (`backend/internal/runtime/tools/tools.go`)",
+      "- **Symlink Handling:** The `ResolveWorkspacePath` function uses `filepath.EvalSymlinks` to find the root, but subsequent traversal checks rely on `filepath.Clean`. If a symlink *inside* points *outside*, access could leak.",
+      "- **Improvement:** Implement a strict prefix check after final path resolution to ensure the resolved absolute target file starts inside the workspace root directory.",
+      "",
+      "**2. Gateway Performance & Reliability (`backend/internal/gateway/gateway.go`)**",
+      "- **Token Counting Logic:** OpenAI dialect usage extraction unmarshals raw JSON responses. If an upstream LLM returns malformed JSON or unexpected structure, usage tracking drops silently.",
+      "- **Improvement:** Add a dedicated Usage Extractor interface handling streaming and non-streaming formats cleanly without duplicating parsing logic across dialects.",
+      "- **Buffer Handling:** Multiple places use `bytes.Buffer` or `strings.Builder` for accumulating responses, creating high memory spikes on very long outputs.",
+      "- **Streaming Design:** Pipe chunks directly to the client and store rather than buffering full replies in memory.",
+      "",
+      "### 3. Error Handling Consistency",
+      "- **Proxy Errors:** Replace raw string error types in `writeProxyError` with a strongly typed `ErrorCode` enum for deterministic handling by the TUI.",
+      "- **Audit Logging:** Ensure every rejected request logs the typed code alongside trace metadata.",
+      "",
+      "Would you like me to start by hardening `ResolveWorkspacePath` against symlink escapes?",
+    ].join("\n");
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        turns: [{ id: "t_long", role: "assistant", text: longReply }],
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 96, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 24, configurable: true });
+      tty.emit("resize");
+      await sleep(30);
+
+      const frame = stripAnsi(inst.lastFrame() ?? "");
+      const rows = frame.split("\n");
+      assert.equal(rows.length, 24, `expected exactly 24 rows, got ${rows.length}`);
+      assert.match(rows[0]!, /AI-d/);
+      assert.match(rows[1]!, /^─+$/);
+
+      // Composer box MUST stay intact as 3 separate lines (top border, input, bottom border)
+      const topBorderIdx = rows.findIndex((r) => /^\s*╭─+╮\s*$/.test(r));
+      const botBorderIdx = rows.findIndex((r) => /^\s*╰─+╯\s*$/.test(r));
+      assert.ok(topBorderIdx > 0, `expected intact composer top border, got frame:\n${frame}`);
+      assert.equal(botBorderIdx, topBorderIdx + 2, `expected composer box height 3, got top=${topBorderIdx} bot=${botBorderIdx}`);
+      assert.match(rows[topBorderIdx + 1]!, /^.*│ ❯ Ask AI-d.*│\s*$/);
+
+      // Blank row separates multi-line bullet items (bottom of reply shows Error Handling bullets)
+      assert.match(frame, /Audit Logging:/);
+      const errIdx = rows.findIndex((r) => r.includes("Audit Logging:"));
+      assert.ok(
+        errIdx > 2 && rows[errIdx - 1]!.replace(/[│█]/g, "").trim() === "",
+        `expected blank spacer row before bullet item, saw:\n${rows.slice(Math.max(0, errIdx - 3), errIdx + 2).join("\n")}`,
+      );
+
+      // Scroll up via PgUp to reveal section 1 heading with zero raw backticks
+      inst.stdin.write("\x1b[5~");
+      await sleep(25);
+      inst.stdin.write("\x1b[5~");
+      await sleep(25);
+      const scrolledUp = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(scrolledUp, /1\. Tooling & Workspace Security/);
+      assert.doesNotMatch(scrolledUp, /`backend\/internal\/runtime\/tools\/tools\.go`/);
+      assert.match(scrolledUp, /backend\/internal\/runtime\/tools\/tools\.go/);
+
+      // Scroll back down via PgDn
+      inst.stdin.write("\x1b[6~");
+      await sleep(20);
+      inst.stdin.write("\x1b[6~");
+      await sleep(25);
+      const scrolledDown = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(scrolledDown, /hardening ResolveWorkspacePath/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("requires Ctrl+Enter confirmation before deleting a session from InstancesHome", async () => {
+    const deleted: string[] = [];
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        socketPath: sampleHealth.control_socket,
+        onDeleteSession: (ses) => deleted.push(ses.session_id),
+      }),
+    );
+    try {
+      await sleep(20);
+      // d opens confirm dialog; Enter must NOT confirm
+      inst.stdin.write("d");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Delete instance/);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.deepEqual(deleted, []);
+
+      // Esc cancels without deleting
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /Delete instance/);
+      assert.deepEqual(deleted, []);
+
+      // d then Ctrl+Enter confirms deletion of the selected (top-ranked) session
+      inst.stdin.write("d");
+      await sleep(20);
+      inst.stdin.write("\x1b[13;5u");
+      await sleep(25);
+      assert.equal(deleted.length, 1);
+      assert.equal(deleted[0], "ses_apr");
     } finally {
       inst.unmount();
     }

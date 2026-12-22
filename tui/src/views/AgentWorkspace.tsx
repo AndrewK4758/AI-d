@@ -9,9 +9,11 @@ import type {
   StepItem,
 } from "../client/uds-client.js";
 import { isCtrlEnterKey, isNewlineKey, useRawSpecialKeys } from "./keys.js";
-import { MarkdownText } from "./MarkdownText.js";
+import { renderMarkdownLines } from "./MarkdownText.js";
 import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
+import { formatJsonPreview, proseMeasure, wrapText } from "./textFormat.js";
 import {
+  Divider,
   deriveAppSchemes,
   formatCtx,
   iconGlyph,
@@ -21,7 +23,14 @@ import {
   useTheme,
 } from "./theme.js";
 import { formatRunning } from "./times.js";
-import { AlertBlock, AppButton, InlineSpinner, PaintedInput, ScrollRail } from "./ui.js";
+import {
+  AlertBlock,
+  AppButton,
+  InlineSpinner,
+  PaintedInput,
+  ScrollRail,
+  countPaintedInputLines,
+} from "./ui.js";
 
 export type PolicyProfile = "default-strict" | "auto-edit" | "plan-readonly";
 export type ComposerSendMode = "queue" | "steer" | "interrupt";
@@ -192,8 +201,7 @@ function buildDisplayEntries(turns: TurnItem[], expanded: boolean): DisplayEntry
   while (i < turns.length) {
     const item = turns[i]!;
     if (item.role !== "tool") {
-      const lines = item.text ? item.text.split("\n").length : 1;
-      out.push({ key: item.id, kind: item.role, item, estimatedRows: lines + 2 });
+      out.push({ key: item.id, kind: item.role, item, estimatedRows: 1 });
       i++;
       continue;
     }
@@ -322,6 +330,7 @@ export function AgentWorkspace({
   const [historyIdx, setHistoryIdx] = useState(-1);
   const savedDraftRef = useRef("");
   const [scrollOffset, setScrollOffset] = useState(0);
+  const scrollMetaRef = useRef({ maxScroll: 0, pageStep: 6 });
   const [nowMs, setNowMs] = useState(() => Date.now());
   const localRunStartRef = useRef<number>(Date.now());
   const lastClearSignalRef = useRef(clearDraftSignal);
@@ -381,27 +390,24 @@ export function AgentWorkspace({
     });
   }, [typing, pendingApproval, slashCompleting, draft.length, onComposerStateChange]);
 
-  const displayEntries = useMemo(() => buildDisplayEntries(turns, toolVerbose), [turns, toolVerbose]);
-
-  useEffect(() => {
-    if (scrollOffset > 0 && scrollOffset >= displayEntries.length) {
-      setScrollOffset(Math.max(0, displayEntries.length - 1));
-    }
-  }, [displayEntries.length, scrollOffset]);
+  const displayEntries = useMemo(
+    () => buildDisplayEntries(turns, toolVerbose),
+    [turns, toolVerbose],
+  );
 
   // Mouse wheel scrolling + click-to-focus composer
   useEffect(() => {
     if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
     lastMouseSeqRef.current = mouseEvent.seq;
     const ev = mouseEvent.event;
-    if (ev.kind === "wheel_up" && displayEntries.length > 0) {
-      setScrollOffset((o) => Math.min(Math.max(0, displayEntries.length - 1), o + 3));
+    if (ev.kind === "wheel_up") {
+      setScrollOffset((o) => Math.min(scrollMetaRef.current.maxScroll, o + 3));
     } else if (ev.kind === "wheel_down") {
       setScrollOffset((o) => Math.max(0, o - 3));
     } else if (ev.kind === "press" && ev.button === "left" && !pendingApproval && !typing) {
       setTyping(true);
     }
-  }, [isActive, mouseEvent, displayEntries.length, pendingApproval, typing]);
+  }, [isActive, mouseEvent, pendingApproval, typing]);
 
   const modelMeta = useMemo(() => models.find((m) => m.id === activeModel), [models, activeModel]);
   const modelCtx = formatCtx(modelMeta?.contextWindow);
@@ -504,12 +510,18 @@ export function AgentWorkspace({
         onCyclePolicyProfile();
         return;
       }
-      if ((key.pageUp || (key.upArrow && key.shift)) && displayEntries.length > 0) {
-        setScrollOffset((o) => Math.min(Math.max(0, displayEntries.length - 1), o + (key.shift ? 2 : 4)));
+      if (key.pageUp || (key.upArrow && key.shift)) {
+        const step = key.shift
+          ? Math.max(1, Math.floor(scrollMetaRef.current.pageStep / 2))
+          : scrollMetaRef.current.pageStep;
+        setScrollOffset((o) => Math.min(scrollMetaRef.current.maxScroll, o + step));
         return;
       }
       if (key.pageDown || (key.downArrow && key.shift)) {
-        setScrollOffset((o) => Math.max(0, o - (key.shift ? 2 : 4)));
+        const step = key.shift
+          ? Math.max(1, Math.floor(scrollMetaRef.current.pageStep / 2))
+          : scrollMetaRef.current.pageStep;
+        setScrollOffset((o) => Math.max(0, o - step));
         return;
       }
 
@@ -690,32 +702,14 @@ export function AgentWorkspace({
     else if (line.startsWith("+")) color = appSchemes.diffAdded;
     else if (line.startsWith("-")) color = appSchemes.diffRemoved;
     else if (line.startsWith("@@")) color = appSchemes.diffHunk;
+    const maxDiffW = Math.max(20, innerWidth - 10);
+    const clipped = line.length > maxDiffW ? `${line.slice(0, maxDiffW - 1)}…` : line;
     return (
       <Text key={`diff-${idx}`} color={color}>
-        {line}
+        {clipped}
       </Text>
     );
   };
-
-  const endIdx = Math.max(0, displayEntries.length - scrollOffset);
-  const visibleEntries: DisplayEntry[] = [];
-  let usedRows = 0;
-  const chromeRows =
-    5 +
-    (activeThinking || activeText || activeStatus === "running" ? 4 : 0) +
-    (pendingApproval ? 9 : 0) +
-    (steps.length > 0 ? Math.min(steps.length + 2, 7) : 0) +
-    (queuedRuns.length > 0 || steers.length > 0 ? 4 : 0);
-  const maxTurnRows = Math.max(3, viewportRows - chromeRows);
-  for (let i = endIdx - 1; i >= 0; i--) {
-    const ent = displayEntries[i];
-    if (!ent) continue;
-    if (visibleEntries.length > 0 && usedRows + ent.estimatedRows > maxTurnRows) {
-      break;
-    }
-    visibleEntries.unshift(ent);
-    usedRows += ent.estimatedRows;
-  }
 
   const profileLabel =
     policyProfile === "plan-readonly"
@@ -739,33 +733,246 @@ export function AgentWorkspace({
   const shownDiffLines = showFullDiff ? diffLines : diffLines.slice(0, 6);
   const doneSteps = steps.filter((s) => s.status === "done").length;
   const displayTitle = sessionTitle || sessionId || "New instance";
-  const hasScrollbar = displayEntries.length > visibleEntries.length;
+  const approvalArgsLines = pendingApproval
+    ? formatJsonPreview(pendingApproval.args_summary, Math.max(20, innerWidth - 10), 5)
+    : [];
   const runElapsedMs = Math.max(0, nowMs - (activeStartedAtMs > 0 ? activeStartedAtMs : localRunStartRef.current));
   const composerPrefix = activeStatus === "running" ? `[${sendMode.toUpperCase()}] ❯ ` : "❯ ";
+  const composerMaxW = Math.max(16, innerWidth - 4);
+  const composerContentLines =
+    typing && !pendingApproval
+      ? countPaintedInputLines(draft, composerPrefix.length, composerMaxW, 6)
+      : 1;
+  const composerBoxHeight = Math.max(3, composerContentLines + 2);
+
+  // Exact row budgets for locked non-transcript chrome
+  const showSpinner = activeStatus === "running" && !pendingApproval;
+  const stepsRows = steps.length > 0 ? Math.min(steps.length, 8) + 4 : 0;
+  const approvalDiffRows =
+    shownDiffLines.length > 0
+      ? shownDiffLines.length + 2 + (!showFullDiff && diffLines.length > shownDiffLines.length ? 1 : 0)
+      : 0;
+  const approvalRows = pendingApproval
+    ? 1 + 4 + 2 + approvalArgsLines.length + approvalDiffRows + 2 + (approvalAlert ? 2 : 0)
+    : 0;
+  const queueSteerRows =
+    steers.length > 0 || queuedRuns.length > 0
+      ? 1 + Math.min(3, steers.length) + (queuedRuns.length > 0 ? 1 + Math.min(3, queuedRuns.length) : 0)
+      : 0;
+  const slashRows = slashCompleting ? 1 + 2 + Math.min(6, slashMatches.length) : 0;
+  const spinnerRows = showSpinner ? 1 : 0;
+  const fixedChromeRows =
+    2 + // metadata strip + Divider
+    1 + // transcript top margin
+    stepsRows +
+    approvalRows +
+    queueSteerRows +
+    slashRows +
+    spinnerRows +
+    composerBoxHeight;
+  const availableTranscriptRows = Math.max(2, viewportRows - fixedChromeRows);
+
+  // Build exact 1-row virtualized transcript lines (zero Flexbox collapse/overlap)
+  const buildTranscriptRows = (withScrollbar: boolean): React.ReactElement[] => {
+    const transcriptW = Math.max(24, innerWidth - (withScrollbar ? 2 : 0));
+    const proseW = proseMeasure(transcriptW);
+    const thoughtWrapW = Math.max(16, proseW - 2);
+    const mdW = Math.max(24, transcriptW - 2);
+    const rows: React.ReactElement[] = [];
+
+    for (let idx = 0; idx < displayEntries.length; idx++) {
+      const ent = displayEntries[idx]!;
+      const nextEnt = displayEntries[idx + 1];
+      const toolGap = nextEnt?.kind === "assistant" || nextEnt?.kind === "user";
+
+      if (ent.kind === "user" && ent.item) {
+        const userLines = wrapText(ent.item.text, Math.max(12, proseW - 4));
+        for (let uIdx = 0; uIdx < userLines.length; uIdx++) {
+          rows.push(
+            <Text key={`u-${ent.key}-${uIdx}`}>
+              <Text color={th.gold}>{"│ "}</Text>
+              {uIdx === 0 ? (
+                <Text bold color={th.gold}>{"❯ "}</Text>
+              ) : (
+                <Text color={th.muted}>{"  "}</Text>
+              )}
+              <Text color={th.text}>{userLines[uIdx] || " "}</Text>
+            </Text>,
+          );
+        }
+        rows.push(<Text key={`usp-${ent.key}`}> </Text>);
+        continue;
+      }
+
+      if (ent.kind === "tool_folded") {
+        rows.push(
+          <Text key={`tf-${ent.key}`} color={th.muted}>
+            {"  ▸ "}
+            {truncateText(ent.label ?? "", Math.max(16, transcriptW - 14))}
+            {ent.extraCount && ent.extraCount > 0 ? ` (+${ent.extraCount})` : ""}
+          </Text>,
+        );
+        if (toolGap) rows.push(<Text key={`tfsp-${ent.key}`}> </Text>);
+        continue;
+      }
+
+      if (ent.kind === "tool_failed") {
+        rows.push(
+          <Text key={`te-${ent.key}`} color={th.error}>
+            {"  ▸ "}
+            {truncateText(ent.label ?? "", Math.max(16, transcriptW - 10))}
+          </Text>,
+        );
+        if (toolGap) rows.push(<Text key={`tesp-${ent.key}`}> </Text>);
+        continue;
+      }
+
+      if (ent.kind === "tool_single" && ent.item) {
+        const isRes = ent.item.text.includes(" -> ");
+        rows.push(
+          <Text key={`ts-${ent.key}`} color={isRes ? th.readOnly : th.success}>
+            {isRes ? "    ⎿ " : "  ▸ "}
+            <Text color={ent.item.text.includes(" -> error:") ? th.error : th.subtext}>
+              {truncateText(ent.item.text, Math.max(16, transcriptW - 10))}
+            </Text>
+          </Text>,
+        );
+        if (toolGap) rows.push(<Text key={`tssp-${ent.key}`}> </Text>);
+        continue;
+      }
+
+      // Assistant turn
+      if (showThinking && ent.item?.thinking) {
+        rows.push(
+          <Text key={`thh-${ent.key}`} color={th.violet}>
+            {`▎ Thought (${ent.item.thinking.length} chars) ▾`}
+          </Text>,
+        );
+        const tLines = wrapText(ent.item.thinking, thoughtWrapW).slice(0, 8);
+        for (let lIdx = 0; lIdx < tLines.length; lIdx++) {
+          rows.push(
+            <Text key={`thl-${ent.key}-${lIdx}`}>
+              <Text color={th.violet}>{"│ "}</Text>
+              <Text italic color={th.subtext}>
+                {tLines[lIdx] || " "}
+              </Text>
+            </Text>,
+          );
+        }
+        rows.push(<Text key={`thsp-${ent.key}`}> </Text>);
+      }
+      rows.push(
+        <Text key={`ah-${ent.key}`} color={th.teal} bold>
+          {iconGlyph("brand", icons)}AI-d
+        </Text>,
+      );
+      const mdLines = renderMarkdownLines(
+        ent.item?.text ?? "",
+        mdW,
+        th,
+        undefined,
+        false,
+        `a-${ent.key}`,
+      );
+      for (let mIdx = 0; mIdx < mdLines.length; mIdx++) {
+        rows.push(
+          <Text key={`al-${ent.key}-${mIdx}`}>
+            {"  "}
+            {mdLines[mIdx]}
+          </Text>,
+        );
+      }
+      rows.push(<Text key={`asp-${ent.key}`}> </Text>);
+    }
+
+    if (activeThinking) {
+      rows.push(
+        <Text key="act-th-h" color={th.violet}>
+          {`▎ Thought (${activeThinking.length} chars) ${showThinking ? "▾" : "▸"}`}
+        </Text>,
+      );
+      if (showThinking) {
+        const tLines = wrapText(activeThinking, thoughtWrapW);
+        for (let lIdx = 0; lIdx < tLines.length; lIdx++) {
+          rows.push(
+            <Text key={`act-th-${lIdx}`}>
+              <Text color={th.violet}>{"│ "}</Text>
+              <Text italic color={th.subtext}>
+                {tLines[lIdx] || " "}
+              </Text>
+            </Text>,
+          );
+        }
+      }
+      if (activeText) rows.push(<Text key="act-th-sp"> </Text>);
+    }
+
+    if (activeText) {
+      rows.push(
+        <Text key="act-h" color={th.teal} bold>
+          {iconGlyph("brand", icons)}AI-d
+        </Text>,
+      );
+      const mdLines = renderMarkdownLines(activeText, mdW, th, undefined, false, "act");
+      for (let mIdx = 0; mIdx < mdLines.length; mIdx++) {
+        rows.push(
+          <Text key={`act-l-${mIdx}`}>
+            {"  "}
+            {mdLines[mIdx]}
+          </Text>,
+        );
+      }
+    }
+
+    return rows;
+  };
+
+  let transcriptRows = buildTranscriptRows(false);
+  const hasScrollbar = transcriptRows.length > availableTranscriptRows;
+  if (hasScrollbar) {
+    transcriptRows = buildTranscriptRows(true);
+  }
+  const maxScroll = Math.max(0, transcriptRows.length - availableTranscriptRows);
+  scrollMetaRef.current = { maxScroll, pageStep: availableTranscriptRows };
+  const clampedScroll = Math.max(0, Math.min(scrollOffset, maxScroll));
+  const endRow = Math.max(0, transcriptRows.length - clampedScroll);
+  const startRow = Math.max(0, endRow - availableTranscriptRows);
+  const visibleRows = transcriptRows.slice(startRow, endRow);
 
   return (
-    <Box flexDirection="column" width={innerWidth} flexGrow={1}>
-      {/* Compact metadata strip */}
-      <Box justifyContent="space-between" width={innerWidth}>
-        <Box gap={1} flexShrink={1}>
-          <Text bold color={th.text}>
-            {truncateText(displayTitle, Math.max(12, Math.floor(innerWidth * 0.45)))}
-          </Text>
-          <Text color={th.readOnly}>
-            {truncateText(`${activeModel || "default"}${modelCtx ? ` (${modelCtx})` : ""}`, Math.max(8, Math.floor(innerWidth * 0.25)))}
-          </Text>
+    <Box flexDirection="column" width={innerWidth} height={viewportRows} flexGrow={1}>
+      {/* Locked 2-row metadata strip + divider */}
+      <Box flexDirection="column" flexShrink={0} height={2} width={innerWidth}>
+        <Box justifyContent="space-between" width={innerWidth}>
+          <Box gap={1} flexShrink={1}>
+            <Text bold color={th.text}>
+              {truncateText(displayTitle, Math.max(12, Math.floor(innerWidth * 0.45)))}
+            </Text>
+            <Text color={th.readOnly}>
+              {truncateText(`${activeModel || "default"}${modelCtx ? ` (${modelCtx})` : ""}`, Math.max(8, Math.floor(innerWidth * 0.25)))}
+            </Text>
+          </Box>
+          <Box gap={2} flexShrink={0}>
+            <Text color={profileColor}>{profileLabel}</Text>
+            {compactedCount > 0 && innerWidth >= 68 && <Text color={th.violet}>compacted {compactedCount}</Text>}
+            {budgetSummary && innerWidth >= 78 ? <Text color={th.success}>{budgetSummary}</Text> : null}
+          </Box>
         </Box>
-        <Box gap={2} flexShrink={0}>
-          <Text color={profileColor}>{profileLabel}</Text>
-          {compactedCount > 0 && innerWidth >= 68 && <Text color={th.violet}>compacted {compactedCount}</Text>}
-          {budgetSummary && innerWidth >= 78 ? <Text color={th.success}>{budgetSummary}</Text> : null}
-        </Box>
+        <Divider width={innerWidth} />
       </Box>
 
-      {/* Scrollable transcript / empty area grows so composer anchors cleanly at the bottom */}
-      <Box flexDirection="column" flexGrow={1} width={innerWidth}>
+      {/* Scrollable 1-row virtualized transcript area (strictly bounded height, never shrinks composer) */}
+      <Box
+        marginTop={1}
+        flexDirection="column"
+        flexGrow={1}
+        flexShrink={1}
+        height={availableTranscriptRows}
+        overflowY="hidden"
+        width={innerWidth}
+      >
         {isEmpty && (
-          <Box marginTop={1} flexDirection="column" paddingX={1}>
+          <Box flexDirection="column" paddingX={1}>
             <Text color={th.subtext}>
               Ready on <Text color={th.gold} bold>{activeModel || "default (config route)"}</Text>
               {modelCtx ? <Text color={th.readOnly}> ({modelCtx} ctx)</Text> : null}
@@ -775,111 +982,37 @@ export function AgentWorkspace({
               {workspaceRoot && innerWidth >= 56 ? `  •  ${truncateText(workspaceRoot, Math.max(12, innerWidth - 36))}` : ""}
               {`  •  ${sessions.length} instance${sessions.length === 1 ? "" : "s"}`}
             </Text>
+            <Box marginTop={1}>
+              <Text color={th.muted}>Shift+Tab mode  •  / commands  •  ? shortcuts</Text>
+            </Box>
           </Box>
         )}
 
-        {displayEntries.length > 0 && (
-          <Box marginTop={1} flexDirection="row" width={innerWidth}>
-            <Box flexDirection="column" flexGrow={1} paddingRight={hasScrollbar ? 1 : 0}>
-              {visibleEntries.map((ent) => {
-                if (ent.kind === "user" && ent.item) {
-                  return (
-                    <Box key={ent.key} marginBottom={1}>
-                      <Text color={th.text}>
-                        <Text bold color={th.gold}>❯ </Text>
-                        {ent.item.text}
-                      </Text>
-                    </Box>
-                  );
-                }
-                if (ent.kind === "tool_folded") {
-                  return (
-                    <Box key={ent.key}>
-                      <Text color={th.muted}>
-                        ▸ {truncateText(ent.label ?? "", Math.max(16, innerWidth - 12))}
-                        {ent.extraCount && ent.extraCount > 0 ? ` (+${ent.extraCount})` : ""}
-                      </Text>
-                    </Box>
-                  );
-                }
-                if (ent.kind === "tool_failed") {
-                  return (
-                    <Box key={ent.key}>
-                      <Text color={th.error}>
-                        ▸ {truncateText(ent.label ?? "", Math.max(16, innerWidth - 8))}
-                      </Text>
-                    </Box>
-                  );
-                }
-                if (ent.kind === "tool_single" && ent.item) {
-                  const isRes = ent.item.text.includes(" -> ");
-                  return (
-                    <Box key={ent.key}>
-                      <Text color={isRes ? th.readOnly : th.success}>
-                        {isRes ? "  ⎿ " : "▸ "}
-                        <Text color={ent.item.text.includes(" -> error:") ? th.error : th.subtext}>
-                          {truncateText(ent.item.text, Math.max(16, innerWidth - 8))}
-                        </Text>
-                      </Text>
-                    </Box>
-                  );
-                }
-                return (
-                  <Box key={ent.key} flexDirection="column" marginBottom={1}>
-                    <Text color={th.teal} bold>
-                      {iconGlyph("brand", icons)}AI-d
-                    </Text>
-                    <Box paddingLeft={2} flexDirection="column">
-                      <MarkdownText text={ent.item?.text ?? ""} />
-                    </Box>
-                  </Box>
-                );
-              })}
+        {transcriptRows.length > 0 && (
+          <Box flexDirection="row" width={innerWidth} height={availableTranscriptRows}>
+            <Box flexDirection="column" flexGrow={1} flexShrink={1} paddingRight={hasScrollbar ? 1 : 0}>
+              {visibleRows}
             </Box>
             <ScrollRail
-              totalRows={displayEntries.length}
-              viewportRows={visibleEntries.length}
-              scrollTop={Math.max(0, endIdx - visibleEntries.length)}
+              totalRows={transcriptRows.length}
+              viewportRows={availableTranscriptRows}
+              scrollTop={startRow}
             />
           </Box>
         )}
+      </Box>
 
-        {(activeThinking || activeText) && (
-          <Box marginTop={1} flexDirection="column">
-            {activeThinking && (
-              <Box flexDirection="column" marginBottom={activeText ? 1 : 0}>
-                <Text color={th.violet}>
-                  ▎ Thought ({activeThinking.length} chars) {showThinking ? "▾" : "▸"}
-                </Text>
-                {showThinking && (
-                  <Box paddingLeft={2} flexDirection="column">
-                    <Text color={th.subtext}>{activeThinking}</Text>
-                  </Box>
-                )}
-              </Box>
-            )}
-            {activeText && (
-              <Box flexDirection="column">
-                <Text color={th.teal} bold>
-                  {iconGlyph("brand", icons)}AI-d
-                </Text>
-                <Box paddingLeft={2} flexDirection="column">
-                  <MarkdownText text={activeText} />
-                </Box>
-              </Box>
-            )}
-          </Box>
-        )}
-
-        {steps.length > 0 && (
-          <Box
-            marginTop={1}
-            flexDirection="column"
-            borderStyle="round"
-            borderColor={th.border}
-            paddingX={1}
-            width={innerWidth}
-          >
+      {/* Locked non-transcript widgets */}
+      {steps.length > 0 && (
+        <Box
+          marginTop={1}
+          flexShrink={0}
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={th.border}
+          paddingX={1}
+          width={innerWidth}
+        >
             <Text bold color={th.gold}>
               Steps {doneSteps}/{steps.length}{" "}
               <Text color={th.success}>{progressBar(doneSteps, steps.length, 8)}</Text>
@@ -916,6 +1049,7 @@ export function AgentWorkspace({
         {pendingApproval && (
           <Box
             marginTop={1}
+            flexShrink={0}
             flexDirection="column"
             borderStyle="round"
             borderColor={th.warning}
@@ -932,9 +1066,13 @@ export function AgentWorkspace({
             <Text color={th.text}>
               Tool: <Text bold color={th.info}>{pendingApproval.tool_name}</Text>
             </Text>
-            <Text color={th.subtext}>
-              {truncateText(pendingApproval.args_summary, Math.max(18, innerWidth - 8))}
-            </Text>
+            <Box flexDirection="column" paddingLeft={2}>
+              {approvalArgsLines.map((ln, idx) => (
+                <Text key={`arg-${idx}`} color={th.subtext}>
+                  {ln}
+                </Text>
+              ))}
+            </Box>
             {shownDiffLines.length > 0 && (
               <Box
                 marginTop={1}
@@ -959,7 +1097,7 @@ export function AgentWorkspace({
         )}
 
         {(steers.length > 0 || queuedRuns.length > 0) && (
-          <Box marginTop={1} flexDirection="column" paddingX={1}>
+          <Box marginTop={1} flexShrink={0} flexDirection="column" paddingX={1}>
             {steers.slice(-3).map((sr) => (
               <Text key={sr.steer_id} color={sr.applied ? th.success : th.gold}>
                 ↪ Steer [{sr.mode}]: "{truncateText(sr.message, Math.max(16, innerWidth - 36))}"{" "}
@@ -983,6 +1121,7 @@ export function AgentWorkspace({
         {slashCompleting && (
           <Box
             marginTop={1}
+            flexShrink={0}
             flexDirection="column"
             borderStyle="single"
             borderColor={th.border}
@@ -1000,11 +1139,10 @@ export function AgentWorkspace({
             ))}
           </Box>
         )}
-      </Box>
 
       {/* Work-you-started row while active run is executing */}
-      {activeStatus === "running" && !pendingApproval && (
-        <Box marginTop={1} paddingX={1}>
+      {showSpinner && (
+        <Box flexShrink={0} height={1} paddingX={1}>
           <InlineSpinner
             label={`${activeThinking && !activeText ? "Thinking…" : "Working…"} ${formatRunning(runElapsedMs)}  •  Esc stop`}
             color={th.readOnly}
@@ -1012,9 +1150,12 @@ export function AgentWorkspace({
         </Box>
       )}
 
-      {/* Centered full-width responsive query/composer box */}
+      {/* Centered full-width responsive query/composer box (locked height, never collapses) */}
       <Box
         width={innerWidth}
+        height={composerBoxHeight}
+        minHeight={3}
+        flexShrink={0}
         borderStyle="round"
         borderColor={pendingApproval ? th.border : isActive && typing ? th.gold : th.border}
         paddingX={1}
@@ -1027,7 +1168,8 @@ export function AgentWorkspace({
             focused={isActive && typing}
             prefix={composerPrefix}
             prefixColor={activeStatus === "running" ? sendBadgeColor : th.gold}
-            maxWidth={Math.max(16, innerWidth - 4)}
+            maxWidth={composerMaxW}
+            maxLines={6}
           />
         ) : (
           <Text color={th.readOnly}>
