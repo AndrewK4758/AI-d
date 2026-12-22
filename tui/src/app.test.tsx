@@ -841,7 +841,74 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     }
   });
 
-  it("requires Ctrl+Enter confirmation before deleting a session from InstancesHome", async () => {
+  it("supports arrow-key selection, scrolling, Tab completion, and Enter in / commands menu", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+      }),
+    );
+    try {
+      await sleep(20);
+      // Open full / menu -> starts at 1/23 (/agents)
+      inst.stdin.write("/");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/23/);
+
+      // Down arrow twice -> 3/23 (/steer, expects argument -> Enter fills "/steer ")
+      inst.stdin.write("\x1b[B");
+      await sleep(15);
+      inst.stdin.write("\x1b[B");
+      await sleep(15);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /3\/23/);
+      inst.stdin.write("\r");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/steer /);
+
+      // Clear and scroll past 6 items down to /models, Tab completes highlighted item
+      inst.stdin.write("\x15");
+      await sleep(15);
+      inst.stdin.write("/");
+      await sleep(15);
+      for (let i = 0; i < 8; i++) {
+        inst.stdin.write("\x1b[B");
+        await sleep(10);
+      }
+      const midFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(midFrame, /9\/23/);
+      assert.match(midFrame, /▸ \/models/);
+      inst.stdin.write("\t");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/models/);
+
+      // Up arrow wraps around from 1/23 -> 23/23 (/quit) and navigate to /config to execute on Enter
+      inst.stdin.write("\x15");
+      await sleep(15);
+      inst.stdin.write("/");
+      await sleep(15);
+      inst.stdin.write("\x1b[A");
+      await sleep(15);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /23\/23/);
+
+      inst.stdin.write("\x15");
+      await sleep(15);
+      inst.stdin.write("/c");
+      await sleep(15);
+      inst.stdin.write("\x1b[B"); // /clearqueue -> /config
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(25);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /Appearance/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("shows delete hint on Home and requires y or Ctrl+Enter confirmation before deleting a session", async () => {
     const deleted: string[] = [];
     const inst = render(
       React.createElement(App, {
@@ -854,6 +921,9 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     );
     try {
       await sleep(20);
+      // Visible hint on main screen
+      assert.match(inst.lastFrame() ?? "", /d delete/);
+
       // d opens confirm dialog; Enter must NOT confirm
       inst.stdin.write("d");
       await sleep(20);
@@ -868,13 +938,19 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       assert.doesNotMatch(inst.lastFrame() ?? "", /Delete instance/);
       assert.deepEqual(deleted, []);
 
-      // d then Ctrl+Enter confirms deletion of the selected (top-ranked) session
+      // d then y confirms deletion
+      inst.stdin.write("d");
+      await sleep(20);
+      inst.stdin.write("y");
+      await sleep(25);
+      assert.deepEqual(deleted, ["ses_apr"]);
+
+      // d then Ctrl+Enter also confirms deletion
       inst.stdin.write("d");
       await sleep(20);
       inst.stdin.write("\x1b[13;5u");
       await sleep(25);
-      assert.equal(deleted.length, 1);
-      assert.equal(deleted[0], "ses_apr");
+      assert.deepEqual(deleted, ["ses_apr", "ses_apr"]);
     } finally {
       inst.unmount();
     }

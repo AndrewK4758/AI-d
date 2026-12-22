@@ -1105,7 +1105,7 @@ export function App({
                     : "All saved turns and artifacts will be permanently removed.",
                 ]}
                 actions={[
-                  { id: "delete", label: "Ctrl+Enter Delete", variant: "danger", isConfirm: true },
+                  { id: "delete", label: "y / Ctrl+Enter Delete", variant: "danger", keyChar: "y", isConfirm: true },
                   { id: "cancel", label: "Esc Cancel", variant: "secondary", isCancel: true },
                 ]}
                 maxWidth={termWidth}

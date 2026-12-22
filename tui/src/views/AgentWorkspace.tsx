@@ -325,6 +325,7 @@ export function AgentWorkspace({
   const [sendMode, setSendMode] = useState<ComposerSendMode>("queue");
   const [draft, setDraft] = useState("");
   const [cursor, setCursor] = useState(0);
+  const [slashIdx, setSlashIdx] = useState(0);
   const undoStackRef = useRef<Array<{ draft: string; cursor: number }>>([]);
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
@@ -361,6 +362,11 @@ export function AgentWorkspace({
 
   const slashCompleting =
     typing && !pendingApproval && slashMatches.length > 0 && draft.startsWith("/") && !draft.includes(" ");
+  const clampedSlashIdx = slashMatches.length === 0 ? 0 : Math.min(slashIdx, slashMatches.length - 1);
+
+  useEffect(() => {
+    setSlashIdx(0);
+  }, [draft]);
 
   useEffect(() => {
     if (clearDraftSignal !== lastClearSignalRef.current) {
@@ -542,9 +548,18 @@ export function AgentWorkspace({
           onOpenHelp?.();
           return;
         }
-        if (key.tab && !key.shift && slashCompleting && slashMatches[0]) {
+        if (slashCompleting && key.downArrow) {
+          setSlashIdx((i) => (i + 1) % slashMatches.length);
+          return;
+        }
+        if (slashCompleting && key.upArrow) {
+          setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+          return;
+        }
+        if (key.tab && !key.shift && slashCompleting && slashMatches[clampedSlashIdx]) {
+          const target = slashMatches[clampedSlashIdx]!;
           onSlashTabConsumed?.();
-          setDraftAndCursor(slashMatches[0].complete, slashMatches[0].complete.length);
+          setDraftAndCursor(target.complete, target.complete.length);
           return;
         }
         if (isNewlineKey(input, key)) {
@@ -573,6 +588,20 @@ export function AgentWorkspace({
           return;
         }
         if (key.return) {
+          if (slashCompleting && slashMatches[clampedSlashIdx]) {
+            const target = slashMatches[clampedSlashIdx]!;
+            if (target.complete.endsWith(" ") && draft.trim().toLowerCase() !== target.cmd) {
+              setDraftAndCursor(target.complete, target.complete.length);
+              return;
+            }
+            setDraftAndCursor("", 0, false);
+            setHistoryIdx(-1);
+            savedDraftRef.current = "";
+            setHistory((prev) => (prev[prev.length - 1] === target.cmd ? prev : [...prev.slice(-49), target.cmd]));
+            setScrollOffset(0);
+            onSubmitPrompt?.(target.cmd);
+            return;
+          }
           const text = draft.trim();
           setDraftAndCursor("", 0, false);
           setHistoryIdx(-1);
@@ -759,7 +788,9 @@ export function AgentWorkspace({
     steers.length > 0 || queuedRuns.length > 0
       ? 1 + Math.min(3, steers.length) + (queuedRuns.length > 0 ? 1 + Math.min(3, queuedRuns.length) : 0)
       : 0;
-  const slashRows = slashCompleting ? 1 + 2 + Math.min(6, slashMatches.length) : 0;
+  const slashRows = slashCompleting
+    ? 1 + 2 + Math.min(6, slashMatches.length) + (slashMatches.length > 1 ? 1 : 0)
+    : 0;
   const spinnerRows = showSpinner ? 1 : 0;
   const fixedChromeRows =
     2 + // metadata strip + Divider
@@ -1118,27 +1149,53 @@ export function AgentWorkspace({
           </Box>
         )}
 
-        {slashCompleting && (
-          <Box
-            marginTop={1}
-            flexShrink={0}
-            flexDirection="column"
-            borderStyle="single"
-            borderColor={th.border}
-            paddingX={1}
-            width={innerWidth}
-          >
-            {slashMatches.slice(0, 6).map((entry, idx) => (
-              <Text key={entry.cmd}>
-                <Text color={idx === 0 ? th.gold : th.success} bold={idx === 0}>
-                  {idx === 0 ? "▸ " : "  "}
-                  {entry.cmd}
+        {slashCompleting && (() => {
+          const slashMaxVisible = 6;
+          const slashWinStart = Math.max(
+            0,
+            Math.min(
+              Math.max(0, slashMatches.length - slashMaxVisible),
+              clampedSlashIdx - Math.floor(slashMaxVisible / 2),
+            ),
+          );
+          const visibleSlashMatches = slashMatches.slice(slashWinStart, slashWinStart + slashMaxVisible);
+          return (
+            <Box
+              marginTop={1}
+              flexShrink={0}
+              flexDirection="column"
+              borderStyle="single"
+              borderColor={th.border}
+              paddingX={1}
+              width={innerWidth}
+            >
+              {visibleSlashMatches.map((entry, localIdx) => {
+                const isSel = slashWinStart + localIdx === clampedSlashIdx;
+                const rowBg = isSel ? th.activeBg : undefined;
+                return (
+                  <Text key={entry.cmd} backgroundColor={rowBg}>
+                    <Text color={isSel ? th.gold : th.success} backgroundColor={rowBg} bold={isSel}>
+                      {isSel ? "▸ " : "  "}
+                      {entry.cmd}
+                    </Text>
+                    <Text color={isSel ? th.text : th.readOnly} backgroundColor={rowBg}>
+                      {"  "}
+                      {truncateText(entry.desc, Math.max(10, innerWidth - entry.cmd.length - 8))}
+                    </Text>
+                  </Text>
+                );
+              })}
+              {slashMatches.length > 1 && (
+                <Text color={th.muted}>
+                  {truncateText(
+                    `↑/↓ select  ·  Enter run  ·  Tab complete  ·  ${clampedSlashIdx + 1}/${slashMatches.length}`,
+                    Math.max(16, innerWidth - 4),
+                  )}
                 </Text>
-                <Text color={th.readOnly}>  {truncateText(entry.desc, Math.max(10, innerWidth - entry.cmd.length - 8))}</Text>
-              </Text>
-            ))}
-          </Box>
-        )}
+              )}
+            </Box>
+          );
+        })()}
 
       {/* Work-you-started row while active run is executing */}
       {showSpinner && (

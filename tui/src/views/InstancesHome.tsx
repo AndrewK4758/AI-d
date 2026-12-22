@@ -745,13 +745,21 @@ export function InstancesHome({
           )}
         </Box>
       ) : selected ? (
-        <Box marginTop={1} width={innerWidth}>
+        <Box marginTop={1} width={innerWidth} justifyContent="space-between">
           <Text color={th.readOnly}>
             {truncateText(
-              `${formatLocalAt(Math.floor(selected.updated_at_ns / 1_000_000), nowMs)}  •  ${selected.session_id}  •  ${selected.policy_profile}  •  ${shortenHome(selected.workspace_root)}`,
-              innerWidth,
+              "Enter open · n new · d delete · F fork · s stop · Space info",
+              innerWidth >= 82 ? Math.min(60, innerWidth - 24) : innerWidth,
             )}
           </Text>
+          {innerWidth >= 82 ? (
+            <Text color={th.muted}>
+              {truncateText(
+                `${selected.session_id} · ${shortenHome(selected.workspace_root)}`,
+                Math.max(12, innerWidth - 62),
+              )}
+            </Text>
+          ) : null}
         </Box>
       ) : null}
     </Box>
