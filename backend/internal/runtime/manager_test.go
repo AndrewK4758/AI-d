@@ -337,6 +337,70 @@ func TestManagerPerSessionQueueFIFOAndCancel(t *testing.T) {
 	t.Fatalf("r3 did not complete after r1 finished")
 }
 
+type cancelEventSpy struct {
+	ch chan string
+}
+
+func (s *cancelEventSpy) PublishEvent(topic, _, _, _ string, _ map[string]any) {
+	if topic == "run.cancelled" {
+		select {
+		case s.ch <- topic:
+		default:
+		}
+	}
+}
+
+func TestManagerCancelActiveRunPublishesCancelled(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "active_cancel.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	bm := &blockingModel{
+		started: make(chan string, 4),
+		release: make(chan struct{}),
+		order:   make(chan string, 4),
+	}
+	spy := &cancelEventSpy{ch: make(chan string, 4)}
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		Publisher:    spy,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return bm },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	r1, err := mgr.StartRun(ctx, runtime.StartRunParams{SessionID: "ses_c", Prompt: "block-first", WorkspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	<-bm.started
+
+	cancelled, err := mgr.CancelRun(r1.RunID)
+	if err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	if cancelled.Status != runtime.RunStatusCancelled {
+		t.Fatalf("expected status cancelled, got %s", cancelled.Status)
+	}
+
+	select {
+	case topic := <-spy.ch:
+		if topic != "run.cancelled" {
+			t.Fatalf("expected run.cancelled, got %s", topic)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for run.cancelled event")
+	}
+}
+
 type steerTestModel struct {
 	step         atomic.Int32
 	injectSeen   chan string

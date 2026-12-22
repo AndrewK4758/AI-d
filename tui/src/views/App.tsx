@@ -123,6 +123,7 @@ export interface AppProps {
   statusMessageSeq?: number;
   socketPath: string;
   initialRoute?: Route;
+  forcedRoute?: { seq: number; route: Route } | null;
   initialTheme?: ThemeId;
   initialIconStyle?: IconStyle;
   initialGraphicsMode?: GraphicsMode;
@@ -208,6 +209,7 @@ export function App({
   statusMessageKind,
   statusMessageSeq = 0,
   initialRoute = { page: "home" },
+  forcedRoute = null,
   initialTheme = "solar-forge",
   initialIconStyle = "plain",
   initialGraphicsMode = "auto",
@@ -243,6 +245,7 @@ export function App({
   onExportEval,
 }: AppProps): React.ReactElement {
   const [route, setRoute] = useState<Route>(initialRoute);
+  const lastForcedRouteSeqRef = useRef<number>(-1);
   const [lastAgentSessionId, setLastAgentSessionId] = useState<string | undefined>(
     initialRoute.page === "agent" ? initialRoute.sessionId : undefined,
   );
@@ -326,6 +329,13 @@ export function App({
       composerStateRef.current = { typing: false, slashCompleting: false, hasDraft: false };
     }
   }, []);
+
+  useEffect(() => {
+    if (forcedRoute && forcedRoute.seq !== lastForcedRouteSeqRef.current) {
+      lastForcedRouteSeqRef.current = forcedRoute.seq;
+      navigate(forcedRoute.route);
+    }
+  }, [forcedRoute, navigate]);
 
   const stepPage = useCallback(
     (delta: -1 | 1) => {
@@ -693,7 +703,7 @@ export function App({
   useRawSpecialKeys({
     isActive: true,
     onF1: () => {
-      if (!helpOpen) setHelpOpen(true);
+      setHelpOpen((open) => !open);
     },
   });
 

@@ -15,6 +15,7 @@ import type {
 import { App } from "./views/App.js";
 import { layoutColumns, truncatePathStart } from "./views/columns.js";
 import { BRAND_COLS, BRAND_ROWS, renderAidBrandPNG } from "./views/homeGraphics.js";
+import { isF1Sequence } from "./views/keys.js";
 import {
   KITTY_DIACRITICS,
   buildKittyDeleteSequence,
@@ -951,6 +952,86 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       inst.stdin.write("\x1b[13;5u");
       await sleep(25);
       assert.deepEqual(deleted, ["ses_apr", "ses_apr"]);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("toggles F1 Help across Kitty and legacy sequences, cancels in-flight runs on Esc, and syncs forcedRoute", async () => {
+    for (const seq of [
+      "\x1bOP",
+      "\x1b[P",
+      "\x1b[1P",
+      "\x1b[1;1P",
+      "\x1b[1;1:1P",
+      "\x1b[11~",
+      "\x1b[11;1~",
+      "\x1b[[A",
+    ]) {
+      assert.equal(isF1Sequence(seq), true, `expected F1 match for ${JSON.stringify(seq)}`);
+    }
+    assert.equal(isF1Sequence("\x1b[1;1:3P"), false);
+    assert.equal(isF1Sequence("\x1b[1;5P"), false);
+    assert.equal(isF1Sequence("\x1bOQ"), false);
+
+    const cancelled: Array<string | undefined> = [];
+    const routesSeen: Array<{ page: string; sessionId?: string }> = [];
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        activeStatus: "running",
+        initialRoute: { page: "agent", sessionId: undefined },
+        socketPath: sampleHealth.control_socket,
+        onCancelRun: (sid) => cancelled.push(sid),
+        onRouteChange: (r) => routesSeen.push(r.page === "agent" ? { page: r.page, sessionId: r.sessionId } : { page: r.page }),
+      }),
+    );
+    try {
+      await sleep(20);
+      // F1 opens and toggles closed across Kitty \x1b[1P, \x1b[P, and legacy \x1bOP
+      inst.stdin.write("\x1b[1P");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+      inst.stdin.write("\x1b[P");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+      inst.stdin.write("\x1bOP");
+      await sleep(20);
+      assert.match(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.doesNotMatch(inst.lastFrame() ?? "", /Antigravity Shortcuts & Mouse/);
+
+      // Esc cancels in-flight run (legacy \x1b and Kitty \x1b[27u)
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.equal(cancelled.length, 1);
+      inst.stdin.write("\x1b[27u");
+      await sleep(20);
+      assert.equal(cancelled.length, 2);
+
+      // forcedRoute transitions draft (undefined) -> new session ID
+      inst.rerender(
+        React.createElement(App, {
+          health: sampleHealth,
+          sessions: sampleSessions,
+          models: sampleModels,
+          activeStatus: "running",
+          initialRoute: { page: "agent", sessionId: undefined },
+          forcedRoute: { seq: 1, route: { page: "agent", sessionId: "ses_run" } },
+          socketPath: sampleHealth.control_socket,
+          onCancelRun: (sid) => cancelled.push(sid),
+          onRouteChange: (r) => routesSeen.push(r.page === "agent" ? { page: r.page, sessionId: r.sessionId } : { page: r.page }),
+        }),
+      );
+      await sleep(25);
+      assert.ok(routesSeen.some((r) => r.page === "agent" && r.sessionId === "ses_run"));
+
+      inst.stdin.write("\x1b");
+      await sleep(20);
+      assert.equal(cancelled[2], "ses_run");
     } finally {
       inst.unmount();
     }

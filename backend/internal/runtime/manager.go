@@ -468,6 +468,9 @@ func (m *Manager) CancelRun(runID string) (RunRecord, error) {
 	if turnCancel != nil {
 		turnCancel()
 	}
+	if m.broker != nil {
+		m.broker.CancelRun(context.Background(), runID, "run cancelled")
+	}
 	if m.pub != nil {
 		m.pub.PublishEvent("run.cancelled", "", sessionID, runID, map[string]any{
 			"run_id":     runID,

@@ -14,6 +14,7 @@ import {
   forkSession,
   getBudgets,
   getEval,
+  getSessionQueue,
   getSessionSnapshot,
   getTrace,
   listApprovals,
@@ -192,6 +193,7 @@ function LiveShell({
   const [homeLoadError, setHomeLoadError] = useState("");
   const [status, setStatus] = useState<StatusState>({ text: "", severity: "info", kind: "reply", seq: 0 });
   const [route, setRoute] = useState<Route>(initialRoute);
+  const [forcedRoute, setForcedRoute] = useState<{ seq: number; route: Route } | null>(null);
   const [theme, setTheme] = useState<ThemeId>(initialTheme);
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
   const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
@@ -210,11 +212,31 @@ function LiveShell({
 
   const sessionStatesRef = useRef(sessionStates);
   sessionStatesRef.current = sessionStates;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   const runToSessionRef = useRef<Map<string, string>>(new Map());
+  const pendingCancelKeysRef = useRef<Set<string>>(new Set());
+  const cancelledRunsRef = useRef<Set<string>>(new Set());
   const routeRef = useRef<Route>(route);
   routeRef.current = route;
+  const routeSeqRef = useRef(1);
   const injectSeqRef = useRef(1);
   const msgSeqRef = useRef(1);
+
+  const pushRoute = useCallback((next: Route) => {
+    setRoute(next);
+    routeRef.current = next;
+    setForcedRoute({ seq: routeSeqRef.current++, route: next });
+  }, []);
+
+  const markRunCancelled = useCallback((runId: string) => {
+    const s = cancelledRunsRef.current;
+    s.add(runId);
+    if (s.size > 100) {
+      const oldest = s.values().next().value;
+      if (oldest) s.delete(oldest);
+    }
+  }, []);
 
   const emitStatus = useCallback((text: string, severity: "info" | "error" = "info", kind: "reply" | "news" = "reply") => {
     const seq = msgSeqRef.current++;
@@ -230,6 +252,36 @@ function LiveShell({
     },
     [],
   );
+
+  const finalizeLocalCancelled = useCallback((targetKey: string, runId?: string | null) => {
+    if (runId) markRunCancelled(runId);
+    updateSession(targetKey, (p) => {
+      if (runId && p.activeRunId && p.activeRunId !== runId) {
+        return p;
+      }
+      const hadStream = Boolean(p.activeText || p.activeThinking);
+      const nextTurns = hadStream
+        ? [
+            ...p.turns,
+            {
+              id: `cancelled_${Date.now()}_${runId ?? targetKey}`,
+              role: "assistant" as const,
+              text: p.activeText ? `${p.activeText}\n\n*(stopped)*` : "*(stopped)*",
+              thinking: p.activeThinking || undefined,
+            },
+          ]
+        : p.turns;
+      return {
+        ...p,
+        turns: nextTurns,
+        activeText: "",
+        activeThinking: "",
+        activeStatus: "idle",
+        activeRunId: null,
+        activeStartedAtMs: undefined,
+      };
+    });
+  }, [markRunCancelled, updateSession]);
 
   const formatBudget = (b: BudgetSummary): string =>
     `cost: $${b.session_usd.toFixed(2)} (day $${b.daily_usd.toFixed(2)})${b.exceeded ? " [CAP]" : ""}`;
@@ -337,7 +389,7 @@ function LiveShell({
                   return next;
                 });
                 if (routeRef.current.page === "agent" && routeRef.current.sessionId === delId) {
-                  setRoute({ page: "home" });
+                  pushRoute({ page: "home" });
                 }
               }
               refreshSessions = true;
@@ -385,12 +437,14 @@ function LiveShell({
               refreshSessions = true;
               break;
             case "run.thinking":
+              if (ev.run_id && cancelledRunsRef.current.has(ev.run_id)) break;
               if (skey) {
                 const delta = String(ev.payload.delta ?? "");
                 if (delta) updateSession(skey, (p) => ({ ...p, activeThinking: p.activeThinking + delta }));
               }
               break;
             case "run.token":
+              if (ev.run_id && cancelledRunsRef.current.has(ev.run_id)) break;
               if (skey) {
                 const delta = String(ev.payload.delta ?? "");
                 if (delta) updateSession(skey, (p) => ({ ...p, activeText: p.activeText + delta }));
@@ -507,12 +561,9 @@ function LiveShell({
               refreshSessions = true;
               break;
             case "run.cancelled":
+              if (ev.run_id) markRunCancelled(ev.run_id);
               if (skey) {
-                updateSession(skey, (p) =>
-                  p.activeRunId === ev.run_id
-                    ? { ...p, activeStatus: "idle", activeRunId: null, activeStartedAtMs: undefined }
-                    : p,
-                );
+                finalizeLocalCancelled(skey, ev.run_id);
               }
               refreshSessions = true;
               emitStatus("Run cancelled");
@@ -685,17 +736,43 @@ function LiveShell({
   const handleCancelRun = useCallback(
     (sessionId?: string) => {
       const key = sessionId ?? DRAFT_KEY;
-      const rid = sessionStatesRef.current[key]?.activeRunId;
-      if (!rid) return;
-      cancelRun(socketPath, rid)
-        .then(() => {
-          updateSession(key, (p) => ({ ...p, activeStatus: "idle", activeRunId: null, activeStartedAtMs: undefined }));
-          refreshSessionsList(true);
-          emitStatus(`Stopped run ${rid.slice(0, 10)}`);
-        })
-        .catch((err) => emitStatus(`Stop failed: ${String(err)}`, "error", "reply"));
+      const draftSid = !sessionId ? sessionStatesRef.current[DRAFT_KEY]?.sessionId : undefined;
+      const rid =
+        sessionStatesRef.current[key]?.activeRunId ??
+        (sessionId ? sessionsRef.current.find((s) => s.session_id === sessionId)?.active_run_id : undefined) ??
+        (draftSid ? sessionStatesRef.current[draftSid]?.activeRunId : undefined);
+      const targetKey = !sessionId && draftSid ? draftSid : key;
+
+      if (rid) {
+        finalizeLocalCancelled(targetKey, rid);
+        cancelRun(socketPath, rid)
+          .then(() => {
+            refreshSessionsList(true);
+            emitStatus(`Stopped run ${rid.slice(0, 10)}`);
+          })
+          .catch((err) => emitStatus(`Stop failed: ${String(err)}`, "error", "reply"));
+        return;
+      }
+
+      pendingCancelKeysRef.current.add(key);
+      finalizeLocalCancelled(key, null);
+      if (sessionId) {
+        getSessionQueue(socketPath, sessionId)
+          .then((q) => {
+            if (q.active_run_id) {
+              pendingCancelKeysRef.current.delete(key);
+              markRunCancelled(q.active_run_id);
+              return cancelRun(socketPath, q.active_run_id).then(() => {
+                refreshSessionsList(true);
+                emitStatus(`Stopped run ${q.active_run_id!.slice(0, 10)}`);
+              });
+            }
+            return undefined;
+          })
+          .catch(() => {});
+      }
     },
-    [socketPath, updateSession, refreshSessionsList, emitStatus],
+    [socketPath, finalizeLocalCancelled, markRunCancelled, refreshSessionsList, emitStatus],
   );
 
   const handleStopSession = useCallback(
@@ -717,7 +794,7 @@ function LiveShell({
         .then((forked) => {
           refreshSessionsList(true);
           hydrateSession(forked.session_id);
-          setRoute({ page: "agent", sessionId: forked.session_id });
+          pushRoute({ page: "agent", sessionId: forked.session_id });
           emitStatus(`Forked ${forked.session_id}`);
         })
         .catch((err) => emitStatus(`Fork failed: ${String(err)}`, "error", "reply"));
@@ -740,7 +817,7 @@ function LiveShell({
             return next;
           });
           if (routeRef.current.page === "agent" && routeRef.current.sessionId === ses.session_id) {
-            setRoute({ page: "home" });
+            pushRoute({ page: "home" });
           }
           refreshSessionsList(true);
           emitStatus(`Deleted ${label}`);
@@ -817,6 +894,7 @@ function LiveShell({
         return;
       }
       const chosenModel = (curState.modelOverride ?? activeModel) || undefined;
+      pendingCancelKeysRef.current.delete(key);
       if (curState.activeStatus !== "running") {
         updateSession(key, (p) => ({ ...p, activeStatus: "running", activeStartedAtMs: Date.now() }));
       }
@@ -829,18 +907,34 @@ function LiveShell({
       })
         .then((res) => {
           runToSessionRef.current.set(res.run_id, res.session_id);
+          if (pendingCancelKeysRef.current.has(key)) {
+            pendingCancelKeysRef.current.delete(key);
+            markRunCancelled(res.run_id);
+            finalizeLocalCancelled(key, res.run_id);
+            cancelRun(socketPath, res.run_id).catch(() => {});
+            emitStatus(`Stopped run ${res.run_id.slice(0, 10)}`);
+            return;
+          }
+          const draftSnapshot = !sessionId ? sessionStatesRef.current[DRAFT_KEY] : undefined;
           updateSession(res.session_id, (p) => ({
             ...p,
             sessionId: res.session_id,
             title: p.title ?? trimmed.slice(0, 64),
+            turns: p.turns.length > 0 ? p.turns : (draftSnapshot?.turns ?? []),
             policyProfile: curState.policyProfile,
             modelOverride: curState.modelOverride,
             activeRunId: res.status === "queued" ? p.activeRunId : res.run_id,
             activeStatus: res.status === "queued" ? p.activeStatus : "running",
             activeStartedAtMs: res.status === "queued" ? p.activeStartedAtMs : Date.now(),
           }));
-          if (!sessionId && routeRef.current.page === "agent" && !routeRef.current.sessionId) {
-            setRoute({ page: "agent", sessionId: res.session_id });
+          if (!sessionId) {
+            updateSession(DRAFT_KEY, (p) => ({
+              ...emptySessionState(p.policyProfile),
+              modelOverride: p.modelOverride,
+            }));
+            if (routeRef.current.page === "agent" && !routeRef.current.sessionId) {
+              pushRoute({ page: "agent", sessionId: res.session_id });
+            }
           }
           refreshSessionsList(true);
           emitStatus(
@@ -957,6 +1051,7 @@ function LiveShell({
       statusMessageSeq={status.seq}
       socketPath={socketPath}
       initialRoute={initialRoute}
+      forcedRoute={forcedRoute}
       initialTheme={theme}
       initialIconStyle={iconStyle}
       initialGraphicsMode={graphicsMode}

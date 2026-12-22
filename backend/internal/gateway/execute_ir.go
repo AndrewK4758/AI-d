@@ -115,6 +115,10 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 		var lastErr error
 
 		for idx, cand := range candidates {
+			if ctx.Err() != nil {
+				yield(ir.StreamEvent{}, ctx.Err())
+				return
+			}
 			egress = driverDialect(cand.laneCfg.Driver, ir.DialectOpenAIChat)
 			reqForCand := clone
 			reqForCand.Model = cand.model
@@ -148,8 +152,16 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			}
 			var ok bool
 			for attempt := 0; attempt < attempts; attempt++ {
+				if ctx.Err() != nil {
+					yield(ir.StreamEvent{}, ctx.Err())
+					return
+				}
 				lease, acqErr := s.scheduler.Acquire(ctx, cand.laneName, cand.model)
 				if acqErr != nil {
+					if ctx.Err() != nil {
+						yield(ir.StreamEvent{}, ctx.Err())
+						return
+					}
 					lastErr = acqErr
 					break
 				}
@@ -163,6 +175,15 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				upReq.Header.Set("Content-Type", "application/json")
 				applyAuthHeader(upReq, cand.laneCfg)
 				resp, doErr := s.httpClient.Do(upReq)
+				if ctx.Err() != nil {
+					if resp != nil && resp.Body != nil {
+						_ = resp.Body.Close()
+					}
+					// Caller cancellation must not trip the circuit breaker.
+					lease.Release(true)
+					yield(ir.StreamEvent{}, ctx.Err())
+					return
+				}
 				if doErr != nil || resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 					if doErr != nil {
 						lastErr = doErr
@@ -173,7 +194,12 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 					}
 					lease.Release(false)
 					if attempt+1 < attempts && cand.laneCfg.Retries.BackoffBase > 0 {
-						time.Sleep(cand.laneCfg.Retries.BackoffBase * time.Duration(1<<attempt))
+						select {
+						case <-ctx.Done():
+							yield(ir.StreamEvent{}, ctx.Err())
+							return
+						case <-time.After(cand.laneCfg.Retries.BackoffBase * time.Duration(1<<attempt)):
+						}
 					}
 					continue
 				}
@@ -328,6 +354,10 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				}
 				eventName = ""
 			}
+			if ctx.Err() != nil {
+				yield(ir.StreamEvent{}, ctx.Err())
+				return
+			}
 			if !stopped {
 				for _, ev := range oaiParser.Flush() {
 					if ev.Type == ir.EventDone {
@@ -354,6 +384,10 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			}
 		} else {
 			rawResp, _ := io.ReadAll(io.LimitReader(upstreamResp.Body, 16<<20))
+			if ctx.Err() != nil {
+				yield(ir.StreamEvent{}, ctx.Err())
+				return
+			}
 			recordedChunks = append(recordedChunks, cassette.SSEChunk{
 				Type:    "sse_chunk",
 				Seq:     0,

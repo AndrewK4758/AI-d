@@ -490,6 +490,12 @@ export function AgentWorkspace({
         return;
       }
 
+      // Stop an in-flight run on Esc whether the composer is focused or unfocused.
+      if (key.escape && activeStatus === "running" && onCancelRun) {
+        onCancelRun();
+        return;
+      }
+
       // Antigravity global prompt/view shortcuts
       if (key.ctrl && input === "t") {
         setShowThinking((v) => !v);
