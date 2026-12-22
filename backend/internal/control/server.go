@@ -1,11 +1,14 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -95,7 +98,7 @@ func (s *Server) ListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]controlapi.Session, 0, len(recs))
 	for _, rec := range recs {
-		out = append(out, s.enrichSessionAPI(rec))
+		out = append(out, s.enrichSessionAPI(r.Context(), rec))
 	}
 	writeJSON(w, http.StatusOK, controlapi.SessionListResponse{Sessions: out})
 }
@@ -189,6 +192,60 @@ func (s *Server) DeleteSession(w http.ResponseWriter, r *http.Request, sessionId
 		SessionId: sessionId,
 		Deleted:   true,
 	})
+}
+
+func (s *Server) UpdateSession(w http.ResponseWriter, r *http.Request, sessionId string) {
+	var req controlapi.UpdateSessionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	title := strings.TrimSpace(derefStr(req.Title))
+	autoGen := req.AutoGenerate != nil && *req.AutoGenerate
+	if title == "" && !autoGen {
+		writeError(w, http.StatusBadRequest, "invalid_request", "title or auto_generate=true is required")
+		return
+	}
+	var (
+		updated store.SessionRecord
+		err     error
+	)
+	if s.cfg.Runtime != nil {
+		updated, err = s.cfg.Runtime.RenameSession(r.Context(), sessionId, title, autoGen)
+	} else {
+		nextTitle := title
+		if autoGen && nextTitle == "" {
+			rec, gerr := s.cfg.Store.GetSession(r.Context(), sessionId)
+			if gerr != nil {
+				err = gerr
+			} else {
+				base := strings.TrimSpace(filepath.Base(rec.WorkspaceRoot))
+				if base == "" || base == "." || base == string(filepath.Separator) {
+					nextTitle = "Untitled session"
+				} else {
+					nextTitle = base + " session"
+				}
+			}
+		}
+		if err == nil {
+			updated, err = s.cfg.Store.UpdateSessionTitle(r.Context(), sessionId, nextTitle)
+		}
+		if err == nil {
+			s.cfg.Broker.Publish("session.updated", "", updated.SessionID, "", map[string]any{
+				"session_id": updated.SessionID,
+				"title":      updated.Title,
+			})
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.enrichSessionAPI(r.Context(), updated))
 }
 
 func (s *Server) GetBudgets(w http.ResponseWriter, r *http.Request, params controlapi.GetBudgetsParams) {
@@ -467,13 +524,95 @@ func (s *Server) StartRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "prompt is required")
 		return
 	}
+	var genOpts runtime.GenerationOptions
+	var autoCompact *bool
+	var compactThreshold *float64
+	if req.Generation != nil {
+		g := req.Generation
+		if g.Temperature != nil {
+			if *g.Temperature < 0 || *g.Temperature > 2 {
+				writeError(w, http.StatusBadRequest, "invalid_request", "temperature must be between 0 and 2")
+				return
+			}
+			v := *g.Temperature
+			genOpts.Temperature = &v
+		}
+		if g.TopP != nil {
+			if *g.TopP <= 0 || *g.TopP > 1 {
+				writeError(w, http.StatusBadRequest, "invalid_request", "top_p must be in (0, 1]")
+				return
+			}
+			v := *g.TopP
+			genOpts.TopP = &v
+		}
+		if g.TopK != nil {
+			if *g.TopK < 0 {
+				writeError(w, http.StatusBadRequest, "invalid_request", "top_k must be >= 0")
+				return
+			}
+			v := int(*g.TopK)
+			genOpts.TopK = &v
+		}
+		if g.MinP != nil {
+			if *g.MinP < 0 || *g.MinP > 1 {
+				writeError(w, http.StatusBadRequest, "invalid_request", "min_p must be between 0 and 1")
+				return
+			}
+			v := *g.MinP
+			genOpts.MinP = &v
+		}
+		if g.RepeatPenalty != nil {
+			if *g.RepeatPenalty <= 0 {
+				writeError(w, http.StatusBadRequest, "invalid_request", "repeat_penalty must be > 0")
+				return
+			}
+			v := *g.RepeatPenalty
+			genOpts.RepeatPenalty = &v
+		}
+		if g.PresencePenalty != nil {
+			v := *g.PresencePenalty
+			genOpts.PresencePenalty = &v
+		}
+		if g.FrequencyPenalty != nil {
+			v := *g.FrequencyPenalty
+			genOpts.FrequencyPenalty = &v
+		}
+		if g.MaxTokens != nil {
+			if *g.MaxTokens <= 0 {
+				writeError(w, http.StatusBadRequest, "invalid_request", "max_tokens must be > 0")
+				return
+			}
+			v := int(*g.MaxTokens)
+			genOpts.MaxTokens = &v
+		}
+		if g.Seed != nil {
+			v := int(*g.Seed)
+			genOpts.Seed = &v
+		}
+		if g.AutoCompact != nil {
+			v := *g.AutoCompact
+			autoCompact = &v
+		}
+		if g.CompactThreshold != nil {
+			if *g.CompactThreshold < 0.30 || *g.CompactThreshold > 0.95 {
+				writeError(w, http.StatusBadRequest, "invalid_request", "compact_threshold must be between 0.30 and 0.95")
+				return
+			}
+			v := *g.CompactThreshold
+			compactThreshold = &v
+		}
+	}
 	rec, err := s.cfg.Runtime.StartRun(r.Context(), runtime.StartRunParams{
-		SessionID:     derefStr(req.SessionId),
-		AgentName:     derefStr(req.AgentName),
-		Prompt:        req.Prompt,
-		WorkspaceRoot: derefStr(req.WorkspaceRoot),
-		Model:         derefStr(req.Model),
-		PolicyProfile: derefStr(req.PolicyProfile),
+		SessionID:        derefStr(req.SessionId),
+		AgentName:        derefStr(req.AgentName),
+		Title:            derefStr(req.Title),
+		Prompt:           req.Prompt,
+		WorkspaceRoot:    derefStr(req.WorkspaceRoot),
+		Model:            derefStr(req.Model),
+		PolicyProfile:    derefStr(req.PolicyProfile),
+		Generation:       genOpts,
+		AutoCompact:      autoCompact,
+		CompactThreshold: compactThreshold,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "runtime_error", err.Error())
@@ -595,6 +734,45 @@ func (s *Server) ClearSessionQueue(w http.ResponseWriter, _ *http.Request, sessi
 	})
 }
 
+func (s *Server) CompactSession(w http.ResponseWriter, r *http.Request, sessionId string) {
+	if s.cfg.Runtime == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable", "Plane 2 runtime is not attached")
+		return
+	}
+	var req controlapi.CompactSessionRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	}
+	retainEvents := 2
+	if req.RetainEvents != nil {
+		if *req.RetainEvents < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "retain_events must be >= 0")
+			return
+		}
+		retainEvents = int(*req.RetainEvents)
+	}
+	res, err := s.cfg.Runtime.CompactSession(r.Context(), sessionId, derefStr(req.Model), derefStr(req.Instructions), retainEvents)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "compact_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, controlapi.CompactSessionResponse{
+		SessionId:        res.SessionID,
+		EventsSummarized: int64(res.EventsSummarized),
+		TokensBefore:     res.TokensBefore,
+		TokensAfter:      res.TokensAfter,
+		ContextWindow:    int64(res.ContextWindow),
+		Summary:          res.Summary,
+	})
+}
+
 func (s *Server) GetSessionSnapshot(w http.ResponseWriter, r *http.Request, sessionId string) {
 	rec, err := s.cfg.Store.GetSession(r.Context(), sessionId)
 	if errors.Is(err, store.ErrNotFound) {
@@ -607,7 +785,7 @@ func (s *Server) GetSessionSnapshot(w http.ResponseWriter, r *http.Request, sess
 	}
 
 	resp := controlapi.SessionSnapshotResponse{
-		Session:          s.enrichSessionAPI(rec),
+		Session:          s.enrichSessionAPI(r.Context(), rec),
 		Queued:           []controlapi.RunSummary{},
 		PendingApprovals: []controlapi.ApprovalRequest{},
 		Turns:            []controlapi.SessionTurn{},
@@ -962,7 +1140,7 @@ func traceToAPI(rec store.ProxyTraceRecord) controlapi.ProxyTrace {
 	}
 }
 
-func (s *Server) enrichSessionAPI(rec store.SessionRecord) controlapi.Session {
+func (s *Server) enrichSessionAPI(ctx context.Context, rec store.SessionRecord) controlapi.Session {
 	out := sessionToAPI(rec)
 	idle := controlapi.SessionStatus("idle")
 	if s.cfg.Runtime == nil {
@@ -994,6 +1172,10 @@ func (s *Server) enrichSessionAPI(rec store.SessionRecord) controlapi.Session {
 		lp := live.LastPrompt
 		out.LastPrompt = &lp
 	}
+	ctxTokens, ctxWindow := s.cfg.Runtime.SessionContextStats(ctx, rec.SessionID, live.ActiveModel)
+	ctxWindow64 := int64(ctxWindow)
+	out.ContextTokens = &ctxTokens
+	out.ContextWindow = &ctxWindow64
 	return out
 }
 

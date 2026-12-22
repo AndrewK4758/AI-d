@@ -41,6 +41,7 @@ type anthRequest struct {
 	MaxTokens   *int            `json:"max_tokens,omitempty"`
 	Temperature *float64        `json:"temperature,omitempty"`
 	TopP        *float64        `json:"top_p,omitempty"`
+	TopK        *int            `json:"top_k,omitempty"`
 	StopSeqs    []string        `json:"stop_sequences,omitempty"`
 	Stream      bool            `json:"stream,omitempty"`
 }
@@ -57,6 +58,7 @@ func ParseAnthropicRequest(raw []byte) (*ir.Request, error) {
 			MaxTokens:   in.MaxTokens,
 			Temperature: in.Temperature,
 			TopP:        in.TopP,
+			TopK:        in.TopK,
 			Stop:        in.StopSeqs,
 		},
 	}
@@ -136,6 +138,9 @@ func EncodeAnthropicRequest(req *ir.Request) ([]byte, error) {
 	}
 	if req.Params.TopP != nil {
 		out["top_p"] = *req.Params.TopP
+	}
+	if req.Params.TopK != nil {
+		out["top_k"] = *req.Params.TopK
 	}
 	if len(req.Params.Stop) > 0 {
 		out["stop_sequences"] = req.Params.Stop

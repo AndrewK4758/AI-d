@@ -37,6 +37,20 @@ func init() {
 	})
 }
 
+// GenerationOptions carries optional per-run sampling overrides applied to
+// outbound Plane 1 IR requests without mutating shared gateway config.
+type GenerationOptions struct {
+	Temperature      *float64
+	TopP             *float64
+	TopK             *int
+	MinP             *float64
+	RepeatPenalty    *float64
+	PresencePenalty  *float64
+	FrequencyPenalty *float64
+	MaxTokens        *int
+	Seed             *int
+}
+
 // GatewayLLM bridges Google ADK v2 directly into Plane 1's in-process
 // ExecuteIR pipeline so every agent turn inherits guardrails, prefix hashing,
 // sticky VRAM queueing, local-model tool repair, and live Proxy Inspector traces.
@@ -44,6 +58,8 @@ type GatewayLLM struct {
 	gw        *gateway.Service
 	alias     string
 	sessionID string
+	mu        sync.RWMutex
+	opts      GenerationOptions
 }
 
 var _ model.LLM = (*GatewayLLM)(nil)
@@ -54,6 +70,21 @@ func NewGatewayLLM(gw *gateway.Service, alias, sessionID string) *GatewayLLM {
 		alias:     alias,
 		sessionID: sessionID,
 	}
+}
+
+func NewGatewayLLMWithOptions(gw *gateway.Service, alias, sessionID string, opts GenerationOptions) *GatewayLLM {
+	return &GatewayLLM{
+		gw:        gw,
+		alias:     alias,
+		sessionID: sessionID,
+		opts:      opts,
+	}
+}
+
+func (g *GatewayLLM) SetOptions(opts GenerationOptions) {
+	g.mu.Lock()
+	g.opts = opts
+	g.mu.Unlock()
 }
 
 func (g *GatewayLLM) Name() string { return g.alias }
@@ -68,7 +99,10 @@ func (g *GatewayLLM) GenerateContent(
 	stream bool,
 ) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		irReq, err := translateADKRequest(req, g.alias, g.sessionID, stream)
+		g.mu.RLock()
+		opts := g.opts
+		g.mu.RUnlock()
+		irReq, err := translateADKRequest(req, g.alias, g.sessionID, stream, opts)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -186,7 +220,7 @@ func appendMergedTextPart(parts []*genai.Part, text string, thought bool) []*gen
 	return append(parts, &genai.Part{Text: text, Thought: thought})
 }
 
-func translateADKRequest(req *model.LLMRequest, alias, sessionID string, stream bool) (*ir.Request, error) {
+func translateADKRequest(req *model.LLMRequest, alias, sessionID string, stream bool, opts GenerationOptions) (*ir.Request, error) {
 	modelName := alias
 	if len(modelName) > 4 && (modelName[:4] == "aid/" || modelName[:4] == "AID/") {
 		modelName = modelName[4:]
@@ -245,6 +279,43 @@ func translateADKRequest(req *model.LLMRequest, alias, sessionID string, stream 
 				})
 			}
 		}
+	}
+
+	if out.Params.Temperature == nil && opts.Temperature != nil {
+		v := *opts.Temperature
+		out.Params.Temperature = &v
+	}
+	if out.Params.TopP == nil && opts.TopP != nil {
+		v := *opts.TopP
+		out.Params.TopP = &v
+	}
+	if out.Params.MaxTokens == nil && opts.MaxTokens != nil {
+		v := *opts.MaxTokens
+		out.Params.MaxTokens = &v
+	}
+	if opts.TopK != nil {
+		v := *opts.TopK
+		out.Params.TopK = &v
+	}
+	if opts.MinP != nil {
+		v := *opts.MinP
+		out.Params.MinP = &v
+	}
+	if opts.RepeatPenalty != nil {
+		v := *opts.RepeatPenalty
+		out.Params.RepeatPenalty = &v
+	}
+	if opts.PresencePenalty != nil {
+		v := *opts.PresencePenalty
+		out.Params.PresencePenalty = &v
+	}
+	if opts.FrequencyPenalty != nil {
+		v := *opts.FrequencyPenalty
+		out.Params.FrequencyPenalty = &v
+	}
+	if opts.Seed != nil {
+		v := *opts.Seed
+		out.Params.Seed = &v
 	}
 
 	for _, c := range req.Contents {

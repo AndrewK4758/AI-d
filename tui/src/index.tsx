@@ -6,6 +6,7 @@ import { EventCoalescer } from "./client/coalescer.js";
 import {
   cancelRun,
   clearSessionQueue,
+  compactSession,
   decideApproval,
   defaultDBPath,
   defaultSocketPath,
@@ -29,11 +30,13 @@ import {
   startRun,
   steerRun,
   subscribeEvents,
+  updateSession as updateSessionApi,
   type ApprovalRequest,
   type BudgetSummary,
   type EvalRunDetail,
   type EvalRunSummary,
   type EventEnvelope,
+  type GenerationSettings,
   type HealthResponse,
   type ProxyModelInfo,
   type ProxyTrace,
@@ -42,7 +45,12 @@ import {
   type SteerRecord,
   type StepItem,
 } from "./client/uds-client.js";
-import { loadUIState, saveUIState } from "./client/ui-store.js";
+import {
+  DEFAULT_SAMPLING_PREFS,
+  loadUIState,
+  saveUIState,
+  type ModelSamplingPrefs,
+} from "./client/ui-store.js";
 import type { PolicyProfile, QueuedRunView, TurnItem } from "./views/AgentWorkspace.js";
 import { App, type Route, type SessionAgentState } from "./views/App.js";
 import { detectKittyGraphics, type GraphicsMode } from "./views/kittyGraphics.js";
@@ -51,6 +59,8 @@ import type { IconStyle, ThemeId } from "./views/theme.js";
 const SUBSCRIBED_TOPICS = [
   "session.created",
   "session.forked",
+  "session.updated",
+  "session.deleted",
   "proxy.trace.done",
   "run.queued",
   "run.queue.updated",
@@ -135,6 +145,28 @@ function normalizeProfile(raw?: string): PolicyProfile {
   return "default-strict";
 }
 
+function samplingToGenerationSettings(s: ModelSamplingPrefs): GenerationSettings {
+  const out: GenerationSettings = {
+    auto_compact: s.autoCompact,
+    compact_threshold: s.compactThreshold,
+  };
+  if (s.temperature !== undefined) out.temperature = s.temperature;
+  if (s.topP !== undefined) out.top_p = s.topP;
+  if (s.topK !== undefined) out.top_k = s.topK;
+  if (s.minP !== undefined) out.min_p = s.minP;
+  if (s.repeatPenalty !== undefined) out.repeat_penalty = s.repeatPenalty;
+  if (s.presencePenalty !== undefined) out.presence_penalty = s.presencePenalty;
+  if (s.frequencyPenalty !== undefined) out.frequency_penalty = s.frequencyPenalty;
+  if (s.maxTokens !== undefined) out.max_tokens = s.maxTokens;
+  if (s.seed !== undefined) out.seed = s.seed;
+  return out;
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1024) return `${Math.round(n / 1024)}K`;
+  return String(Math.max(0, Math.round(n)));
+}
+
 interface LiveShellProps {
   socketPath: string;
   workspaceRoot: string;
@@ -149,6 +181,7 @@ interface LiveShellProps {
   initialTheme: ThemeId;
   initialIconStyle: IconStyle;
   initialGraphicsMode: GraphicsMode;
+  initialSampling: ModelSamplingPrefs;
   graphicsSupported: boolean;
   graphicsReason: string;
   mouseEnabled: boolean;
@@ -176,6 +209,7 @@ function LiveShell({
   initialTheme,
   initialIconStyle,
   initialGraphicsMode,
+  initialSampling,
   graphicsSupported,
   graphicsReason,
   mouseEnabled,
@@ -197,6 +231,9 @@ function LiveShell({
   const [theme, setTheme] = useState<ThemeId>(initialTheme);
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
   const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
+  const [sampling, setSampling] = useState<ModelSamplingPrefs>(initialSampling);
+  const samplingRef = useRef<ModelSamplingPrefs>(sampling);
+  samplingRef.current = sampling;
 
   const [sessionStates, setSessionStates] = useState<Record<string, SessionAgentState>>(() => {
     const map: Record<string, SessionAgentState> = { [DRAFT_KEY]: emptySessionState() };
@@ -374,6 +411,17 @@ function LiveShell({
           switch (ev.topic) {
             case "session.created":
             case "session.forked":
+              refreshSessions = true;
+              break;
+            case "session.updated":
+              if (ev.session_id && typeof ev.payload.title === "string") {
+                const sid = ev.session_id;
+                const nextTitle = ev.payload.title;
+                setSessions((prev) =>
+                  prev.map((s) => (s.session_id === sid ? { ...s, title: nextTitle } : s)),
+                );
+                updateSession(sid, (p) => ({ ...p, title: nextTitle }));
+              }
               refreshSessions = true;
               break;
             case "session.deleted":
@@ -655,6 +703,7 @@ function LiveShell({
             theme,
             iconStyle,
             graphicsMode,
+            sampling: samplingRef.current,
             lastRoute: next.page,
             lastSessionId: next.page === "agent" ? next.sessionId : undefined,
           });
@@ -667,10 +716,18 @@ function LiveShell({
   );
 
   const handleSavePreferences = useCallback(
-    (nextTheme: ThemeId, nextIcons: IconStyle, nextGraphics: GraphicsMode) => {
+    (
+      nextTheme: ThemeId,
+      nextIcons: IconStyle,
+      nextGraphics: GraphicsMode,
+      nextSampling?: ModelSamplingPrefs,
+    ) => {
+      const effectiveSampling = nextSampling ?? samplingRef.current;
       setTheme(nextTheme);
       setIconStyle(nextIcons);
       setGraphicsMode(nextGraphics);
+      setSampling(effectiveSampling);
+      samplingRef.current = effectiveSampling;
       if (persistUI) {
         try {
           saveUIState({
@@ -678,6 +735,7 @@ function LiveShell({
             theme: nextTheme,
             iconStyle: nextIcons,
             graphicsMode: nextGraphics,
+            sampling: effectiveSampling,
             lastRoute: routeRef.current.page,
             lastSessionId: routeRef.current.page === "agent" ? routeRef.current.sessionId : undefined,
           });
@@ -687,6 +745,63 @@ function LiveShell({
       }
     },
     [persistUI, emitStatus],
+  );
+
+  const handleUpdateSampling = useCallback(
+    (nextSampling: ModelSamplingPrefs) => {
+      setSampling(nextSampling);
+      samplingRef.current = nextSampling;
+      if (persistUI) {
+        try {
+          saveUIState({
+            version: 2,
+            theme,
+            iconStyle,
+            graphicsMode,
+            sampling: nextSampling,
+            lastRoute: routeRef.current.page,
+            lastSessionId: routeRef.current.page === "agent" ? routeRef.current.sessionId : undefined,
+          });
+        } catch (err) {
+          emitStatus(`Couldn't save model settings: ${String(err)}`, "error", "news");
+        }
+      }
+    },
+    [persistUI, theme, iconStyle, graphicsMode, emitStatus],
+  );
+
+  const handleCompactSession = useCallback(
+    (sessionId: string | undefined, instructions: string) => {
+      if (!sessionId) {
+        emitStatus("Start a conversation before compacting", "info", "reply");
+        return;
+      }
+      const curState = sessionStatesRef.current[sessionId];
+      const chosenModel = (curState?.modelOverride ?? activeModel) || undefined;
+      compactSession(socketPath, sessionId, {
+        model: chosenModel,
+        instructions: instructions || undefined,
+      })
+        .then((res) => {
+          hydrateSession(sessionId);
+          refreshSessionsList(true);
+          if (res.events_summarized === 0) {
+            emitStatus(
+              `Nothing to compact (${formatCompactTokens(res.tokens_before)} / ${formatCompactTokens(res.context_window)} ctx)`,
+              "info",
+              "news",
+            );
+          } else {
+            emitStatus(
+              `Compacted ${res.events_summarized} events (${formatCompactTokens(res.tokens_before)} -> ${formatCompactTokens(res.tokens_after)} / ${formatCompactTokens(res.context_window)} ctx)`,
+              "info",
+              "news",
+            );
+          }
+        })
+        .catch((err) => emitStatus(`Compact failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, activeModel, hydrateSession, refreshSessionsList, emitStatus],
   );
 
   const handleRefreshModels = useCallback(() => {
@@ -802,6 +917,35 @@ function LiveShell({
     [socketPath, refreshSessionsList, hydrateSession, emitStatus],
   );
 
+  const handleRenameSession = useCallback(
+    (sessionId: string | undefined, title: string, autoGenerate: boolean) => {
+      if (!sessionId) {
+        const nextTitle = title.trim();
+        if (!nextTitle) {
+          emitStatus("Enter a name before starting the session", "info", "reply");
+          return;
+        }
+        updateSession(DRAFT_KEY, (p) => ({ ...p, title: nextTitle }));
+        emitStatus(`Draft named "${nextTitle}"`);
+        return;
+      }
+      updateSessionApi(socketPath, sessionId, {
+        title: title.trim() || undefined,
+        auto_generate: autoGenerate,
+      })
+        .then((updated) => {
+          setSessions((prev) =>
+            prev.map((s) => (s.session_id === updated.session_id ? { ...s, title: updated.title } : s)),
+          );
+          updateSession(updated.session_id, (p) => ({ ...p, title: updated.title }));
+          refreshSessionsList(true);
+          emitStatus(`Renamed to "${updated.title}"`);
+        })
+        .catch((err) => emitStatus(`Rename failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, updateSession, refreshSessionsList, emitStatus],
+  );
+
   const handleDeleteSession = useCallback(
     (ses: Session) => {
       const label = ses.title || ses.session_id;
@@ -902,8 +1046,10 @@ function LiveShell({
         prompt,
         workspace_root: workspaceRoot,
         session_id: sessionId,
+        title: !sessionId && curState.title ? curState.title : undefined,
         model: chosenModel,
         policy_profile: curState.policyProfile,
+        generation: samplingToGenerationSettings(samplingRef.current),
       })
         .then((res) => {
           runToSessionRef.current.set(res.run_id, res.session_id);
@@ -1055,6 +1201,7 @@ function LiveShell({
       initialTheme={theme}
       initialIconStyle={iconStyle}
       initialGraphicsMode={graphicsMode}
+      initialSampling={sampling}
       graphicsSupported={graphicsSupported}
       graphicsReason={graphicsReason}
       mouseEnabled={mouseEnabled}
@@ -1065,9 +1212,12 @@ function LiveShell({
       onOpenSession={hydrateSession}
       onForkSession={handleForkSession}
       onStopSession={handleStopSession}
+      onRenameSession={handleRenameSession}
       onDeleteSession={handleDeleteSession}
       onRefreshSessions={() => refreshSessionsList(false)}
       onSavePreferences={handleSavePreferences}
+      onCompactSession={handleCompactSession}
+      onUpdateSampling={handleUpdateSampling}
       onSubmitPrompt={handleSubmitPrompt}
       onSteerRun={handleSteerRun}
       onPopQueued={handlePopQueued}
@@ -1169,6 +1319,7 @@ async function main(): Promise<void> {
       initialTheme={initialTheme}
       initialIconStyle={initialIconStyle}
       initialGraphicsMode={effectiveGraphicsMode}
+      initialSampling={saved?.sampling ?? DEFAULT_SAMPLING_PREFS}
       graphicsSupported={gfxDetect.supported}
       graphicsReason={gfxDetect.reason}
       mouseEnabled={mouseEnabled}

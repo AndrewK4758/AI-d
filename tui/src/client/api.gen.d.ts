@@ -241,7 +241,8 @@ export interface paths {
         delete: operations["deleteSession"];
         options?: never;
         head?: never;
-        patch?: never;
+        /** Rename a session explicitly or auto-generate a title from its first prompt */
+        patch: operations["updateSession"];
         trace?: never;
     };
     "/v1/sessions/{session_id}/queue": {
@@ -273,6 +274,23 @@ export interface paths {
         get: operations["getSessionSnapshot"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{session_id}/compact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Manually compact older session events into a persisted checkpoint summary */
+        post: operations["compactSession"];
         delete?: never;
         options?: never;
         head?: never;
@@ -436,6 +454,10 @@ export interface components {
             /** Format: int64 */
             active_started_at_ns?: number;
             last_prompt?: string;
+            /** Format: int64 */
+            context_tokens?: number;
+            /** Format: int64 */
+            context_window?: number;
         };
         SessionTurn: {
             id: string;
@@ -597,13 +619,56 @@ export interface components {
             /** Format: double */
             duration_ms: number;
         };
+        GenerationSettings: {
+            /** Format: double */
+            temperature?: number;
+            /** Format: double */
+            top_p?: number;
+            /** Format: int64 */
+            top_k?: number;
+            /** Format: double */
+            min_p?: number;
+            /** Format: double */
+            repeat_penalty?: number;
+            /** Format: double */
+            presence_penalty?: number;
+            /** Format: double */
+            frequency_penalty?: number;
+            /** Format: int64 */
+            max_tokens?: number;
+            /** Format: int64 */
+            seed?: number;
+            auto_compact?: boolean;
+            /** Format: double */
+            compact_threshold?: number;
+        };
+        CompactSessionRequest: {
+            model?: string;
+            instructions?: string;
+            /** Format: int64 */
+            retain_events?: number;
+        };
+        CompactSessionResponse: {
+            session_id: string;
+            /** Format: int64 */
+            events_summarized: number;
+            /** Format: int64 */
+            tokens_before: number;
+            /** Format: int64 */
+            tokens_after: number;
+            /** Format: int64 */
+            context_window: number;
+            summary: string;
+        };
         StartRunRequest: {
             session_id?: string;
             agent_name?: string;
+            title?: string;
             prompt: string;
             workspace_root?: string;
             model?: string;
             policy_profile?: string;
+            generation?: components["schemas"]["GenerationSettings"];
         };
         RunSummary: {
             run_id: string;
@@ -663,6 +728,10 @@ export interface components {
         DeleteSessionResponse: {
             session_id: string;
             deleted: boolean;
+        };
+        UpdateSessionRequest: {
+            title?: string;
+            auto_generate?: boolean;
         };
         RunDetail: {
             run_id: string;
@@ -1339,6 +1408,59 @@ export interface operations {
             };
         };
     };
+    updateSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Session"];
+                };
+            };
+            /** @description Invalid rename request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     getSessionQueue: {
         parameters: {
             query?: never;
@@ -1405,6 +1527,59 @@ export interface operations {
             };
             /** @description Session not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    compactSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CompactSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Session compaction outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompactSessionResponse"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Compaction error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Runtime unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

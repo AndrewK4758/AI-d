@@ -250,6 +250,16 @@ func TestADKEventsArtifactsAndApprovalsAudit(t *testing.T) {
 	if err := db.UpdateSessionState(ctx, ses.SessionID, `{"k":"v"}`); err != nil {
 		t.Fatalf("UpdateSessionState: %v", err)
 	}
+	renamed, err := db.UpdateSessionTitle(ctx, ses.SessionID, "  Renamed Session  ")
+	if err != nil {
+		t.Fatalf("UpdateSessionTitle: %v", err)
+	}
+	if renamed.Title != "Renamed Session" {
+		t.Fatalf("Title = %q, want Renamed Session", renamed.Title)
+	}
+	if _, err := db.UpdateSessionTitle(ctx, "ses_missing_title", "Nope"); err != store.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for missing session title update, got %v", err)
+	}
 	gotSes, err := db.GetSession(ctx, ses.SessionID)
 	if err != nil || gotSes.StateJSON != `{"k":"v"}` {
 		t.Fatalf("GetSession: got=%+v err=%v", gotSes, err)

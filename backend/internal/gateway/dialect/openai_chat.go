@@ -36,16 +36,22 @@ type oaiMessage struct {
 }
 
 type oaiRequest struct {
-	Model       string       `json:"model"`
-	Messages    []oaiMessage `json:"messages"`
-	Tools       []oaiToolDef `json:"tools,omitempty"`
-	Stream      bool         `json:"stream,omitempty"`
-	Temperature *float64     `json:"temperature,omitempty"`
-	TopP        *float64     `json:"top_p,omitempty"`
-	MaxTokens   *int         `json:"max_tokens,omitempty"`
-	Stop        []string     `json:"stop,omitempty"`
-	CachePrompt *bool        `json:"cache_prompt,omitempty"`
-	SlotID      *int         `json:"slot_id,omitempty"`
+	Model            string       `json:"model"`
+	Messages         []oaiMessage `json:"messages"`
+	Tools            []oaiToolDef `json:"tools,omitempty"`
+	Stream           bool         `json:"stream,omitempty"`
+	Temperature      *float64     `json:"temperature,omitempty"`
+	TopP             *float64     `json:"top_p,omitempty"`
+	TopK             *int         `json:"top_k,omitempty"`
+	MinP             *float64     `json:"min_p,omitempty"`
+	RepeatPenalty    *float64     `json:"repeat_penalty,omitempty"`
+	PresencePenalty  *float64     `json:"presence_penalty,omitempty"`
+	FrequencyPenalty *float64     `json:"frequency_penalty,omitempty"`
+	MaxTokens        *int         `json:"max_tokens,omitempty"`
+	Seed             *int         `json:"seed,omitempty"`
+	Stop             []string     `json:"stop,omitempty"`
+	CachePrompt      *bool        `json:"cache_prompt,omitempty"`
+	SlotID           *int         `json:"slot_id,omitempty"`
 }
 
 func ParseOpenAIChatRequest(raw []byte) (*ir.Request, error) {
@@ -57,10 +63,16 @@ func ParseOpenAIChatRequest(raw []byte) (*ir.Request, error) {
 		Model:  in.Model,
 		Stream: in.Stream,
 		Params: ir.GenerationParams{
-			Temperature: in.Temperature,
-			TopP:        in.TopP,
-			MaxTokens:   in.MaxTokens,
-			Stop:        in.Stop,
+			Temperature:      in.Temperature,
+			TopP:             in.TopP,
+			TopK:             in.TopK,
+			MinP:             in.MinP,
+			RepeatPenalty:    in.RepeatPenalty,
+			PresencePenalty:  in.PresencePenalty,
+			FrequencyPenalty: in.FrequencyPenalty,
+			MaxTokens:        in.MaxTokens,
+			Seed:             in.Seed,
+			Stop:             in.Stop,
 		},
 	}
 	for _, t := range in.Tools {
@@ -113,14 +125,20 @@ func ParseOpenAIChatRequest(raw []byte) (*ir.Request, error) {
 
 func EncodeOpenAIChatRequest(req *ir.Request, cachePrompt *bool, slotID *int) ([]byte, error) {
 	out := oaiRequest{
-		Model:       req.Model,
-		Stream:      req.Stream,
-		Temperature: req.Params.Temperature,
-		TopP:        req.Params.TopP,
-		MaxTokens:   req.Params.MaxTokens,
-		Stop:        req.Params.Stop,
-		CachePrompt: cachePrompt,
-		SlotID:      slotID,
+		Model:            req.Model,
+		Stream:           req.Stream,
+		Temperature:      req.Params.Temperature,
+		TopP:             req.Params.TopP,
+		TopK:             req.Params.TopK,
+		MinP:             req.Params.MinP,
+		RepeatPenalty:    req.Params.RepeatPenalty,
+		PresencePenalty:  req.Params.PresencePenalty,
+		FrequencyPenalty: req.Params.FrequencyPenalty,
+		MaxTokens:        req.Params.MaxTokens,
+		Seed:             req.Params.Seed,
+		Stop:             req.Params.Stop,
+		CachePrompt:      cachePrompt,
+		SlotID:           slotID,
 	}
 	if len(req.System) > 0 {
 		var sb strings.Builder

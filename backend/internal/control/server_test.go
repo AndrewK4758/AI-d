@@ -14,8 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/control"
 	"github.com/ak/aid/backend/internal/control/controlapi"
+	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/store/sqlite"
 )
 
@@ -352,4 +354,129 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 		t.Fatalf("expected 404 on repeat DELETE, got resp=%v err=%v", delAgainResp, err)
 	}
 	_ = delAgainResp.Body.Close()
+
+	// 13. PATCH /v1/sessions/{id} renames explicitly, supports auto_generate, rejects empty (400), and returns 404 on missing
+	patchReq, _ := http.NewRequest(http.MethodPatch, "http://unix/v1/sessions/"+forked.SessionId, strings.NewReader(`{"title":"Custom Name"}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchResp, err := client.Do(patchReq)
+	if err != nil || patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH explicit title: resp=%v err=%v", patchResp, err)
+	}
+	var patched controlapi.Session
+	if err := json.NewDecoder(patchResp.Body).Decode(&patched); err != nil {
+		t.Fatalf("decode patched session: %v", err)
+	}
+	_ = patchResp.Body.Close()
+	if patched.Title != "Custom Name" {
+		t.Fatalf("PATCH title = %q, want Custom Name", patched.Title)
+	}
+
+	autoReq, _ := http.NewRequest(http.MethodPatch, "http://unix/v1/sessions/"+forked.SessionId, strings.NewReader(`{"auto_generate":true}`))
+	autoReq.Header.Set("Content-Type", "application/json")
+	autoResp, err := client.Do(autoReq)
+	if err != nil || autoResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH auto_generate: resp=%v err=%v", autoResp, err)
+	}
+	var autoOut controlapi.Session
+	if err := json.NewDecoder(autoResp.Body).Decode(&autoOut); err != nil {
+		t.Fatalf("decode auto session: %v", err)
+	}
+	_ = autoResp.Body.Close()
+	if strings.TrimSpace(autoOut.Title) == "" {
+		t.Fatalf("expected non-empty auto-generated title, got %+v", autoOut)
+	}
+
+	badReq, _ := http.NewRequest(http.MethodPatch, "http://unix/v1/sessions/"+forked.SessionId, strings.NewReader(`{"title":"   "}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := client.Do(badReq)
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for blank title without auto_generate, got resp=%v err=%v", badResp, err)
+	}
+	_ = badResp.Body.Close()
+
+	missReq, _ := http.NewRequest(http.MethodPatch, "http://unix/v1/sessions/missing_ses_patch", strings.NewReader(`{"title":"Nope"}`))
+	missReq.Header.Set("Content-Type", "application/json")
+	missResp, err := client.Do(missReq)
+	if err != nil || missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing session PATCH, got resp=%v err=%v", missResp, err)
+	}
+	_ = missResp.Body.Close()
+
+	// 14. POST /v1/sessions/{id}/compact returns 503 when runtime is unattached
+	cmpResp, err := client.Post("http://unix/v1/sessions/"+forked.SessionId+"/compact", "application/json", strings.NewReader(`{}`))
+	if err != nil || cmpResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for compact without runtime, got resp=%v err=%v", cmpResp, err)
+	}
+	_ = cmpResp.Body.Close()
+}
+
+func TestControlServerGenerationValidationAndCompact(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := shortTempDir(t)
+	sockPath := filepath.Join(dir, "daemon.sock")
+	dbPath := filepath.Join(dir, "state.db")
+
+	db, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:                 cfg,
+		Store:                  db,
+		ArtifactsDir:           filepath.Join(dir, "artifacts"),
+		CompactionNCtxOverride: 8192,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer ln.Close()
+
+	srv := control.NewServer(control.ServerConfig{
+		ControlSocket: sockPath,
+		Store:         db,
+		Runtime:       mgr,
+	})
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Shutdown(context.Background()) }()
+
+	client := unixHTTPClient(sockPath)
+
+	badPayloads := []string{
+		`{"prompt":"hi","generation":{"temperature":2.5}}`,
+		`{"prompt":"hi","generation":{"top_p":0}}`,
+		`{"prompt":"hi","generation":{"top_k":-1}}`,
+		`{"prompt":"hi","generation":{"min_p":1.2}}`,
+		`{"prompt":"hi","generation":{"repeat_penalty":0}}`,
+		`{"prompt":"hi","generation":{"compact_threshold":0.99}}`,
+		`{"prompt":"hi","generation":{"max_tokens":0}}`,
+	}
+	for _, p := range badPayloads {
+		resp, err := client.Post("http://unix/v1/runs", "application/json", strings.NewReader(p))
+		if err != nil {
+			t.Fatalf("POST /v1/runs %s: %v", p, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /v1/runs %s status = %d, want 400", p, resp.StatusCode)
+		}
+	}
+
+	// Missing session compact -> 404.
+	missResp, err := client.Post("http://unix/v1/sessions/no_such_session/compact", "application/json", strings.NewReader(`{}`))
+	if err != nil || missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing session compact, got resp=%v err=%v", missResp, err)
+	}
+	_ = missResp.Body.Close()
 }
