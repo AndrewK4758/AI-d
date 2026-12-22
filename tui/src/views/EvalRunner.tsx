@@ -1,7 +1,8 @@
 import { Box, Text, useInput } from "ink";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { EvalModelSummary, EvalRunDetail, EvalRunSummary } from "../client/uds-client.js";
 import { layoutColumns, type ColumnDef } from "./columns.js";
+import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import { iconGlyph, progressBar, useIcons, useTheme } from "./theme.js";
 import { LoadStateBox, ScrollRail } from "./ui.js";
 
@@ -10,9 +11,13 @@ export interface EvalRunnerProps {
   activeDetail: EvalRunDetail | null;
   innerWidth?: number;
   viewportRows?: number;
+  bodyTopRow?: number;
+  mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   onRunEval?: (suiteName: string, mode: "replay" | "live") => void;
   onExportEval?: (evalRunId: string) => void;
+  onStepPage?: (delta: -1 | 1) => void;
+  onOpenHelp?: () => void;
 }
 
 export function EvalRunner({
@@ -20,15 +25,20 @@ export function EvalRunner({
   activeDetail,
   innerWidth = 92,
   viewportRows = 20,
+  bodyTopRow = 3,
+  mouseEvent = null,
   isActive,
   onRunEval,
   onExportEval,
+  onStepPage,
+  onOpenHelp,
 }: EvalRunnerProps): React.ReactElement {
   const th = useTheme();
   const icons = useIcons();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [showDiffs, setShowDiffs] = useState(false);
   const [failingOnly, setFailingOnly] = useState(false);
+  const lastMouseSeqRef = useRef(-1);
 
   const summaryRows = activeDetail?.summary_rows ?? runs[0]?.summary_rows ?? [];
   const suiteName = activeDetail?.suite_name ?? runs[0]?.suite_name ?? "tool-repair-v1";
@@ -37,9 +47,26 @@ export function EvalRunner({
   const visibleRows = failingOnly ? summaryRows.filter((r) => r.passed < r.total) : summaryRows;
 
   const clampedIdx = visibleRows.length === 0 ? 0 : Math.min(selectedIdx, visibleRows.length - 1);
-  const maxRows = Math.max(4, viewportRows - (showDiffs ? 10 : 5));
+  const maxRows = Math.max(3, viewportRows - (showDiffs ? 10 : 5));
   const scrollTop = Math.max(0, Math.min(visibleRows.length - maxRows, clampedIdx - Math.floor(maxRows / 2)));
   const page = visibleRows.slice(scrollTop, scrollTop + maxRows);
+  const tableDataStartRow = bodyTopRow + 3;
+
+  useEffect(() => {
+    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
+    lastMouseSeqRef.current = mouseEvent.seq;
+    const ev = mouseEvent.event;
+    if (ev.kind === "wheel_up" && visibleRows.length > 0) {
+      setSelectedIdx((i) => Math.max(0, i - 1));
+    } else if (ev.kind === "wheel_down" && visibleRows.length > 0) {
+      setSelectedIdx((i) => Math.min(visibleRows.length - 1, i + 1));
+    } else if (ev.kind === "press" && ev.button === "left") {
+      const idx = scrollTop + (ev.row - tableDataStartRow);
+      if (idx >= scrollTop && idx < scrollTop + page.length && visibleRows[idx]) {
+        setSelectedIdx(idx);
+      }
+    }
+  }, [isActive, mouseEvent, visibleRows, scrollTop, tableDataStartRow, page.length]);
 
   const columns: ColumnDef<EvalModelSummary>[] = useMemo(
     () => [
@@ -61,11 +88,19 @@ export function EvalRunner({
 
   useInput(
     (input, key) => {
-      if (!isActive) return;
-      if (input === "j" || key.downArrow) {
-        setSelectedIdx((i) => Math.min(Math.max(visibleRows.length - 1, 0), i + 1));
+      if (!isActive || isMouseSequence(input)) return;
+      if (input === "?") {
+        onOpenHelp?.();
+      } else if (key.leftArrow && onStepPage) {
+        onStepPage(-1);
+      } else if (key.rightArrow && onStepPage) {
+        onStepPage(1);
+      } else if (input === "j" || key.downArrow) {
+        const step = key.shift ? Math.max(1, Math.floor(maxRows / 2)) : 1;
+        setSelectedIdx((i) => Math.min(Math.max(visibleRows.length - 1, 0), i + step));
       } else if (input === "k" || key.upArrow) {
-        setSelectedIdx((i) => Math.max(0, i - 1));
+        const step = key.shift ? Math.max(1, Math.floor(maxRows / 2)) : 1;
+        setSelectedIdx((i) => Math.max(0, i - step));
       } else if (key.return) {
         setShowDiffs((v) => !v);
       } else if (input === "f") {
@@ -82,7 +117,7 @@ export function EvalRunner({
   );
 
   return (
-    <Box flexDirection="column" width={innerWidth}>
+    <Box flexDirection="column" width={innerWidth} flexGrow={1}>
       <Box justifyContent="space-between" width={innerWidth}>
         <Box gap={2}>
           <Text bold color={th.text}>
@@ -95,7 +130,7 @@ export function EvalRunner({
         {failingOnly && <Text color={th.warning} bold>failing only</Text>}
       </Box>
 
-      <Box marginTop={1} flexDirection="column">
+      <Box marginTop={1} flexDirection="column" flexGrow={1}>
         <LoadStateBox
           state={visibleRows.length === 0 ? "empty" : "content"}
           emptyTitle={failingOnly ? "No failing eval rows" : "No eval runs yet"}
@@ -152,6 +187,7 @@ export function EvalRunner({
           borderStyle="round"
           borderColor={failingResults.length > 0 ? th.warning : th.success}
           paddingX={1}
+          width={innerWidth}
         >
           <Text bold color={failingResults.length > 0 ? th.warning : th.success}>
             Failing cases ({failingResults.length})

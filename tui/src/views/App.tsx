@@ -1,4 +1,4 @@
-import { Box, Text, useApp, useInput, useStdout } from "ink";
+import { Box, Text, useApp, useInput } from "ink";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRequest,
@@ -23,10 +23,17 @@ import { CommandPalette, type PaletteCommand } from "./CommandPalette.js";
 import { EvalRunner } from "./EvalRunner.js";
 import { HelpModal } from "./HelpModal.js";
 import { InstancesHome } from "./InstancesHome.js";
-import { useRawSpecialKeys } from "./keys.js";
+import { isAltBracketLeft, isAltBracketRight, useRawSpecialKeys } from "./keys.js";
 import type { GraphicsMode } from "./kittyGraphics.js";
+import { useTerminalSize } from "./layout.js";
 import { MessagesDialog } from "./MessagesDialog.js";
 import { ModelPicker } from "./ModelPicker.js";
+import {
+  isMouseSequence,
+  useMouseTracking,
+  type MouseEvent,
+  type TaggedMouseEvent,
+} from "./mouse.js";
 import { ProxyInspector } from "./ProxyInspector.js";
 import { SettingsDialog } from "./SettingsDialog.js";
 import {
@@ -48,7 +55,7 @@ import {
   type IconStyle,
   type ThemeId,
 } from "./theme.js";
-import { AppStatusBar, ConfirmDialog } from "./ui.js";
+import { AppStatusBar, ConfirmDialog, computeStatusBarLayout } from "./ui.js";
 
 export type Route =
   | { page: "home" }
@@ -57,6 +64,8 @@ export type Route =
   | { page: "eval" };
 
 type ModalKind = "palette" | "models" | "settings" | "messages" | "stop_confirm" | "quit_confirm" | null;
+
+const PAGE_CYCLE: Array<"home" | "proxy" | "eval"> = ["home", "proxy", "eval"];
 
 export interface SessionAgentState {
   sessionId?: string;
@@ -93,6 +102,7 @@ export interface AppProps {
   models?: ProxyModelInfo[];
   workspaceRoot?: string;
   pendingApproval?: ApprovalRequest | null;
+  pendingApprovals?: ApprovalRequest[];
   budgetSummary?: string;
   compactedCount?: number;
   traces?: ProxyTrace[];
@@ -110,6 +120,7 @@ export interface AppProps {
   initialGraphicsMode?: GraphicsMode;
   graphicsSupported?: boolean;
   graphicsReason?: string;
+  mouseEnabled?: boolean;
   sessionStates?: Record<string, SessionAgentState>;
   homeLoading?: boolean;
   homeReloading?: boolean;
@@ -145,17 +156,16 @@ export interface AppProps {
 const PROFILE_ORDER: PolicyProfile[] = ["default-strict", "auto-edit", "plan-readonly"];
 
 const GLOBAL_HELP: Array<[string, string]> = [
-  ["Ctrl+G H", "Instances home"],
-  ["Ctrl+G A", "Active instance"],
-  ["Ctrl+G P", "Proxy inspector"],
-  ["Ctrl+G E", "Evals runner"],
-  ["Ctrl+G M", "Messages log"],
-  ["Ctrl+G T", "Settings"],
-  ["Ctrl+E", "Commands palette"],
+  ["Alt+[ / Alt+]", "Instances / Active chat"],
+  ["Alt+J", "Jump to waiting approval"],
+  ["Ctrl+K", "Approve pending action"],
+  ["Alt+P", "Command palette"],
   ["Ctrl+M", "Select model"],
   ["Ctrl+N", "New instance"],
-  ["Ctrl+Q", "Detach (prompts if draft)"],
-  ["F1", "Help for current area"],
+  ["Ctrl+L", "Refresh screen"],
+  ["Ctrl+C x2", "Detach (keeps daemon)"],
+  ["F1 / ?", "Help shortcuts & mouse"],
+  ["Click / Wheel", "Nav, select, open, scroll"],
 ];
 
 function routeKey(r: Route): string {
@@ -177,6 +187,7 @@ export function App({
   models = [],
   workspaceRoot = "",
   pendingApproval = null,
+  pendingApprovals = [],
   budgetSummary = "",
   compactedCount = 0,
   traces = [],
@@ -193,6 +204,7 @@ export function App({
   initialGraphicsMode = "auto",
   graphicsSupported = false,
   graphicsReason = "",
+  mouseEnabled = true,
   sessionStates,
   homeLoading = false,
   homeReloading = false,
@@ -232,12 +244,14 @@ export function App({
   const [localProfile, setLocalProfile] = useState<PolicyProfile>(policyProfile);
   const [modal, setModal] = useState<ModalKind>(null);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [goChordActive, setGoChordActive] = useState(false);
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [clearDraftSignal, setClearDraftSignal] = useState(0);
   const [statusLog, setStatusLog] = useState<StatusLogState>(createStatusLog);
   const [homeFiltering, setHomeFiltering] = useState(false);
   const [proxyFiltering, setProxyFiltering] = useState(false);
+  const [mouseEvent, setMouseEvent] = useState<TaggedMouseEvent | null>(null);
+  const mouseSeqRef = useRef(1);
+  const lastCtrlCRef = useRef(0);
   const lastExtMsgRef = useRef<{ seq: number; text: string }>({ seq: -1, text: "" });
 
   const composerStateRef = useRef<ComposerState>({
@@ -249,13 +263,8 @@ export function App({
   const slashTabConsumedRef = useRef(false);
 
   const { exit } = useApp();
-  const { stdout } = useStdout();
+  const { termWidth, termHeight, contentWidth, bodyHeight } = useTerminalSize();
   const th = getTheme(themeId);
-  const tty = stdout as { columns?: number; rows?: number } | undefined;
-  const termWidth = Math.max(80, Math.min(tty?.columns ?? 100, 160));
-  const termHeight = tty?.rows ?? 32;
-  const bodyHeight = Math.max(10, termHeight - 3);
-  const innerWidth = Math.max(40, termWidth - 2);
 
   const addMessage = useCallback(
     (kind: "reply" | "news", severity: "info" | "error", text: string) => {
@@ -265,7 +274,6 @@ export function App({
     [],
   );
 
-  // Sync external status messages from LiveShell / callers into MentalDesk status log.
   useEffect(() => {
     if (!statusMessage) return;
     if (statusMessageSeq === lastExtMsgRef.current.seq && statusMessage === lastExtMsgRef.current.text) {
@@ -273,13 +281,11 @@ export function App({
     }
     lastExtMsgRef.current = { seq: statusMessageSeq, text: statusMessage };
     const inferredErr =
-      statusMessageSeverity === "error" ||
-      /fail|error|exceeded/i.test(statusMessage);
+      statusMessageSeverity === "error" || /fail|error|exceeded/i.test(statusMessage);
     const kind = statusMessageKind ?? (inferredErr ? "news" : "reply");
     addMessage(kind, inferredErr ? "error" : "info", statusMessage);
   }, [statusMessage, statusMessageSeq, statusMessageSeverity, statusMessageKind, addMessage]);
 
-  // 5s timer sweep for replies and info news (error news stays until next key after 5s).
   useEffect(() => {
     const timer = setInterval(() => {
       setStatusLog((prev) => expireStatusMessages(prev));
@@ -299,7 +305,6 @@ export function App({
   }, [route, onRouteChange]);
 
   const navigate = useCallback((next: Route) => {
-    setGoChordActive(false);
     setModal(null);
     setHelpOpen(false);
     setRoute(next);
@@ -310,6 +315,15 @@ export function App({
       composerStateRef.current = { typing: false, slashCompleting: false, hasDraft: false };
     }
   }, []);
+
+  const stepPage = useCallback(
+    (delta: -1 | 1) => {
+      const idx = PAGE_CYCLE.indexOf(route.page === "agent" ? "home" : route.page);
+      const nextPage = PAGE_CYCLE[(idx + delta + PAGE_CYCLE.length) % PAGE_CYCLE.length]!;
+      navigate({ page: nextPage });
+    },
+    [route.page, navigate],
+  );
 
   const openSession = useCallback(
     (sessionId: string) => {
@@ -334,6 +348,21 @@ export function App({
     setComposerTyping(st.typing);
   }, []);
 
+  const allPendingApprovals = useMemo(() => {
+    const out = [...pendingApprovals];
+    if (pendingApproval && !out.some((a) => a.approval_id === pendingApproval.approval_id)) {
+      out.push(pendingApproval);
+    }
+    if (sessionStates) {
+      for (const st of Object.values(sessionStates)) {
+        if (st.pendingApproval && !out.some((a) => a.approval_id === st.pendingApproval!.approval_id)) {
+          out.push(st.pendingApproval);
+        }
+      }
+    }
+    return out;
+  }, [pendingApprovals, pendingApproval, sessionStates]);
+
   const currentAgentState =
     route.page === "agent" ? sessionStates?.[routeKey(route)] : undefined;
   const effectiveApproval = currentAgentState ? currentAgentState.pendingApproval : pendingApproval;
@@ -346,18 +375,102 @@ export function App({
       : undefined;
   const activeTitle = currentAgentState?.title || effectiveSession?.title || effectiveSession?.last_prompt || "";
 
+  const handleQuickDecideApproval = useCallback(
+    (ses: Session, decision: "approve_once" | "deny") => {
+      const ap = allPendingApprovals.find((a) => a.session_id === ses.session_id);
+      if (!ap || !onDecideApproval) {
+        addMessage("reply", "error", "Open instance to answer approval");
+        return;
+      }
+      onDecideApproval(ap.approval_id, decision, ses.session_id);
+    },
+    [allPendingApprovals, onDecideApproval, addMessage],
+  );
+
+  // Header nav hit-zones (row 1, 1-based inclusive columns)
+  const brandLabel = `${iconGlyph("brand", iconStyle)}AI-d`;
+  const instLabel = "Instances";
+  const proxyLabel = traces.length > 0 ? `Proxy (${traces.length})` : "Proxy";
+  const evalLabel = "Evals";
+  const navZones = useMemo(() => {
+    let col = 2 + brandLabel.length + 2; // paddingX=1 (col 1 blank) + brand + gap=2
+    const instStart = col;
+    const instEnd = col + instLabel.length - 1;
+    col = instEnd + 3; // gap=2
+    const proxyStart = col;
+    const proxyEnd = col + proxyLabel.length - 1;
+    col = proxyEnd + 3;
+    const evalStart = col;
+    const evalEnd = col + evalLabel.length - 1;
+    return {
+      home: [instStart, instEnd] as [number, number],
+      proxy: [proxyStart, proxyEnd] as [number, number],
+      eval: [evalStart, evalEnd] as [number, number],
+    };
+  }, [brandLabel, proxyLabel]);
+
+  const unreadErrors = unreadErrorCount(statusLog);
+  const statusZones = useMemo(
+    () => computeStatusBarLayout(termWidth, unreadErrors, th.name).zones,
+    [termWidth, unreadErrors, th.name],
+  );
+
+  const handleMouseEvent = useCallback(
+    (ev: MouseEvent) => {
+      if (ev.kind === "press" && ev.button === "left") {
+        // Top nav bar clicks (row 1)
+        if (ev.row === 1 && modal === null && !helpOpen) {
+          if (ev.col >= navZones.home[0] && ev.col <= navZones.home[1]) {
+            navigate({ page: "home" });
+            return;
+          }
+          if (route.page !== "agent") {
+            if (ev.col >= navZones.proxy[0] && ev.col <= navZones.proxy[1]) {
+              navigate({ page: "proxy" });
+              return;
+            }
+            if (ev.col >= navZones.eval[0] && ev.col <= navZones.eval[1]) {
+              navigate({ page: "eval" });
+              return;
+            }
+          }
+        }
+        // Bottom status bar clicks (row termHeight)
+        if (ev.row === termHeight) {
+          if (statusZones.help && ev.col >= statusZones.help[0] && ev.col <= statusZones.help[1]) {
+            setHelpOpen(true);
+            return;
+          }
+          if (statusZones.theme && ev.col >= statusZones.theme[0] && ev.col <= statusZones.theme[1]) {
+            setModal("settings");
+            return;
+          }
+          if (statusZones.warn && ev.col >= statusZones.warn[0] && ev.col <= statusZones.warn[1]) {
+            openMessages();
+            return;
+          }
+        }
+      }
+      setMouseEvent({ seq: mouseSeqRef.current++, event: ev });
+    },
+    [modal, helpOpen, navZones, route.page, navigate, termHeight, statusZones, openMessages],
+  );
+
+  useMouseTracking({ enabled: mouseEnabled, onEvent: handleMouseEvent });
+
   const availableCommands: PaletteCommand[] = useMemo(() => {
     const cmds: PaletteCommand[] = [
-      { id: "go_home", label: "Go to Instances", keys: "Ctrl+G H" },
-      { id: "go_proxy", label: "Go to Proxy", keys: "Ctrl+G P" },
-      { id: "go_eval", label: "Go to Evals", keys: "Ctrl+G E" },
+      { id: "go_home", label: "Go to Instances", keys: "Alt+[" },
+      { id: "go_agent", label: "Go to Active instance", keys: "Alt+]" },
+      { id: "go_proxy", label: "Go to Proxy", keys: "/proxy" },
+      { id: "go_eval", label: "Go to Evals", keys: "/eval" },
       { id: "new_instance", label: "New instance", keys: "Ctrl+N" },
       { id: "select_model", label: "Select model", keys: "Ctrl+M" },
-      { id: "open_messages", label: "Messages", keys: "Ctrl+G M" },
-      { id: "open_settings", label: "Settings", keys: "Ctrl+G T" },
+      { id: "open_messages", label: "Messages", keys: "/messages" },
+      { id: "open_settings", label: "Settings", keys: "/config" },
     ];
     if (route.page === "home") {
-      cmds.push({ id: "refresh_sessions", label: "Refresh instances", keys: "R" });
+      cmds.push({ id: "refresh_sessions", label: "Refresh instances", keys: "r" });
     }
     if (route.page === "agent") {
       cmds.push({ id: "clear_transcript", label: "Clear transcript", keys: "/clear" });
@@ -369,8 +482,8 @@ export function App({
         cmds.push({ id: "clear_queue", label: "Clear queued runs", keys: "/clearqueue" });
       }
     }
-    cmds.push({ id: "open_help", label: "Help", keys: "F1" });
-    cmds.push({ id: "quit", label: "Detach aid", keys: "Ctrl+Q" });
+    cmds.push({ id: "open_help", label: "Help shortcuts & mouse", keys: "F1 / ?" });
+    cmds.push({ id: "quit", label: "Detach AI-d", keys: "Ctrl+C x2" });
     return cmds;
   }, [route.page, effectiveStatus, currentAgentState?.queuedRuns, queuedRuns]);
 
@@ -379,6 +492,9 @@ export function App({
       switch (id) {
         case "go_home":
           navigate({ page: "home" });
+          break;
+        case "go_agent":
+          navigate({ page: "agent", sessionId: lastAgentSessionId });
           break;
         case "go_proxy":
           navigate({ page: "proxy" });
@@ -434,6 +550,7 @@ export function App({
     [
       addMessage,
       exit,
+      lastAgentSessionId,
       navigate,
       onCancelRun,
       onClearQueue,
@@ -460,7 +577,7 @@ export function App({
         setHelpOpen(true);
         return;
       }
-      if (lower === "/home") {
+      if (lower === "/home" || lower === "/agents") {
         navigate({ page: "home" });
         return;
       }
@@ -472,7 +589,7 @@ export function App({
         navigate({ page: "eval" });
         return;
       }
-      if (lower === "/settings") {
+      if (lower === "/settings" || lower === "/config") {
         setModal("settings");
         return;
       }
@@ -482,6 +599,11 @@ export function App({
       }
       if (lower === "/new") {
         openNewInstance();
+        return;
+      }
+      if (lower === "/branch" || lower === "/fork") {
+        if (sessionId) onForkSession?.(sessionId);
+        else addMessage("reply", "error", "Start a conversation before forking");
         return;
       }
       if (lower === "/clear") {
@@ -529,8 +651,8 @@ export function App({
         }
         return;
       }
-      if (lower === "/quit") {
-        if (composerStateRef.current.hasDraft) setModal("quit_confirm");
+      if (lower === "/detach" || lower === "/exit" || lower === "/quit") {
+        if (composerStateRef.current.hasDraft && lower !== "/detach") setModal("quit_confirm");
         else exit();
         return;
       }
@@ -542,6 +664,7 @@ export function App({
       navigate,
       onClearQueue,
       onClearTurns,
+      onForkSession,
       onPopQueued,
       onRefreshModels,
       onSteerRun,
@@ -551,7 +674,11 @@ export function App({
     ],
   );
 
-  // F1 opens Help from anywhere (including inside dialogs); inside Help it does nothing.
+  const requestExit = useCallback(() => {
+    if (composerStateRef.current.hasDraft) setModal("quit_confirm");
+    else exit();
+  }, [exit]);
+
   useRawSpecialKeys({
     isActive: true,
     onF1: () => {
@@ -561,41 +688,28 @@ export function App({
 
   useInput(
     (input, key) => {
-      if (helpOpen) {
+      if (helpOpen || isMouseSequence(input)) {
         return;
       }
 
       if (key.ctrl && input === "c") {
         if (route.page === "agent" && composerStateRef.current.hasDraft && !effectiveApproval && modal === null) {
           setClearDraftSignal((n) => n + 1);
+          lastCtrlCRef.current = 0;
           return;
         }
         if (route.page === "agent" && effectiveStatus === "running" && onCancelRun) {
           onCancelRun(route.sessionId);
+          lastCtrlCRef.current = 0;
           return;
         }
-        if (composerStateRef.current.hasDraft && modal === null) {
-          setModal("quit_confirm");
-          return;
+        const now = Date.now();
+        if (now - lastCtrlCRef.current <= 1500) {
+          exit();
+        } else {
+          lastCtrlCRef.current = now;
+          addMessage("reply", "info", "Press Ctrl+C again to detach");
         }
-        exit();
-        return;
-      }
-
-      // Active Ctrl+G Go chord swallows next key (does not clear status bar messages).
-      if (goChordActive) {
-        if (key.escape) {
-          setGoChordActive(false);
-          return;
-        }
-        const low = input.toLowerCase();
-        setGoChordActive(false);
-        if (low === "h") navigate({ page: "home" });
-        else if (low === "a") navigate({ page: "agent", sessionId: lastAgentSessionId });
-        else if (low === "p") navigate({ page: "proxy" });
-        else if (low === "e") navigate({ page: "eval" });
-        else if (low === "m") openMessages();
-        else if (low === "t") setModal("settings");
         return;
       }
 
@@ -603,18 +717,37 @@ export function App({
         return;
       }
 
-      // Any non-chord keystroke clears replies (and expired error news) per MentalDesk.
-      if (!(key.ctrl && input === "g")) {
-        setStatusLog((prev) => onStatusKeyPressed(prev));
-      }
+      // Clear replies (and expired error news) on any regular keypress.
+      setStatusLog((prev) => onStatusKeyPressed(prev));
 
-      if (key.ctrl && input === "g") {
-        setGoChordActive(true);
+      if (isAltBracketLeft(input, key)) {
+        navigate({ page: "home" });
         return;
       }
-      if (key.ctrl && input === "e") {
+      if (isAltBracketRight(input, key)) {
+        navigate({ page: "agent", sessionId: lastAgentSessionId });
+        return;
+      }
+      if (key.meta && input.toLowerCase() === "j") {
+        const waiting =
+          allPendingApprovals[0]?.session_id ??
+          sessions.find((s) => s.status === "waiting_approval")?.session_id;
+        if (waiting) openSession(waiting);
+        else addMessage("reply", "info", "No instances waiting for approval");
+        return;
+      }
+      if (key.meta && input.toLowerCase() === "p") {
         setModal("palette");
         return;
+      }
+      if (key.ctrl && input === "k") {
+        const hasQueuedHere =
+          route.page === "agent" && (currentAgentState?.queuedRuns ?? queuedRuns).length > 0;
+        if (!hasQueuedHere && allPendingApprovals.length > 0 && onDecideApproval) {
+          const ap = allPendingApprovals[0]!;
+          onDecideApproval(ap.approval_id, "approve_once", ap.session_id);
+          return;
+        }
       }
       if (key.ctrl && input === "m") {
         onRefreshModels?.();
@@ -625,9 +758,14 @@ export function App({
         openNewInstance();
         return;
       }
+      if (key.ctrl && input === "l") {
+        setStatusLog((prev) => ({ ...prev, activeId: null }));
+        onRefreshSessions?.();
+        addMessage("reply", "info", "Refreshed");
+        return;
+      }
       if (key.ctrl && input === "q") {
-        if (composerStateRef.current.hasDraft) setModal("quit_confirm");
-        else exit();
+        requestExit();
         return;
       }
 
@@ -638,7 +776,6 @@ export function App({
     { isActive: true },
   );
 
-  // Help content reflects EITHER the open dialog (single column) OR Everywhere + current screen.
   const helpSpec = (() => {
     if (modal === "palette") {
       return {
@@ -646,7 +783,7 @@ export function App({
         areaTitle: "Commands",
         areaEntries: [
           ["Type", "Filter by CamelHumps"],
-          ["Up/Down", "Move selection"],
+          ["Up/Down / Wheel", "Move selection"],
           ["Enter", "Run selected command"],
           ["Esc", "Cancel"],
         ] as Array<[string, string]>,
@@ -658,7 +795,7 @@ export function App({
         areaTitle: "Select model",
         areaEntries: [
           ["Type", "Filter models"],
-          ["Up/Down", "Move selection"],
+          ["Up/Down / Wheel", "Move selection"],
           ["Enter", "Select model"],
           ["Ctrl+R", "Refresh from proxy"],
           ["Esc", "Cancel"],
@@ -671,7 +808,7 @@ export function App({
         areaTitle: "Settings",
         areaEntries: [
           ["Up/Down", "Preview theme"],
-          ["Left/Right", "Preview icon style"],
+          ["Left/Right", "Preview icons / graphics"],
           ["Tab", "Move focus"],
           ["Ctrl+Enter", "Keep settings"],
           ["Esc", "Cancel & revert"],
@@ -683,7 +820,7 @@ export function App({
         dialogMode: true,
         areaTitle: "Messages",
         areaEntries: [
-          ["Up/Down", "Move selection"],
+          ["Up/Down / Wheel", "Move selection"],
           ["Esc", "Close"],
         ] as Array<[string, string]>,
       };
@@ -705,31 +842,31 @@ export function App({
         dialogMode: false,
         areaTitle: "Instances",
         areaEntries: [
-          ["Up/Down j/k", "Select instance"],
-          ["PgUp/PgDn", "Scroll page"],
+          ["Up/Down / Wheel", "Select instance"],
+          ["Click / Dbl-Click", "Select / open row"],
+          ["Space", "Preview digest dock"],
+          ["1 / 2 (in dock)", "Allow once / deny"],
           ["Enter", "Open instance"],
-          ["N", "New instance"],
-          ["F", "Fork instance"],
-          ["X", "Stop running instance"],
-          ["Ctrl+F /", "Filter list"],
-          ["R", "Refresh"],
+          ["n / p / s / F", "New / pin / stop / fork"],
+          ["/  s:needs w:dir", "Search & filter"],
+          ["Left / Right", "Switch page"],
         ] as Array<[string, string]>,
       };
     }
     if (route.page === "agent") {
       return {
         dialogMode: false,
-        areaTitle: "Instance",
+        areaTitle: "Prompt & Approval",
         areaEntries: [
           ["Enter", "Send prompt"],
-          ["Shift+Tab", "Cycle autonomy mode"],
-          ["Ctrl+R", "Send mode: queue/steer/now"],
-          ["Ctrl+S", "Inject steer now"],
-          ["Ctrl+K", "Pop queued / kill line"],
-          ["Ctrl+O", "Expand / fold tool calls"],
-          ["Ctrl+T", "Toggle thinking"],
-          ["PgUp/PgDn", "Scroll transcript"],
-          ["Esc", "Stop / blur / back home"],
+          ["Shift+Enter/Ctrl+J", "Insert newline"],
+          ["Shift+Tab", "Cycle mode"],
+          ["Alt+M", "Queue / steer / now"],
+          ["Ctrl+A / Ctrl+E", "Start / end of line"],
+          ["Ctrl+D / Ctrl+Z", "Fwd-del or exit / undo"],
+          ["Ctrl+O / Ctrl+T", "Tools / thinking"],
+          ["PgUp/PgDn / Wheel", "Scroll transcript"],
+          ["y/1 s n/2 Esc", "Allow / session / deny"],
         ] as Array<[string, string]>,
       };
     }
@@ -738,10 +875,10 @@ export function App({
         dialogMode: false,
         areaTitle: "Proxy",
         areaEntries: [
-          ["Up/Down j/k", "Select trace"],
-          ["Ctrl+F /", "Filter traces"],
-          ["c", "Save cassette"],
-          ["r", "Replay trace"],
+          ["Up/Down / Wheel", "Select trace"],
+          ["Left / Right", "Switch page"],
+          ["/", "Filter traces"],
+          ["c / r", "Save cassette / replay"],
         ] as Array<[string, string]>,
       };
     }
@@ -749,11 +886,10 @@ export function App({
       dialogMode: false,
       areaTitle: "Evals",
       areaEntries: [
-        ["Up/Down j/k", "Select model row"],
+        ["Up/Down / Wheel", "Select model row"],
+        ["Left / Right", "Switch page"],
         ["Enter", "Toggle failing diffs"],
-        ["f", "Filter failing only"],
-        ["R", "Run replay suite"],
-        ["e", "Export report JSON"],
+        ["f / R / e", "Filter / run / export"],
       ] as Array<[string, string]>,
     };
   })();
@@ -766,11 +902,11 @@ export function App({
     if (modal === "messages") return "Messages";
     if (modal === "stop_confirm") return "Stop instance";
     if (modal === "quit_confirm") return "Confirm";
-    if (route.page === "home") return homeFiltering ? "Filter" : "Instances";
-    if (route.page === "proxy") return proxyFiltering ? "Filter" : "Proxy";
+    if (route.page === "home") return homeFiltering ? "Search" : "Instances";
+    if (route.page === "proxy") return proxyFiltering ? "Search" : "Proxy";
     if (route.page === "eval") return "Evals";
     if (effectiveApproval) return "Approval";
-    return composerTyping ? "Composer" : "Instance";
+    return composerTyping ? "Prompt" : "Instance";
   })();
 
   const activeEntry = activeStatusEntry(statusLog);
@@ -783,13 +919,13 @@ export function App({
           ? `${traces.length} trace${traces.length === 1 ? "" : "s"}`
           : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"}`;
 
-  const bodyActive = modal === null && !helpOpen && !goChordActive;
+  const bodyActive = modal === null && !helpOpen;
 
   return (
     <ThemeContext.Provider value={th}>
       <IconContext.Provider value={iconStyle}>
         <Box flexDirection="column" width={termWidth} height={termHeight}>
-          {/* 1-row frameless top navigation header */}
+          {/* Full-width 1-row top navigation header (clickable tabs/breadcrumb) */}
           <Box
             width={termWidth}
             paddingX={1}
@@ -801,47 +937,45 @@ export function App({
             borderRight={false}
             borderColor={th.border}
           >
-            <Box gap={2}>
+            <Box gap={2} flexShrink={1}>
               <Text bold color={th.gold}>
-                {iconGlyph("brand", iconStyle)}AI-d
+                {brandLabel}
               </Text>
               {route.page === "agent" ? (
                 <Text>
-                  <Text color={th.readOnly}>Instances</Text>
+                  <Text color={th.readOnly}>{instLabel}</Text>
                   <Text color={th.muted}> › </Text>
                   <Text color={th.text} bold>
-                    {truncateText(activeTitle || route.sessionId || "New instance", 36)}
+                    {truncateText(activeTitle || route.sessionId || "New instance", Math.max(10, termWidth - 28))}
                   </Text>
                 </Text>
               ) : (
                 <>
                   <Text color={route.page === "home" ? th.gold : th.readOnly} bold={route.page === "home"}>
-                    Instances
+                    {instLabel}
                   </Text>
                   <Text color={route.page === "proxy" ? th.gold : th.readOnly} bold={route.page === "proxy"}>
-                    Proxy{traces.length > 0 ? ` (${traces.length})` : ""}
+                    {proxyLabel}
                   </Text>
                   <Text color={route.page === "eval" ? th.gold : th.readOnly} bold={route.page === "eval"}>
-                    Evals
+                    {evalLabel}
                   </Text>
                 </>
               )}
             </Box>
             <Text color={health.status === "ok" ? th.success : th.error}>
               ● {health.status}
-              <Text color={th.readOnly}>  •  v{health.version}</Text>
+              {termWidth >= 60 ? <Text color={th.readOnly}>  •  v{health.version}</Text> : null}
             </Text>
           </Box>
 
-          {/* Main full-screen routed page OR centered modal overlay */}
+          {/* Centered responsive main page column OR centered modal overlay */}
           <Box
             flexGrow={1}
             flexDirection="column"
-            paddingX={1}
-            paddingY={0}
-            justifyContent={modal !== null || helpOpen ? "center" : "flex-start"}
-            alignItems={modal !== null || helpOpen ? "center" : "flex-start"}
             width={termWidth}
+            justifyContent={modal !== null || helpOpen ? "center" : "flex-start"}
+            alignItems="center"
           >
             {helpOpen ? (
               <HelpModal
@@ -856,6 +990,9 @@ export function App({
             ) : modal === "palette" ? (
               <CommandPalette
                 commands={availableCommands}
+                maxWidth={termWidth}
+                maxHeight={bodyHeight}
+                mouseEvent={mouseEvent}
                 isActive={modal === "palette"}
                 onRun={runPaletteCommand}
                 onClose={() => setModal(null)}
@@ -864,6 +1001,9 @@ export function App({
               <ModelPicker
                 models={models}
                 activeModel={effectiveModel}
+                maxWidth={termWidth}
+                maxHeight={bodyHeight}
+                mouseEvent={mouseEvent}
                 isActive={modal === "models"}
                 onSelect={(id) => onSelectModel?.(id, route.page === "agent" ? route.sessionId : undefined)}
                 onRefresh={() => onRefreshModels?.()}
@@ -875,6 +1015,7 @@ export function App({
                 initialIconStyle={iconStyle}
                 initialGraphicsMode={graphicsMode}
                 graphicsReason={graphicsReason}
+                maxWidth={termWidth}
                 isActive={modal === "settings"}
                 onPreview={(t, ic, gm) => {
                   setThemeId(t);
@@ -899,6 +1040,9 @@ export function App({
             ) : modal === "messages" ? (
               <MessagesDialog
                 entries={statusLog.entries}
+                maxWidth={termWidth}
+                maxHeight={bodyHeight}
+                mouseEvent={mouseEvent}
                 isActive={modal === "messages"}
                 onClose={() => setModal(null)}
               />
@@ -906,13 +1050,14 @@ export function App({
               <ConfirmDialog
                 title="Stop instance"
                 lines={[
-                  `Stop "${truncateText(stopTarget.title || stopTarget.last_prompt || stopTarget.session_id, 52)}"?`,
+                  `Stop "${truncateText(stopTarget.title || stopTarget.last_prompt || stopTarget.session_id, 48)}"?`,
                   "The active run will be cancelled. Completed turns stay saved.",
                 ]}
                 actions={[
                   { id: "stop", label: "Ctrl+Enter Stop", variant: "danger", isConfirm: true },
                   { id: "cancel", label: "Esc Cancel", variant: "secondary", isCancel: true },
                 ]}
+                maxWidth={termWidth}
                 isActive={modal === "stop_confirm"}
                 onAction={(id) => {
                   if (id === "stop") {
@@ -927,13 +1072,14 @@ export function App({
               <ConfirmDialog
                 title="Unsaved draft"
                 lines={[
-                  "You have unsent text in the composer.",
+                  "You have unsent text in the prompt.",
                   "Discard it and detach? Running daemon jobs keep running.",
                 ]}
                 actions={[
                   { id: "discard", label: "Ctrl+Enter Discard", variant: "danger", isConfirm: true },
                   { id: "stay", label: "Esc Keep writing", variant: "secondary", isCancel: true },
                 ]}
+                maxWidth={termWidth}
                 isActive={modal === "quit_confirm"}
                 onAction={(id) => {
                   setModal(null);
@@ -947,26 +1093,30 @@ export function App({
                 lanes={health.lanes}
                 version={health.version}
                 daemonStatus={health.status}
-                traces={traces}
                 graphicsEnabled={graphicsEnabled}
                 loading={homeLoading}
                 reloading={homeReloading}
                 loadError={homeLoadError}
-                innerWidth={innerWidth}
+                innerWidth={contentWidth}
                 viewportRows={bodyHeight}
+                bodyTopRow={3}
+                mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onFilterFocusChange={setHomeFiltering}
                 onOpenSession={openSession}
                 onNewInstance={openNewInstance}
                 onForkSession={(sid) => onForkSession?.(sid)}
-                onRequestStopSession={(ses) => {
+                onStopSession={(ses) => {
                   if (ses.status === "running" || ses.status === "waiting_approval" || ses.status === "queued") {
-                    setStopTarget(ses);
-                    setModal("stop_confirm");
+                    onStopSession?.(ses);
+                    addMessage("reply", "info", `Stopped ${ses.session_id}`);
                   } else {
                     addMessage("reply", "info", "Instance is not running");
                   }
                 }}
+                onQuickDecideApproval={handleQuickDecideApproval}
+                onStepPage={stepPage}
+                onOpenHelp={() => setHelpOpen(true)}
                 onRefresh={() => onRefreshSessions?.()}
               />
             ) : route.page === "proxy" ? (
@@ -975,23 +1125,31 @@ export function App({
                 lanes={health.lanes}
                 traces={traces}
                 selectedDetail={selectedTraceDetail}
-                innerWidth={innerWidth}
+                innerWidth={contentWidth}
                 viewportRows={bodyHeight}
+                bodyTopRow={3}
+                mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onFilterFocusChange={setProxyFiltering}
                 onSelectTrace={onSelectTrace}
                 onSaveCassette={onSaveCassette}
                 onReplay={onReplayTrace}
+                onStepPage={stepPage}
+                onOpenHelp={() => setHelpOpen(true)}
               />
             ) : route.page === "eval" ? (
               <EvalRunner
                 runs={evalRuns}
                 activeDetail={activeEvalDetail}
-                innerWidth={innerWidth}
+                innerWidth={contentWidth}
                 viewportRows={bodyHeight}
+                bodyTopRow={3}
+                mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onRunEval={onRunEval}
                 onExportEval={onExportEval}
+                onStepPage={stepPage}
+                onOpenHelp={() => setHelpOpen(true)}
               />
             ) : (
               <AgentWorkspace
@@ -1014,8 +1172,9 @@ export function App({
                 pendingApproval={effectiveApproval}
                 budgetSummary={currentAgentState ? currentAgentState.budgetSummary : budgetSummary}
                 compactedCount={currentAgentState ? currentAgentState.compactedCount : compactedCount}
-                viewportRows={Math.max(8, bodyHeight - 4)}
-                innerWidth={innerWidth}
+                viewportRows={bodyHeight}
+                innerWidth={contentWidth}
+                mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 clearDraftSignal={clearDraftSignal}
                 injectedDraft={currentAgentState?.injectedDraft ?? null}
@@ -1045,19 +1204,19 @@ export function App({
                 }}
                 onOpenHelp={() => setHelpOpen(true)}
                 onBackHome={() => navigate({ page: "home" })}
+                onRequestExit={requestExit}
               />
             )}
           </Box>
 
-          {/* MentalDesk full-width bottom status bar */}
+          {/* Full-width bottom status bar (clickable ⚠ n, theme, F1 help) */}
           <AppStatusBar
             width={termWidth}
             focusRegion={focusRegion}
-            chordText={goChordActive ? "Ctrl+G…  (H home · A agent · P proxy · E evals · M messages · T settings)" : ""}
             messageText={activeEntry?.text ?? ""}
             messageSeverity={activeEntry?.severity ?? "info"}
             restingText={restingText}
-            unreadErrors={unreadErrorCount(statusLog)}
+            unreadErrors={unreadErrors}
             themeName={th.name}
           />
         </Box>

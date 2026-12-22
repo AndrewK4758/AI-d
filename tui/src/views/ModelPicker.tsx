@@ -1,14 +1,18 @@
 import { Box, Text, useInput } from "ink";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ProxyModelInfo } from "../client/uds-client.js";
 import { layoutColumns, type ColumnDef } from "./columns.js";
 import { filterAndRank } from "./listFilter.js";
+import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
 import { formatCtx, useTheme } from "./theme.js";
 import { AlertBlock, AppButton, PaintedInput, ScrollRail } from "./ui.js";
 
 export interface ModelPickerProps {
   models: ProxyModelInfo[];
   activeModel: string;
+  maxWidth?: number;
+  maxHeight?: number;
+  mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   onSelect: (modelId: string) => void;
   onRefresh: () => void;
@@ -26,6 +30,9 @@ interface PickerEntry {
 export function ModelPicker({
   models,
   activeModel,
+  maxWidth = 80,
+  maxHeight = 26,
+  mouseEvent = null,
   isActive,
   onSelect,
   onRefresh,
@@ -35,6 +42,10 @@ export function ModelPicker({
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const [alert, setAlert] = useState("");
+  const lastMouseSeqRef = useRef(-1);
+
+  const boxWidth = Math.max(38, Math.min(70, maxWidth - 4));
+  const maxRows = Math.max(3, Math.min(10, maxHeight - 10));
 
   const entries: PickerEntry[] = useMemo(() => {
     const out: PickerEntry[] = [
@@ -77,14 +88,24 @@ export function ModelPicker({
     }
   }, [filtered.length, selectedIdx]);
 
-  const maxRows = 10;
+  useEffect(() => {
+    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
+    lastMouseSeqRef.current = mouseEvent.seq;
+    const ev = mouseEvent.event;
+    if (ev.kind === "wheel_up" && filtered.length > 0) {
+      setSelectedIdx((i) => Math.max(0, i - 1));
+    } else if (ev.kind === "wheel_down" && filtered.length > 0) {
+      setSelectedIdx((i) => Math.min(filtered.length - 1, i + 1));
+    }
+  }, [isActive, mouseEvent, filtered.length]);
+
   const clampedIdx = filtered.length === 0 ? 0 : Math.min(selectedIdx, filtered.length - 1);
   const scrollTop = Math.max(0, Math.min(filtered.length - maxRows, clampedIdx - Math.floor(maxRows / 2)));
   const page = filtered.slice(scrollTop, scrollTop + maxRows);
 
   const columns: ColumnDef<PickerEntry>[] = useMemo(
     () => [
-      { id: "model", header: "MODEL", kind: "name", minWidth: 16, maxWidth: 28, value: (e) => e.label },
+      { id: "model", header: "MODEL", kind: "name", minWidth: 14, maxWidth: 28, value: (e) => e.label },
       { id: "ctx", header: "CTX", kind: "number", value: (e) => e.ctx },
       { id: "caps", header: "CAPS", kind: "text", minWidth: 6, maxWidth: 14, value: (e) => e.caps },
       { id: "state", header: "STATE", kind: "text", minWidth: 6, maxWidth: 8, value: (e) => e.state },
@@ -93,12 +114,12 @@ export function ModelPicker({
   );
 
   const hasScroll = filtered.length > maxRows;
-  const listWidth = 64 - (hasScroll ? 2 : 0);
+  const listWidth = Math.max(24, boxWidth - 6 - (hasScroll ? 2 : 0));
   const table = useMemo(() => layoutColumns(columns, filtered, listWidth), [columns, filtered, listWidth]);
 
   useInput(
     (input, key) => {
-      if (!isActive) return;
+      if (!isActive || isMouseSequence(input)) return;
       if (key.escape) {
         onClose();
         return;
@@ -149,7 +170,7 @@ export function ModelPicker({
         return;
       }
       if (input && !key.ctrl && !key.meta) {
-        const clean = input.replace(/\r/g, "");
+        const clean = stripMouseSequences(input).replace(/\r|\n/g, "");
         if (clean) {
           setQuery((q) => q.slice(0, cursor) + clean + q.slice(cursor));
           setCursor((c) => c + clean.length);
@@ -167,7 +188,7 @@ export function ModelPicker({
       borderColor={th.border}
       paddingX={2}
       paddingY={1}
-      width={70}
+      width={boxWidth}
     >
       <Box justifyContent="space-between">
         <Text bold color={th.text}>
@@ -182,6 +203,7 @@ export function ModelPicker({
           cursor={cursor}
           placeholder="Type to filter"
           focused={isActive}
+          maxWidth={Math.max(16, boxWidth - 6)}
         />
       </Box>
 
@@ -229,7 +251,7 @@ export function ModelPicker({
         <ScrollRail totalRows={filtered.length} viewportRows={maxRows} scrollTop={scrollTop} />
       </Box>
 
-      <Box marginTop={1} justifyContent="flex-end" gap={2}>
+      <Box marginTop={1} justifyContent="flex-end" gap={2} flexWrap="wrap">
         <AppButton label="Enter Select" variant="primary" disabled={filtered.length === 0} />
         <AppButton label="Ctrl+R Refresh" variant="secondary" />
         <AppButton label="Esc Cancel" variant="secondary" />

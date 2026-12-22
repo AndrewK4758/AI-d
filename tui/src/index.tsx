@@ -149,6 +149,7 @@ interface LiveShellProps {
   initialGraphicsMode: GraphicsMode;
   graphicsSupported: boolean;
   graphicsReason: string;
+  mouseEnabled: boolean;
   persistUI: boolean;
 }
 
@@ -175,10 +176,12 @@ function LiveShell({
   initialGraphicsMode,
   graphicsSupported,
   graphicsReason,
+  mouseEnabled,
   persistUI,
 }: LiveShellProps): React.ReactElement {
   const [sessions, setSessions] = useState<Session[]>(initialSessions);
   const [traces, setTraces] = useState<ProxyTrace[]>(initialTraces);
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>(initialApprovals);
   const [evalRuns, setEvalRuns] = useState<EvalRunSummary[]>(initialEvals);
   const [activeEvalDetail, setActiveEvalDetail] = useState<EvalRunDetail | null>(null);
   const [detail, setDetail] = useState<ProxyTraceDetail | null>(null);
@@ -444,9 +447,11 @@ function LiveShell({
               break;
             case "run.approval.required":
               if (skey) {
+                const ap = approvalFromPayload(ev);
+                setApprovals((prev) => [...prev.filter((a) => a.approval_id !== ap.approval_id), ap]);
                 updateSession(skey, (p) => ({
                   ...p,
-                  pendingApproval: approvalFromPayload(ev),
+                  pendingApproval: ap,
                   activeStatus: "waiting_approval",
                 }));
               }
@@ -454,6 +459,8 @@ function LiveShell({
               break;
             case "run.approval.resolved":
               if (skey) {
+                const resolvedId = String(ev.payload.approval_id ?? "");
+                setApprovals((prev) => prev.filter((a) => a.approval_id !== resolvedId));
                 updateSession(skey, (p) => ({
                   ...p,
                   pendingApproval: null,
@@ -541,6 +548,7 @@ function LiveShell({
         if (refreshApprovals) {
           listApprovals(socketPath)
             .then((list) => {
+              setApprovals(list);
               const cur = routeRef.current;
               if (cur.page === "agent" && cur.sessionId) {
                 const match = list.find((a) => a.session_id === cur.sessionId) ?? null;
@@ -810,10 +818,12 @@ function LiveShell({
       const key = sessionId ?? DRAFT_KEY;
       decideApproval(socketPath, approvalId, decision)
         .then((res) => {
+          setApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
           updateSession(key, (p) => ({ ...p, pendingApproval: null }));
           refreshSessionsList(true);
           emitStatus(`Approval ${res.approval_id.slice(0, 10)}: ${res.status}`);
           return listApprovals(socketPath).then((list) => {
+            setApprovals(list);
             const next = list.find((a) => a.session_id === sessionId) ?? null;
             if (next) updateSession(key, (p) => ({ ...p, pendingApproval: next, activeStatus: "waiting_approval" }));
           });
@@ -889,6 +899,7 @@ function LiveShell({
     <App
       health={initialHealth}
       sessions={sessions}
+      pendingApprovals={approvals}
       activeModel={activeModel}
       models={models}
       workspaceRoot={workspaceRoot}
@@ -907,6 +918,7 @@ function LiveShell({
       initialGraphicsMode={graphicsMode}
       graphicsSupported={graphicsSupported}
       graphicsReason={graphicsReason}
+      mouseEnabled={mouseEnabled}
       sessionStates={sessionStates}
       homeReloading={homeReloading}
       homeLoadError={homeLoadError}
@@ -1000,6 +1012,7 @@ async function main(): Promise<void> {
     : args.includes("--graphics")
       ? "on"
       : savedGraphicsMode;
+  const mouseEnabled = !args.includes("--no-mouse");
 
   render(
     <LiveShell
@@ -1018,6 +1031,7 @@ async function main(): Promise<void> {
       initialGraphicsMode={effectiveGraphicsMode}
       graphicsSupported={gfxDetect.supported}
       graphicsReason={gfxDetect.reason}
+      mouseEnabled={mouseEnabled}
       persistUI={!noRestore}
     />,
     {

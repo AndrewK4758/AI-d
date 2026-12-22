@@ -1,8 +1,9 @@
 import { Box, Text, useInput } from "ink";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ProxyTrace, ProxyTraceDetail } from "../client/uds-client.js";
 import { layoutColumns, type ColumnDef } from "./columns.js";
 import { filterAndRank } from "./listFilter.js";
+import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
 import { deriveAppSchemes, iconGlyph, useIcons, useTheme } from "./theme.js";
 import { formatAge } from "./times.js";
 import { LoadStateBox, PaintedInput, ScrollRail } from "./ui.js";
@@ -14,11 +15,15 @@ export interface ProxyInspectorProps {
   selectedDetail: ProxyTraceDetail | null;
   innerWidth?: number;
   viewportRows?: number;
+  bodyTopRow?: number;
+  mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   onFilterFocusChange?: (filtering: boolean) => void;
   onSelectTrace?: (traceId: string) => void;
   onSaveCassette?: (traceId: string) => void;
   onReplay?: (trace: ProxyTrace) => void;
+  onStepPage?: (delta: -1 | 1) => void;
+  onOpenHelp?: () => void;
 }
 
 function shortDialect(d: string): string {
@@ -36,11 +41,15 @@ export function ProxyInspector({
   selectedDetail,
   innerWidth = 92,
   viewportRows = 20,
+  bodyTopRow = 3,
+  mouseEvent = null,
   isActive,
   onFilterFocusChange,
   onSelectTrace,
   onSaveCassette,
   onReplay,
+  onStepPage,
+  onOpenHelp,
 }: ProxyInspectorProps): React.ReactElement {
   const th = useTheme();
   const appSchemes = deriveAppSchemes(th);
@@ -50,6 +59,7 @@ export function ProxyInspector({
   const [filterQuery, setFilterQuery] = useState("");
   const [filterCursor, setFilterCursor] = useState(0);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const lastMouseSeqRef = useRef(-1);
 
   useEffect(() => {
     onFilterFocusChange?.(filterOpen && filterFocused);
@@ -85,9 +95,27 @@ export function ProxyInspector({
     }
   }, [selected?.trace_id, onSelectTrace]);
 
-  const maxRows = Math.max(4, viewportRows - (filterOpen ? 10 : 8));
+  const maxRows = Math.max(3, viewportRows - (filterOpen ? 10 : 8));
   const scrollTop = Math.max(0, Math.min(visibleTraces.length - maxRows, clampedIdx - Math.floor(maxRows / 2)));
   const page = visibleTraces.slice(scrollTop, scrollTop + maxRows);
+  const tableDataStartRow = bodyTopRow + 1 + (filterOpen ? 2 : 0) + 2;
+
+  useEffect(() => {
+    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
+    lastMouseSeqRef.current = mouseEvent.seq;
+    const ev = mouseEvent.event;
+    if (ev.kind === "wheel_up" && visibleTraces.length > 0) {
+      setSelectedIdx((i) => Math.max(0, i - 1));
+    } else if (ev.kind === "wheel_down" && visibleTraces.length > 0) {
+      setSelectedIdx((i) => Math.min(visibleTraces.length - 1, i + 1));
+    } else if (ev.kind === "press" && ev.button === "left") {
+      const idx = scrollTop + (ev.row - tableDataStartRow);
+      if (idx >= scrollTop && idx < scrollTop + page.length && visibleTraces[idx]) {
+        setSelectedIdx(idx);
+        setFilterFocused(false);
+      }
+    }
+  }, [isActive, mouseEvent, visibleTraces, scrollTop, tableDataStartRow, page.length]);
 
   const nowMs = Date.now();
   const columns: ColumnDef<ProxyTrace>[] = useMemo(
@@ -111,7 +139,7 @@ export function ProxyInspector({
 
   useInput(
     (input, key) => {
-      if (!isActive) return;
+      if (!isActive || isMouseSequence(input)) return;
 
       if (key.ctrl && input === "f") {
         setFilterOpen(true);
@@ -149,7 +177,7 @@ export function ProxyInspector({
           return;
         }
         if (input && !key.ctrl && !key.meta) {
-          const clean = input.replace(/\r/g, "");
+          const clean = stripMouseSequences(input).replace(/\r|\n/g, "");
           if (clean) {
             setFilterQuery((q) => q.slice(0, filterCursor) + clean + q.slice(filterCursor));
             setFilterCursor((c) => c + clean.length);
@@ -163,15 +191,23 @@ export function ProxyInspector({
         setFilterOpen(true);
         setFilterFocused(true);
         setFilterCursor(filterQuery.length);
+      } else if (input === "?") {
+        onOpenHelp?.();
       } else if (key.escape && filterOpen) {
         setFilterOpen(false);
         setFilterFocused(false);
         setFilterQuery("");
         setFilterCursor(0);
+      } else if (key.leftArrow && onStepPage) {
+        onStepPage(-1);
+      } else if (key.rightArrow && onStepPage) {
+        onStepPage(1);
       } else if ((input === "j" || key.downArrow) && visibleTraces.length > 0) {
-        setSelectedIdx((i) => Math.min(visibleTraces.length - 1, i + 1));
+        const step = key.shift ? Math.max(1, Math.floor(maxRows / 2)) : 1;
+        setSelectedIdx((i) => Math.min(visibleTraces.length - 1, i + step));
       } else if ((input === "k" || key.upArrow) && visibleTraces.length > 0) {
-        setSelectedIdx((i) => Math.max(0, i - 1));
+        const step = key.shift ? Math.max(1, Math.floor(maxRows / 2)) : 1;
+        setSelectedIdx((i) => Math.max(0, i - step));
       } else if (input === "c" && selected && onSaveCassette) {
         onSaveCassette(selected.trace_id);
       } else if (input === "r" && selected && onReplay) {
@@ -189,10 +225,9 @@ export function ProxyInspector({
   };
 
   return (
-    <Box flexDirection="column" width={innerWidth}>
-      {/* Compact proxy & lane status row */}
-      <Box justifyContent="space-between" width={innerWidth}>
-        <Box gap={2}>
+    <Box flexDirection="column" width={innerWidth} flexGrow={1}>
+      <Box justifyContent="space-between" width={innerWidth} flexWrap="wrap">
+        <Box gap={2} flexWrap="wrap">
           <Text bold color={th.text}>
             Proxy
           </Text>
@@ -215,13 +250,14 @@ export function ProxyInspector({
         <Box marginTop={1} justifyContent="space-between" width={innerWidth}>
           <Box gap={2}>
             <Text color={th.subtext} bold>
-              Filter
+              Search
             </Text>
             <PaintedInput
               value={filterQuery}
               cursor={filterCursor}
               placeholder="Type to filter"
               focused={filterFocused && isActive}
+              maxWidth={Math.max(16, innerWidth - 22)}
             />
           </Box>
           <Text color={th.readOnly}>
@@ -230,7 +266,7 @@ export function ProxyInspector({
         </Box>
       )}
 
-      <Box marginTop={1} flexDirection="column">
+      <Box marginTop={1} flexDirection="column" flexGrow={1}>
         <LoadStateBox
           state={traces.length === 0 ? "empty" : "content"}
           emptyTitle="No proxy traces yet"
@@ -285,7 +321,6 @@ export function ProxyInspector({
         </LoadStateBox>
       </Box>
 
-      {/* Selected trace detail */}
       {selected && (
         <Box
           marginTop={1}
@@ -293,8 +328,9 @@ export function ProxyInspector({
           borderStyle="round"
           borderColor={th.border}
           paddingX={1}
+          width={innerWidth}
         >
-          <Box justifyContent="space-between">
+          <Box justifyContent="space-between" flexWrap="wrap">
             <Text color={th.text} bold>
               {selected.trace_id}
               <Text color={th.readOnly}>  prefix {selected.prefix_hash.slice(0, 12)}  hops {selected.fallback_hops}</Text>

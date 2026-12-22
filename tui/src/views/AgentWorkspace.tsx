@@ -8,8 +8,9 @@ import type {
   SteerRecord,
   StepItem,
 } from "../client/uds-client.js";
-import { isCtrlEnterKey, useRawSpecialKeys } from "./keys.js";
+import { isCtrlEnterKey, isNewlineKey, useRawSpecialKeys } from "./keys.js";
 import { MarkdownText } from "./MarkdownText.js";
+import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
 import {
   deriveAppSchemes,
   formatCtx,
@@ -66,6 +67,7 @@ export interface AgentWorkspaceProps {
   compactedCount?: number;
   viewportRows?: number;
   innerWidth?: number;
+  mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   clearDraftSignal?: number;
   injectedDraft?: { seq: number; text: string } | null;
@@ -81,9 +83,12 @@ export interface AgentWorkspaceProps {
   onOpenModelPicker?: () => void;
   onOpenHelp?: () => void;
   onBackHome?: () => void;
+  onRequestExit?: () => void;
 }
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
+  { cmd: "/agents", desc: "Open Instances list", complete: "/agents" },
+  { cmd: "/home", desc: "Return to Instances list", complete: "/home" },
   { cmd: "/steer", desc: "Inject steering into active run", complete: "/steer " },
   { cmd: "/now", desc: "Interrupt turn & redirect run", complete: "/now " },
   { cmd: "/queue", desc: "Enqueue follow-up run", complete: "/queue " },
@@ -92,15 +97,19 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
   { cmd: "/model", desc: "Switch active model", complete: "/model " },
   { cmd: "/models", desc: "Open model picker", complete: "/models" },
   { cmd: "/mode", desc: "strict | auto-edit | plan", complete: "/mode " },
-  { cmd: "/home", desc: "Return to Instances list", complete: "/home" },
+  { cmd: "/branch", desc: "Fork current instance", complete: "/branch" },
+  { cmd: "/fork", desc: "Fork current instance", complete: "/fork" },
   { cmd: "/proxy", desc: "Open Proxy screen", complete: "/proxy" },
   { cmd: "/eval", desc: "Open Evals screen", complete: "/eval" },
+  { cmd: "/config", desc: "Open Settings dialog", complete: "/config" },
   { cmd: "/settings", desc: "Open Settings dialog", complete: "/settings" },
   { cmd: "/messages", desc: "Open Messages log", complete: "/messages" },
   { cmd: "/new", desc: "Start a new instance", complete: "/new" },
   { cmd: "/clear", desc: "Clear visible transcript", complete: "/clear" },
-  { cmd: "/help", desc: "Open Help (F1)", complete: "/help" },
-  { cmd: "/quit", desc: "Detach TUI (daemon keeps running)", complete: "/quit" },
+  { cmd: "/help", desc: "Show shortcuts & mouse", complete: "/help" },
+  { cmd: "/detach", desc: "Detach (daemon keeps running)", complete: "/detach" },
+  { cmd: "/exit", desc: "Detach TUI", complete: "/exit" },
+  { cmd: "/quit", desc: "Detach TUI", complete: "/quit" },
 ];
 
 const SEND_MODES: ComposerSendMode[] = ["queue", "steer", "interrupt"];
@@ -145,7 +154,7 @@ function summarizeToolArgs(rawArgs: string): string {
     if (typeof obj.file_name === "string") return obj.file_name;
     if (Array.isArray(obj.steps)) return `${obj.steps.length} steps`;
   } catch {
-    // Non-JSON summary; fall through to trimmed string.
+    // Non-JSON summary.
   }
   return truncateText(rawArgs, 48);
 }
@@ -184,12 +193,7 @@ function buildDisplayEntries(turns: TurnItem[], expanded: boolean): DisplayEntry
     const item = turns[i]!;
     if (item.role !== "tool") {
       const lines = item.text ? item.text.split("\n").length : 1;
-      out.push({
-        key: item.id,
-        kind: item.role,
-        item,
-        estimatedRows: lines + 2,
-      });
+      out.push({ key: item.id, kind: item.role, item, estimatedRows: lines + 2 });
       i++;
       continue;
     }
@@ -200,8 +204,6 @@ function buildDisplayEntries(turns: TurnItem[], expanded: boolean): DisplayEntry
       continue;
     }
 
-    // MentalDesk tool-run folding: collapse consecutive non-failed tool events into one ▸ row,
-    // while keeping failed calls on their own separate ▸ ... (failed) row.
     const run: TurnItem[] = [];
     while (i < turns.length && turns[i]!.role === "tool") {
       run.push(turns[i]!);
@@ -252,6 +254,16 @@ function nextWordIndex(text: string, cursor: number): number {
   return i;
 }
 
+function lineStartIndex(text: string, cursor: number): number {
+  const prevNl = text.lastIndexOf("\n", Math.max(0, cursor - 1));
+  return prevNl === -1 ? 0 : prevNl + 1;
+}
+
+function lineEndIndex(text: string, cursor: number): number {
+  const nextNl = text.indexOf("\n", cursor);
+  return nextNl === -1 ? text.length : nextNl;
+}
+
 export function AgentWorkspace({
   sessionTitle = "",
   sessionId,
@@ -272,8 +284,9 @@ export function AgentWorkspace({
   pendingApproval,
   budgetSummary = "",
   compactedCount = 0,
-  viewportRows = 18,
+  viewportRows = 22,
   innerWidth = 92,
+  mouseEvent = null,
   isActive,
   clearDraftSignal = 0,
   injectedDraft = null,
@@ -289,6 +302,7 @@ export function AgentWorkspace({
   onOpenModelPicker,
   onOpenHelp,
   onBackHome,
+  onRequestExit,
 }: AgentWorkspaceProps): React.ReactElement {
   const th = useTheme();
   const appSchemes = deriveAppSchemes(th);
@@ -297,12 +311,13 @@ export function AgentWorkspace({
   const [showThinking, setShowThinking] = useState(false);
   const [toolVerbose, setToolVerbose] = useState(false);
   const [showFullDiff, setShowFullDiff] = useState(false);
-  const [approvalFocus, setApprovalFocus] = useState(2); // 0: Allow once, 1: Allow session, 2: Deny (safe default)
+  const [approvalFocus, setApprovalFocus] = useState(2); // 0: Allow once, 1: Allow session, 2: Deny
   const [approvalAlert, setApprovalAlert] = useState("");
   const [typing, setTyping] = useState(true);
   const [sendMode, setSendMode] = useState<ComposerSendMode>("queue");
   const [draft, setDraft] = useState("");
   const [cursor, setCursor] = useState(0);
+  const undoStackRef = useRef<Array<{ draft: string; cursor: number }>>([]);
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
   const savedDraftRef = useRef("");
@@ -311,10 +326,11 @@ export function AgentWorkspace({
   const localRunStartRef = useRef<number>(Date.now());
   const lastClearSignalRef = useRef(clearDraftSignal);
   const lastInjectedSeqRef = useRef<number>(-1);
+  const lastMouseSeqRef = useRef(-1);
 
   useEffect(() => {
     if (pendingApproval) {
-      setApprovalFocus(2); // MentalDesk: focus never starts on Allow
+      setApprovalFocus(2);
       setApprovalAlert("");
     }
   }, [pendingApproval?.approval_id]);
@@ -328,7 +344,7 @@ export function AgentWorkspace({
   }, [activeStatus, activeStartedAtMs]);
 
   const slashMatches = useMemo(() => {
-    if (!draft.startsWith("/")) return [];
+    if (!draft.startsWith("/") || draft.includes("\n")) return [];
     const first = draft.split(/\s+/)[0] ?? "";
     if (draft.includes(" ")) return [];
     return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(first.toLowerCase()));
@@ -340,12 +356,13 @@ export function AgentWorkspace({
   useEffect(() => {
     if (clearDraftSignal !== lastClearSignalRef.current) {
       lastClearSignalRef.current = clearDraftSignal;
+      undoStackRef.current.push({ draft, cursor });
       setDraft("");
       setCursor(0);
       setHistoryIdx(-1);
       onComposerStateChange?.({ typing, slashCompleting: false, hasDraft: false });
     }
-  }, [clearDraftSignal, typing, onComposerStateChange]);
+  }, [clearDraftSignal, typing, draft, cursor, onComposerStateChange]);
 
   useEffect(() => {
     if (injectedDraft && injectedDraft.seq !== lastInjectedSeqRef.current) {
@@ -372,16 +389,38 @@ export function AgentWorkspace({
     }
   }, [displayEntries.length, scrollOffset]);
 
+  // Mouse wheel scrolling + click-to-focus composer
+  useEffect(() => {
+    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
+    lastMouseSeqRef.current = mouseEvent.seq;
+    const ev = mouseEvent.event;
+    if (ev.kind === "wheel_up" && displayEntries.length > 0) {
+      setScrollOffset((o) => Math.min(Math.max(0, displayEntries.length - 1), o + 3));
+    } else if (ev.kind === "wheel_down") {
+      setScrollOffset((o) => Math.max(0, o - 3));
+    } else if (ev.kind === "press" && ev.button === "left" && !pendingApproval && !typing) {
+      setTyping(true);
+    }
+  }, [isActive, mouseEvent, displayEntries.length, pendingApproval, typing]);
+
   const modelMeta = useMemo(() => models.find((m) => m.id === activeModel), [models, activeModel]);
   const modelCtx = formatCtx(modelMeta?.contextWindow);
 
-  const setDraftAndCursor = (nextDraft: string, nextCursor: number) => {
+  const pushUndo = () => {
+    const stk = undoStackRef.current;
+    stk.push({ draft, cursor });
+    if (stk.length > 40) stk.shift();
+  };
+
+  const setDraftAndCursor = (nextDraft: string, nextCursor: number, recordUndo = true) => {
+    if (recordUndo && nextDraft !== draft) pushUndo();
     const clamped = Math.max(0, Math.min(nextDraft.length, nextCursor));
     const nextSlash =
       typing &&
       !pendingApproval &&
       nextDraft.startsWith("/") &&
       !nextDraft.includes(" ") &&
+      !nextDraft.includes("\n") &&
       SLASH_COMMANDS.some((c) => c.cmd.startsWith(nextDraft.toLowerCase()));
     onComposerStateChange?.({
       typing: typing && !pendingApproval,
@@ -406,16 +445,15 @@ export function AgentWorkspace({
 
   useInput(
     (input, key) => {
-      if (!isActive) return;
+      if (!isActive || isMouseSequence(input)) return;
 
-      // HITL approval dialog follows MentalDesk Dialog buttons rules:
-      // Ctrl+Enter allows once, S allows session, Esc denies, Enter does NOTHING.
+      // Antigravity tool confirmation keys + safe button focus (starts on Deny, Enter ignored).
       if (pendingApproval) {
-        if (key.escape) {
+        if (key.escape || input === "n" || input === "2") {
           triggerApprovalAction(2);
           return;
         }
-        if (isCtrlEnterKey(input, key)) {
+        if (isCtrlEnterKey(input, key) || (key.ctrl && input === "k") || input === "y" || input === "1") {
           triggerApprovalAction(0);
           return;
         }
@@ -435,14 +473,12 @@ export function AgentWorkspace({
           return;
         }
         const low = input.toLowerCase();
-        if (low === "s") {
-          triggerApprovalAction(1);
-        } else if (low === "i") {
-          setShowFullDiff((v) => !v);
-        }
+        if (low === "s" || low === "a") triggerApprovalAction(1);
+        else if (low === "i") setShowFullDiff((v) => !v);
         return;
       }
 
+      // Antigravity global prompt/view shortcuts
       if (key.ctrl && input === "t") {
         setShowThinking((v) => !v);
         return;
@@ -451,20 +487,16 @@ export function AgentWorkspace({
         setToolVerbose((v) => !v);
         return;
       }
-      if (key.ctrl && input === "r") {
+      if (key.meta && input.toLowerCase() === "m") {
         setSendMode((m) => SEND_MODES[(SEND_MODES.indexOf(m) + 1) % SEND_MODES.length]!);
         return;
       }
-      if (key.ctrl && input === "k") {
-        if (queuedRuns.length > 0 && onPopQueued) {
-          const popped = onPopQueued();
-          if (typeof popped === "string" && popped) {
-            setDraftAndCursor(popped, popped.length);
-          } else if (popped && typeof popped === "object" && "prompt" in popped) {
-            setDraftAndCursor(popped.prompt, popped.prompt.length);
-          }
-        } else if (typing && cursor < draft.length) {
-          setDraftAndCursor(draft.slice(0, cursor), cursor);
+      if (key.ctrl && input === "k" && queuedRuns.length > 0 && onPopQueued) {
+        const popped = onPopQueued();
+        if (typeof popped === "string" && popped) {
+          setDraftAndCursor(popped, popped.length);
+        } else if (popped && typeof popped === "object" && "prompt" in popped) {
+          setDraftAndCursor(popped.prompt, popped.prompt.length);
         }
         return;
       }
@@ -472,12 +504,12 @@ export function AgentWorkspace({
         onCyclePolicyProfile();
         return;
       }
-      if (key.pageUp && displayEntries.length > 0) {
-        setScrollOffset((o) => Math.min(Math.max(0, displayEntries.length - 1), o + 3));
+      if ((key.pageUp || (key.upArrow && key.shift)) && displayEntries.length > 0) {
+        setScrollOffset((o) => Math.min(Math.max(0, displayEntries.length - 1), o + (key.shift ? 2 : 4)));
         return;
       }
-      if (key.pageDown) {
-        setScrollOffset((o) => Math.max(0, o - 3));
+      if (key.pageDown || (key.downArrow && key.shift)) {
+        setScrollOffset((o) => Math.max(0, o - (key.shift ? 2 : 4)));
         return;
       }
 
@@ -487,13 +519,24 @@ export function AgentWorkspace({
             onCancelRun();
             return;
           }
-          onComposerStateChange?.({ typing: false, slashCompleting: false, hasDraft: draft.length > 0 });
-          setTyping(false);
+          if (draft.length > 0) {
+            setDraftAndCursor("", 0);
+            return;
+          }
+          onBackHome?.();
+          return;
+        }
+        if (input === "?" && draft.length === 0) {
+          onOpenHelp?.();
           return;
         }
         if (key.tab && !key.shift && slashCompleting && slashMatches[0]) {
           onSlashTabConsumed?.();
           setDraftAndCursor(slashMatches[0].complete, slashMatches[0].complete.length);
+          return;
+        }
+        if (isNewlineKey(input, key)) {
+          setDraftAndCursor(draft.slice(0, cursor) + "\n" + draft.slice(cursor), cursor + 1);
           return;
         }
         if (key.ctrl && input === "s" && activeStatus === "running") {
@@ -504,9 +547,22 @@ export function AgentWorkspace({
           }
           return;
         }
+        if (key.ctrl && input === "d") {
+          if (draft.length === 0) {
+            onRequestExit?.();
+          } else if (cursor < draft.length) {
+            setDraftAndCursor(draft.slice(0, cursor) + draft.slice(cursor + 1), cursor);
+          }
+          return;
+        }
+        if ((key.ctrl && input === "_") || (key.ctrl && input === "z")) {
+          const prev = undoStackRef.current.pop();
+          if (prev) setDraftAndCursor(prev.draft, prev.cursor, false);
+          return;
+        }
         if (key.return) {
           const text = draft.trim();
-          setDraftAndCursor("", 0);
+          setDraftAndCursor("", 0, false);
           setHistoryIdx(-1);
           savedDraftRef.current = "";
           if (text) {
@@ -522,6 +578,10 @@ export function AgentWorkspace({
               onSubmitPrompt?.(text);
             }
           }
+          return;
+        }
+        if (key.leftArrow && key.meta && draft.length === 0 && cursor === 0) {
+          onBackHome?.();
           return;
         }
         if (key.leftArrow && (key.ctrl || key.meta)) {
@@ -549,11 +609,11 @@ export function AgentWorkspace({
           return;
         }
         if (key.home || (key.ctrl && input === "a")) {
-          setCursor(0);
+          setCursor((c) => lineStartIndex(draft, c));
           return;
         }
         if (key.end || (key.ctrl && input === "e")) {
-          setCursor(draft.length);
+          setCursor((c) => lineEndIndex(draft, c));
           return;
         }
         if (key.ctrl && input === "u") {
@@ -565,31 +625,31 @@ export function AgentWorkspace({
           setDraftAndCursor(draft.slice(0, cut) + draft.slice(cursor), cut);
           return;
         }
-        if (key.upArrow && history.length > 0 && !slashCompleting) {
+        if (key.upArrow && history.length > 0 && !slashCompleting && !draft.includes("\n")) {
           if (historyIdx === -1) {
             savedDraftRef.current = draft;
             const nextIdx = history.length - 1;
             const entry = history[nextIdx] ?? "";
             setHistoryIdx(nextIdx);
-            setDraftAndCursor(entry, entry.length);
+            setDraftAndCursor(entry, entry.length, false);
           } else if (historyIdx > 0) {
             const nextIdx = historyIdx - 1;
             const entry = history[nextIdx] ?? "";
             setHistoryIdx(nextIdx);
-            setDraftAndCursor(entry, entry.length);
+            setDraftAndCursor(entry, entry.length, false);
           }
           return;
         }
-        if (key.downArrow && historyIdx !== -1 && !slashCompleting) {
+        if (key.downArrow && historyIdx !== -1 && !slashCompleting && !draft.includes("\n")) {
           if (historyIdx < history.length - 1) {
             const nextIdx = historyIdx + 1;
             const entry = history[nextIdx] ?? "";
             setHistoryIdx(nextIdx);
-            setDraftAndCursor(entry, entry.length);
+            setDraftAndCursor(entry, entry.length, false);
           } else {
             setHistoryIdx(-1);
             const restored = savedDraftRef.current;
-            setDraftAndCursor(restored, restored.length);
+            setDraftAndCursor(restored, restored.length, false);
           }
           return;
         }
@@ -600,7 +660,7 @@ export function AgentWorkspace({
           return;
         }
         if (input && !key.ctrl && !key.meta) {
-          const clean = input.replace(/\r/g, "");
+          const clean = stripMouseSequences(input).replace(/\r/g, "");
           if (clean) {
             setDraftAndCursor(draft.slice(0, cursor) + clean + draft.slice(cursor), cursor + clean.length);
           }
@@ -608,7 +668,6 @@ export function AgentWorkspace({
         return;
       }
 
-      // Instance nav mode (composer blurred)
       if (key.escape || key.backspace) {
         onBackHome?.();
       } else if (input === "t") {
@@ -642,11 +701,12 @@ export function AgentWorkspace({
   const visibleEntries: DisplayEntry[] = [];
   let usedRows = 0;
   const chromeRows =
-    (activeThinking || activeText || activeStatus === "running" ? 5 : 0) +
+    5 +
+    (activeThinking || activeText || activeStatus === "running" ? 4 : 0) +
     (pendingApproval ? 9 : 0) +
     (steps.length > 0 ? Math.min(steps.length + 2, 7) : 0) +
     (queuedRuns.length > 0 || steers.length > 0 ? 4 : 0);
-  const maxTurnRows = Math.max(4, viewportRows - chromeRows);
+  const maxTurnRows = Math.max(3, viewportRows - chromeRows);
   for (let i = endIdx - 1; i >= 0; i--) {
     const ent = displayEntries[i];
     if (!ent) continue;
@@ -681,267 +741,266 @@ export function AgentWorkspace({
   const displayTitle = sessionTitle || sessionId || "New instance";
   const hasScrollbar = displayEntries.length > visibleEntries.length;
   const runElapsedMs = Math.max(0, nowMs - (activeStartedAtMs > 0 ? activeStartedAtMs : localRunStartRef.current));
+  const composerPrefix = activeStatus === "running" ? `[${sendMode.toUpperCase()}] ❯ ` : "❯ ";
 
   return (
-    <Box flexDirection="column" width={innerWidth}>
+    <Box flexDirection="column" width={innerWidth} flexGrow={1}>
       {/* Compact metadata strip */}
       <Box justifyContent="space-between" width={innerWidth}>
-        <Box gap={1}>
+        <Box gap={1} flexShrink={1}>
           <Text bold color={th.text}>
-            {truncateText(displayTitle, Math.max(16, Math.floor(innerWidth * 0.45)))}
+            {truncateText(displayTitle, Math.max(12, Math.floor(innerWidth * 0.45)))}
           </Text>
           <Text color={th.readOnly}>
-            {activeModel || "default"}
-            {modelCtx ? ` (${modelCtx})` : ""}
+            {truncateText(`${activeModel || "default"}${modelCtx ? ` (${modelCtx})` : ""}`, Math.max(8, Math.floor(innerWidth * 0.25)))}
           </Text>
         </Box>
-        <Box gap={2}>
+        <Box gap={2} flexShrink={0}>
           <Text color={profileColor}>{profileLabel}</Text>
-          {compactedCount > 0 && <Text color={th.violet}>compacted {compactedCount}</Text>}
-          {budgetSummary ? <Text color={th.success}>{budgetSummary}</Text> : null}
+          {compactedCount > 0 && innerWidth >= 68 && <Text color={th.violet}>compacted {compactedCount}</Text>}
+          {budgetSummary && innerWidth >= 78 ? <Text color={th.success}>{budgetSummary}</Text> : null}
         </Box>
       </Box>
 
-      {/* Empty state */}
-      {isEmpty && (
-        <Box marginTop={1} flexDirection="column" paddingX={1}>
-          <Text color={th.subtext}>
-            Ready on <Text color={th.gold} bold>{activeModel || "default (config route)"}</Text>
-            {modelCtx ? <Text color={th.readOnly}> ({modelCtx} ctx)</Text> : null}
-          </Text>
-          <Text color={th.readOnly}>
-            http://{proxyListen}
-            {workspaceRoot ? `  •  ${truncateText(workspaceRoot, Math.max(16, innerWidth - 34))}` : ""}
-            {`  •  ${sessions.length} instance${sessions.length === 1 ? "" : "s"}`}
-          </Text>
-        </Box>
-      )}
+      {/* Scrollable transcript / empty area grows so composer anchors cleanly at the bottom */}
+      <Box flexDirection="column" flexGrow={1} width={innerWidth}>
+        {isEmpty && (
+          <Box marginTop={1} flexDirection="column" paddingX={1}>
+            <Text color={th.subtext}>
+              Ready on <Text color={th.gold} bold>{activeModel || "default (config route)"}</Text>
+              {modelCtx ? <Text color={th.readOnly}> ({modelCtx} ctx)</Text> : null}
+            </Text>
+            <Text color={th.readOnly}>
+              http://{proxyListen}
+              {workspaceRoot && innerWidth >= 56 ? `  •  ${truncateText(workspaceRoot, Math.max(12, innerWidth - 36))}` : ""}
+              {`  •  ${sessions.length} instance${sessions.length === 1 ? "" : "s"}`}
+            </Text>
+          </Box>
+        )}
 
-      {/* Transcript with MentalDesk tool-run folding + auto scrollbar */}
-      {displayEntries.length > 0 && (
-        <Box marginTop={1} flexDirection="row" width={innerWidth}>
-          <Box flexDirection="column" flexGrow={1} paddingRight={hasScrollbar ? 1 : 0}>
-            {visibleEntries.map((ent) => {
-              if (ent.kind === "user" && ent.item) {
-                return (
-                  <Box key={ent.key} marginBottom={1}>
-                    <Text color={th.text}>
-                      <Text bold color={th.gold}>❯ </Text>
-                      {ent.item.text}
-                    </Text>
-                  </Box>
-                );
-              }
-              if (ent.kind === "tool_folded") {
-                return (
-                  <Box key={ent.key}>
-                    <Text color={th.muted}>
-                      ▸ {truncateText(ent.label ?? "", Math.max(20, innerWidth - 12))}
-                      {ent.extraCount && ent.extraCount > 0 ? ` (+${ent.extraCount})` : ""}
-                    </Text>
-                  </Box>
-                );
-              }
-              if (ent.kind === "tool_failed") {
-                return (
-                  <Box key={ent.key}>
-                    <Text color={th.error}>
-                      ▸ {truncateText(ent.label ?? "", Math.max(20, innerWidth - 8))}
-                    </Text>
-                  </Box>
-                );
-              }
-              if (ent.kind === "tool_single" && ent.item) {
-                const isRes = ent.item.text.includes(" -> ");
-                return (
-                  <Box key={ent.key}>
-                    <Text color={isRes ? th.readOnly : th.success}>
-                      {isRes ? "  ⎿ " : "▸ "}
-                      <Text color={ent.item.text.includes(" -> error:") ? th.error : th.subtext}>
-                        {truncateText(ent.item.text, Math.max(20, innerWidth - 8))}
+        {displayEntries.length > 0 && (
+          <Box marginTop={1} flexDirection="row" width={innerWidth}>
+            <Box flexDirection="column" flexGrow={1} paddingRight={hasScrollbar ? 1 : 0}>
+              {visibleEntries.map((ent) => {
+                if (ent.kind === "user" && ent.item) {
+                  return (
+                    <Box key={ent.key} marginBottom={1}>
+                      <Text color={th.text}>
+                        <Text bold color={th.gold}>❯ </Text>
+                        {ent.item.text}
                       </Text>
+                    </Box>
+                  );
+                }
+                if (ent.kind === "tool_folded") {
+                  return (
+                    <Box key={ent.key}>
+                      <Text color={th.muted}>
+                        ▸ {truncateText(ent.label ?? "", Math.max(16, innerWidth - 12))}
+                        {ent.extraCount && ent.extraCount > 0 ? ` (+${ent.extraCount})` : ""}
+                      </Text>
+                    </Box>
+                  );
+                }
+                if (ent.kind === "tool_failed") {
+                  return (
+                    <Box key={ent.key}>
+                      <Text color={th.error}>
+                        ▸ {truncateText(ent.label ?? "", Math.max(16, innerWidth - 8))}
+                      </Text>
+                    </Box>
+                  );
+                }
+                if (ent.kind === "tool_single" && ent.item) {
+                  const isRes = ent.item.text.includes(" -> ");
+                  return (
+                    <Box key={ent.key}>
+                      <Text color={isRes ? th.readOnly : th.success}>
+                        {isRes ? "  ⎿ " : "▸ "}
+                        <Text color={ent.item.text.includes(" -> error:") ? th.error : th.subtext}>
+                          {truncateText(ent.item.text, Math.max(16, innerWidth - 8))}
+                        </Text>
+                      </Text>
+                    </Box>
+                  );
+                }
+                return (
+                  <Box key={ent.key} flexDirection="column" marginBottom={1}>
+                    <Text color={th.teal} bold>
+                      {iconGlyph("brand", icons)}AI-d
                     </Text>
+                    <Box paddingLeft={2} flexDirection="column">
+                      <MarkdownText text={ent.item?.text ?? ""} />
+                    </Box>
                   </Box>
                 );
-              }
-              return (
-                <Box key={ent.key} flexDirection="column" marginBottom={1}>
-                  <Text color={th.teal} bold>
-                    {iconGlyph("brand", icons)}aid
-                  </Text>
+              })}
+            </Box>
+            <ScrollRail
+              totalRows={displayEntries.length}
+              viewportRows={visibleEntries.length}
+              scrollTop={Math.max(0, endIdx - visibleEntries.length)}
+            />
+          </Box>
+        )}
+
+        {(activeThinking || activeText) && (
+          <Box marginTop={1} flexDirection="column">
+            {activeThinking && (
+              <Box flexDirection="column" marginBottom={activeText ? 1 : 0}>
+                <Text color={th.violet}>
+                  ▎ Thought ({activeThinking.length} chars) {showThinking ? "▾" : "▸"}
+                </Text>
+                {showThinking && (
                   <Box paddingLeft={2} flexDirection="column">
-                    <MarkdownText text={ent.item?.text ?? ""} />
+                    <Text color={th.subtext}>{activeThinking}</Text>
                   </Box>
+                )}
+              </Box>
+            )}
+            {activeText && (
+              <Box flexDirection="column">
+                <Text color={th.teal} bold>
+                  {iconGlyph("brand", icons)}AI-d
+                </Text>
+                <Box paddingLeft={2} flexDirection="column">
+                  <MarkdownText text={activeText} />
                 </Box>
+              </Box>
+            )}
+          </Box>
+        )}
+
+        {steps.length > 0 && (
+          <Box
+            marginTop={1}
+            flexDirection="column"
+            borderStyle="round"
+            borderColor={th.border}
+            paddingX={1}
+            width={innerWidth}
+          >
+            <Text bold color={th.gold}>
+              Steps {doneSteps}/{steps.length}{" "}
+              <Text color={th.success}>{progressBar(doneSteps, steps.length, 8)}</Text>
+            </Text>
+            {steps.slice(0, 8).map((st, idx) => {
+              const glyph =
+                st.status === "done"
+                  ? iconGlyph("done", icons)
+                  : st.status === "in_progress"
+                    ? iconGlyph("running", icons)
+                    : st.status === "failed"
+                      ? iconGlyph("failed", icons)
+                      : st.status === "skipped"
+                        ? iconGlyph("skipped", icons)
+                        : iconGlyph("pending", icons);
+              const color =
+                st.status === "done"
+                  ? th.success
+                  : st.status === "in_progress"
+                    ? th.gold
+                    : st.status === "failed"
+                      ? th.error
+                      : th.readOnly;
+              return (
+                <Text key={`${idx}-${st.title}`} color={color} bold={st.status === "in_progress"}>
+                  {glyph}
+                  {truncateText(st.title, Math.max(12, innerWidth - 6))}
+                </Text>
               );
             })}
           </Box>
-          <ScrollRail
-            totalRows={displayEntries.length}
-            viewportRows={visibleEntries.length}
-            scrollTop={Math.max(0, endIdx - visibleEntries.length)}
-          />
-        </Box>
-      )}
+        )}
 
-      {/* Collapsible Thinking & streaming output */}
-      {(activeThinking || activeText) && (
-        <Box marginTop={1} flexDirection="column">
-          {activeThinking && (
-            <Box flexDirection="column" marginBottom={activeText ? 1 : 0}>
-              <Text color={th.violet}>
-                ▎ Thought ({activeThinking.length} chars) {showThinking ? "▾" : "▸"}
+        {pendingApproval && (
+          <Box
+            marginTop={1}
+            flexDirection="column"
+            borderStyle="round"
+            borderColor={th.warning}
+            paddingX={2}
+            paddingY={1}
+            width={innerWidth}
+          >
+            <Box justifyContent="space-between" flexWrap="wrap">
+              <Text bold color={th.warning}>
+                Approval required [{pendingApproval.capability_tier}]
               </Text>
-              {showThinking && (
-                <Box paddingLeft={2} flexDirection="column">
-                  <Text color={th.subtext}>{activeThinking}</Text>
-                </Box>
-              )}
+              <Text color={th.readOnly}>{pendingApproval.sandbox_profile}</Text>
             </Box>
-          )}
-          {activeText && (
-            <Box flexDirection="column">
-              <Text color={th.teal} bold>
-                {iconGlyph("brand", icons)}aid
-              </Text>
-              <Box paddingLeft={2} flexDirection="column">
-                <MarkdownText text={activeText} />
+            <Text color={th.text}>
+              Tool: <Text bold color={th.info}>{pendingApproval.tool_name}</Text>
+            </Text>
+            <Text color={th.subtext}>
+              {truncateText(pendingApproval.args_summary, Math.max(18, innerWidth - 8))}
+            </Text>
+            {shownDiffLines.length > 0 && (
+              <Box
+                marginTop={1}
+                flexDirection="column"
+                borderStyle="single"
+                borderColor={th.border}
+                paddingX={1}
+              >
+                {shownDiffLines.map(renderDiffLine)}
+                {!showFullDiff && diffLines.length > shownDiffLines.length && (
+                  <Text color={th.readOnly}>… {diffLines.length - shownDiffLines.length} more lines (i expand)</Text>
+                )}
               </Box>
+            )}
+            <Box marginTop={1} justifyContent="flex-end" gap={2} flexWrap="wrap">
+              <AppButton label="y / 1 Allow once" variant="primary" focused={approvalFocus === 0} />
+              <AppButton label="s Allow session" variant="secondary" focused={approvalFocus === 1} />
+              <AppButton label="n / 2 Deny" variant="secondary" focused={approvalFocus === 2} />
             </Box>
-          )}
-        </Box>
-      )}
+            <AlertBlock message={approvalAlert} severity="error" />
+          </Box>
+        )}
 
-      {/* Antigravity live steps checklist */}
-      {steps.length > 0 && (
-        <Box
-          marginTop={1}
-          flexDirection="column"
-          borderStyle="round"
-          borderColor={th.border}
-          paddingX={1}
-        >
-          <Text bold color={th.gold}>
-            Steps {doneSteps}/{steps.length}{" "}
-            <Text color={th.success}>{progressBar(doneSteps, steps.length, 8)}</Text>
-          </Text>
-          {steps.slice(0, 8).map((st, idx) => {
-            const glyph =
-              st.status === "done"
-                ? iconGlyph("done", icons)
-                : st.status === "in_progress"
-                  ? iconGlyph("running", icons)
-                  : st.status === "failed"
-                    ? iconGlyph("failed", icons)
-                    : st.status === "skipped"
-                      ? iconGlyph("skipped", icons)
-                      : iconGlyph("pending", icons);
-            const color =
-              st.status === "done"
-                ? th.success
-                : st.status === "in_progress"
-                  ? th.gold
-                  : st.status === "failed"
-                    ? th.error
-                    : th.readOnly;
-            return (
-              <Text key={`${idx}-${st.title}`} color={color} bold={st.status === "in_progress"}>
-                {glyph}
-                {st.title}
+        {(steers.length > 0 || queuedRuns.length > 0) && (
+          <Box marginTop={1} flexDirection="column" paddingX={1}>
+            {steers.slice(-3).map((sr) => (
+              <Text key={sr.steer_id} color={sr.applied ? th.success : th.gold}>
+                ↪ Steer [{sr.mode}]: "{truncateText(sr.message, Math.max(16, innerWidth - 36))}"{" "}
+                <Text color={sr.applied ? th.success : th.warning}>{sr.applied ? "applied" : "pending"}</Text>
               </Text>
-            );
-          })}
-        </Box>
-      )}
-
-      {/* HITL Approval Dialog (MentalDesk Dialog buttons: no hint row, focus starts on Deny, Enter ignored) */}
-      {pendingApproval && (
-        <Box
-          marginTop={1}
-          flexDirection="column"
-          borderStyle="round"
-          borderColor={th.warning}
-          paddingX={2}
-          paddingY={1}
-        >
-          <Box justifyContent="space-between">
-            <Text bold color={th.warning}>
-              Approval required [{pendingApproval.capability_tier}]
-            </Text>
-            <Text color={th.readOnly}>{pendingApproval.sandbox_profile}</Text>
+            ))}
+            {queuedRuns.length > 0 && (
+              <Box flexDirection="column">
+                <Text color={th.info}>Queued ({queuedRuns.length})</Text>
+                {queuedRuns.slice(0, 3).map((q) => (
+                  <Text key={q.run_id} color={th.subtext}>
+                    {"  "}
+                    {q.queue_position}. "{truncateText(q.prompt, Math.max(16, innerWidth - 14))}"
+                  </Text>
+                ))}
+              </Box>
+            )}
           </Box>
-          <Text color={th.text}>
-            Tool: <Text bold color={th.info}>{pendingApproval.tool_name}</Text>
-          </Text>
-          <Text color={th.subtext}>
-            {truncateText(pendingApproval.args_summary, Math.max(24, innerWidth - 8))}
-          </Text>
-          {shownDiffLines.length > 0 && (
-            <Box
-              marginTop={1}
-              flexDirection="column"
-              borderStyle="single"
-              borderColor={th.border}
-              paddingX={1}
-            >
-              {shownDiffLines.map(renderDiffLine)}
-              {!showFullDiff && diffLines.length > shownDiffLines.length && (
-                <Text color={th.readOnly}>… {diffLines.length - shownDiffLines.length} more lines (I expand)</Text>
-              )}
-            </Box>
-          )}
-          <Box marginTop={1} justifyContent="flex-end" gap={2}>
-            <AppButton label="Ctrl+Enter Allow once" variant="primary" focused={approvalFocus === 0} />
-            <AppButton label="S Allow session" variant="secondary" focused={approvalFocus === 1} />
-            <AppButton label="Esc Deny" variant="secondary" focused={approvalFocus === 2} />
-          </Box>
-          <AlertBlock message={approvalAlert} severity="error" />
-        </Box>
-      )}
+        )}
 
-      {/* Queue & Steer Dock */}
-      {(steers.length > 0 || queuedRuns.length > 0) && (
-        <Box marginTop={1} flexDirection="column" paddingX={1}>
-          {steers.slice(-3).map((sr) => (
-            <Text key={sr.steer_id} color={sr.applied ? th.success : th.gold}>
-              ↪ Steer [{sr.mode}]: "{truncateText(sr.message, Math.max(20, innerWidth - 36))}"{" "}
-              <Text color={sr.applied ? th.success : th.warning}>{sr.applied ? "applied" : "pending"}</Text>
-            </Text>
-          ))}
-          {queuedRuns.length > 0 && (
-            <Box flexDirection="column">
-              <Text color={th.info}>Queued ({queuedRuns.length})</Text>
-              {queuedRuns.slice(0, 3).map((q) => (
-                <Text key={q.run_id} color={th.subtext}>
-                  {"  "}
-                  {q.queue_position}. "{truncateText(q.prompt, Math.max(20, innerWidth - 14))}"
+        {slashCompleting && (
+          <Box
+            marginTop={1}
+            flexDirection="column"
+            borderStyle="single"
+            borderColor={th.border}
+            paddingX={1}
+            width={innerWidth}
+          >
+            {slashMatches.slice(0, 6).map((entry, idx) => (
+              <Text key={entry.cmd}>
+                <Text color={idx === 0 ? th.gold : th.success} bold={idx === 0}>
+                  {idx === 0 ? "▸ " : "  "}
+                  {entry.cmd}
                 </Text>
-              ))}
-            </Box>
-          )}
-        </Box>
-      )}
-
-      {/* Slash Command Autocomplete */}
-      {slashCompleting && (
-        <Box
-          marginTop={1}
-          flexDirection="column"
-          borderStyle="single"
-          borderColor={th.border}
-          paddingX={1}
-        >
-          {slashMatches.slice(0, 6).map((entry, idx) => (
-            <Text key={entry.cmd}>
-              <Text color={idx === 0 ? th.gold : th.success} bold={idx === 0}>
-                {idx === 0 ? "▸ " : "  "}
-                {entry.cmd}
+                <Text color={th.readOnly}>  {truncateText(entry.desc, Math.max(10, innerWidth - entry.cmd.length - 8))}</Text>
               </Text>
-              <Text color={th.readOnly}>  {entry.desc}</Text>
-            </Text>
-          ))}
-        </Box>
-      )}
+            ))}
+          </Box>
+        )}
+      </Box>
 
       {/* Work-you-started row while active run is executing */}
       {activeStatus === "running" && !pendingApproval && (
@@ -953,9 +1012,9 @@ export function AgentWorkspace({
         </Box>
       )}
 
-      {/* Composer with MentalDesk painted non-blinking block caret */}
+      {/* Centered full-width responsive query/composer box */}
       <Box
-        marginTop={1}
+        width={innerWidth}
         borderStyle="round"
         borderColor={pendingApproval ? th.border : isActive && typing ? th.gold : th.border}
         paddingX={1}
@@ -964,16 +1023,15 @@ export function AgentWorkspace({
           <PaintedInput
             value={draft}
             cursor={cursor}
-            placeholder={activeStatus === "running" ? "Follow-up or steer…" : "Ask aid or type / for commands"}
+            placeholder={activeStatus === "running" ? "Follow-up or steer…" : "Ask AI-d or type / for commands (? shortcuts)"}
             focused={isActive && typing}
-            prefix={activeStatus === "running" ? `[${sendMode.toUpperCase()}] ❯ ` : "❯ "}
+            prefix={composerPrefix}
             prefixColor={activeStatus === "running" ? sendBadgeColor : th.gold}
+            maxWidth={Math.max(16, innerWidth - 4)}
           />
         ) : (
           <Text color={th.readOnly}>
-            {pendingApproval
-              ? "Waiting for approval decision"
-              : "Instance nav mode"}
+            {pendingApproval ? "Waiting for approval decision" : "Click or press Enter to type"}
           </Text>
         )}
       </Box>

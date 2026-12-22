@@ -2,6 +2,7 @@ import { Box, Text, useInput } from "ink";
 import React, { useState } from "react";
 import { isCtrlEnterKey, useRawSpecialKeys } from "./keys.js";
 import type { GraphicsMode } from "./kittyGraphics.js";
+import { isMouseSequence } from "./mouse.js";
 import { useTheme, type IconStyle, type ThemeId } from "./theme.js";
 import { AppButton } from "./ui.js";
 
@@ -30,37 +31,33 @@ export interface SettingsDialogProps {
   initialIconStyle: IconStyle;
   initialGraphicsMode?: GraphicsMode;
   graphicsReason?: string;
+  maxWidth?: number;
   isActive: boolean;
   onPreview: (theme: ThemeId, iconStyle: IconStyle, graphicsMode: GraphicsMode) => void;
   onKeep: (theme: ThemeId, iconStyle: IconStyle, graphicsMode: GraphicsMode) => void;
   onCancel: (theme: ThemeId, iconStyle: IconStyle, graphicsMode: GraphicsMode) => void;
 }
 
-/**
- * MentalDesk Settings dialog:
- * - Left non-focusable page list ("Appearance" with "•" when dirty).
- * - Right page controls: Theme list, Icon style, and Graphics OptionSelectors (live preview).
- * - Ctrl+Enter keeps changes; Esc reverts to mount baselines without confirmation.
- * - Enter does nothing. Tab moves focus between controls & buttons.
- */
 export function SettingsDialog({
   initialTheme,
   initialIconStyle,
   initialGraphicsMode = DEFAULT_GRAPHICS_MODE,
   graphicsReason = "",
+  maxWidth = 80,
   isActive,
   onPreview,
   onKeep,
   onCancel,
 }: SettingsDialogProps): React.ReactElement {
   const th = useTheme();
+  const boxWidth = Math.max(36, Math.min(72, maxWidth - 4));
+  const stacked = boxWidth < 56;
   const [baselineTheme] = useState<ThemeId>(initialTheme);
   const [baselineIcons] = useState<IconStyle>(initialIconStyle);
   const [baselineGraphics] = useState<GraphicsMode>(initialGraphicsMode);
   const [draftTheme, setDraftTheme] = useState<ThemeId>(initialTheme);
   const [draftIcons, setDraftIcons] = useState<IconStyle>(initialIconStyle);
   const [draftGraphics, setDraftGraphics] = useState<GraphicsMode>(initialGraphicsMode);
-  // 0: Theme list, 1: Icon OptionSelector, 2: Graphics OptionSelector, 3: Keep button, 4: Cancel button
   const [focusIdx, setFocusIdx] = useState(0);
 
   const dirty =
@@ -90,7 +87,7 @@ export function SettingsDialog({
 
   useInput(
     (input, key) => {
-      if (!isActive) return;
+      if (!isActive || isMouseSequence(input)) return;
       if (key.escape) {
         onCancel(baselineTheme, baselineIcons, baselineGraphics);
         return;
@@ -161,31 +158,29 @@ export function SettingsDialog({
       borderColor={th.border}
       paddingX={2}
       paddingY={1}
-      width={72}
+      width={boxWidth}
     >
       <Text bold color={th.text}>
         Settings
       </Text>
 
-      <Box marginTop={1} flexDirection="row" gap={2}>
-        {/* Left non-focusable page list */}
+      <Box marginTop={1} flexDirection={stacked ? "column" : "row"} gap={stacked ? 1 : 2}>
         <Box
           flexDirection="column"
-          width={16}
-          borderStyle="single"
-          borderRight
+          width={stacked ? undefined : 16}
+          borderStyle={stacked ? undefined : "single"}
+          borderRight={!stacked}
           borderTop={false}
           borderBottom={false}
           borderLeft={false}
           borderColor={th.border}
-          paddingRight={1}
+          paddingRight={stacked ? 0 : 1}
         >
           <Text color={th.text} bold>
             Appearance{dirty ? " •" : ""}
           </Text>
         </Box>
 
-        {/* Right active page */}
         <Box flexDirection="column" flexGrow={1}>
           <Text bold={focusIdx === 0} color={focusIdx === 0 ? th.gold : th.subtext}>
             Theme
@@ -212,7 +207,7 @@ export function SettingsDialog({
             <Text bold={focusIdx === 1} color={focusIdx === 1 ? th.gold : th.subtext}>
               Icons
             </Text>
-            <Box gap={2}>
+            <Box gap={2} flexWrap="wrap">
               {ICON_OPTIONS.map((opt) => {
                 const chosen = draftIcons === opt.id;
                 return (
@@ -235,7 +230,7 @@ export function SettingsDialog({
             <Text bold={focusIdx === 2} color={focusIdx === 2 ? th.gold : th.subtext}>
               Graphics
             </Text>
-            <Box gap={2}>
+            <Box gap={2} flexWrap="wrap">
               {GRAPHICS_OPTIONS.map((opt) => {
                 const chosen = draftGraphics === opt.id;
                 return (
@@ -250,13 +245,17 @@ export function SettingsDialog({
               })}
             </Box>
             <Text color={th.readOnly}>
-              {draftGraphics !== DEFAULT_GRAPHICS_MODE ? "(default: Auto)" : graphicsReason ? `Auto: ${graphicsReason}` : "Kitty graphics protocol (Ghostty / Kitty / WezTerm)"}
+              {draftGraphics !== DEFAULT_GRAPHICS_MODE
+                ? "(default: Auto)"
+                : graphicsReason
+                  ? `Auto: ${graphicsReason}`
+                  : "Kitty graphics (Ghostty / Kitty / WezTerm)"}
             </Text>
           </Box>
         </Box>
       </Box>
 
-      <Box marginTop={1} justifyContent="flex-end" gap={2}>
+      <Box marginTop={1} justifyContent="flex-end" gap={2} flexWrap="wrap">
         <AppButton label="Ctrl+Enter Keep" variant="primary" focused={focusIdx === 3} />
         <AppButton label="Esc Cancel" variant="secondary" focused={focusIdx === 4} />
       </Box>

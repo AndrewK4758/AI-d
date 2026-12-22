@@ -1,6 +1,7 @@
 import { Box, Text, useInput } from "ink";
 import React, { useEffect, useState } from "react";
 import { isCtrlEnterKey, useRawSpecialKeys } from "./keys.js";
+import { isMouseSequence } from "./mouse.js";
 import { iconGlyph, truncateText, useIcons, useTheme } from "./theme.js";
 
 export type ButtonVariant = "primary" | "danger" | "secondary";
@@ -170,13 +171,52 @@ export function LoadStateBox({
       ) : state === "failed" ? (
         <>
           <Text color={th.error}>{errorText || "Load failed"}</Text>
-          <Text color={th.muted}>R retry</Text>
+          <Text color={th.muted}>r retry</Text>
         </>
       ) : null}
     </Box>
   );
 }
 
+interface VisualLine {
+  text: string;
+  startOffset: number;
+  endOffset: number; // exclusive index in source value
+  isFirst: boolean;
+}
+
+function wrapLogicalLines(value: string, textWidth: number): VisualLine[] {
+  const lines: VisualLine[] = [];
+  const cap = Math.max(8, textWidth);
+  let pos = 0;
+  let first = true;
+  const parts = value.split("\n");
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i]!;
+    if (seg.length === 0) {
+      lines.push({ text: "", startOffset: pos, endOffset: pos, isFirst: first });
+      first = false;
+    } else {
+      for (let off = 0; off < seg.length; off += cap) {
+        const slice = seg.slice(off, off + cap);
+        lines.push({
+          text: slice,
+          startOffset: pos + off,
+          endOffset: pos + off + slice.length,
+          isFirst: first,
+        });
+        first = false;
+      }
+    }
+    pos += seg.length + 1;
+  }
+  return lines;
+}
+
+/**
+ * Multi-line-capable text input with a non-blinking solid block caret that wraps
+ * strictly within maxWidth so long or multi-line prompts stay inside the composer box.
+ */
 export function PaintedInput({
   value,
   cursor,
@@ -184,6 +224,7 @@ export function PaintedInput({
   focused = true,
   prefix = "",
   prefixColor,
+  maxWidth,
 }: {
   value: string;
   cursor: number;
@@ -191,16 +232,19 @@ export function PaintedInput({
   focused?: boolean;
   prefix?: string;
   prefixColor?: string;
+  maxWidth?: number;
 }): React.ReactElement {
   const th = useTheme();
   const clamped = Math.max(0, Math.min(value.length, cursor));
+  const contPrefix = " ".repeat(prefix.length);
 
   if (!value) {
+    const shownPh = maxWidth && maxWidth > 4 ? truncateText(placeholder, Math.max(4, maxWidth - prefix.length)) : placeholder;
     if (!focused) {
       return (
         <Text>
           {prefix ? <Text color={prefixColor ?? th.gold} bold>{prefix}</Text> : null}
-          <Text color={th.readOnly}>{placeholder}</Text>
+          <Text color={th.readOnly}>{shownPh}</Text>
         </Text>
       );
     }
@@ -208,35 +252,115 @@ export function PaintedInput({
       <Text>
         {prefix ? <Text color={prefixColor ?? th.gold} bold>{prefix}</Text> : null}
         <Text color={th.cursorFg} backgroundColor={th.cursorBg}>
-          {placeholder[0] ?? " "}
+          {shownPh[0] ?? " "}
         </Text>
-        <Text color={th.readOnly}>{placeholder.slice(1)}</Text>
+        <Text color={th.readOnly}>{shownPh.slice(1)}</Text>
       </Text>
     );
   }
 
-  if (!focused) {
+  const textWidth = maxWidth ? Math.max(8, maxWidth - prefix.length) : Math.max(8, value.length + 1);
+  const vLines = wrapLogicalLines(value, textWidth);
+
+  let caretLineIdx = vLines.length - 1;
+  for (let i = 0; i < vLines.length; i++) {
+    const ln = vLines[i]!;
+    const isLast = i === vLines.length - 1;
+    if (clamped >= ln.startOffset && (clamped < ln.endOffset || (clamped === ln.endOffset && (isLast || value[clamped] === "\n")))) {
+      caretLineIdx = i;
+      break;
+    }
+  }
+
+  if (vLines.length === 1) {
+    const ln = vLines[0]!;
+    const rel = Math.max(0, Math.min(ln.text.length, clamped - ln.startOffset));
+    if (!focused) {
+      return (
+        <Text>
+          {prefix ? <Text color={prefixColor ?? th.gold} bold>{prefix}</Text> : null}
+          <Text color={th.text}>{ln.text}</Text>
+        </Text>
+      );
+    }
+    const before = ln.text.slice(0, rel);
+    const under = ln.text[rel] ?? " ";
+    const after = rel < ln.text.length ? ln.text.slice(rel + 1) : "";
     return (
       <Text>
         {prefix ? <Text color={prefixColor ?? th.gold} bold>{prefix}</Text> : null}
-        <Text color={th.text}>{value}</Text>
+        <Text color={th.text}>{before}</Text>
+        <Text color={th.cursorFg} backgroundColor={th.cursorBg}>{under}</Text>
+        <Text color={th.text}>{after}</Text>
       </Text>
     );
   }
 
-  const before = value.slice(0, clamped);
-  const under = value[clamped] ?? " ";
-  const after = clamped < value.length ? value.slice(clamped + 1) : "";
   return (
-    <Text>
-      {prefix ? <Text color={prefixColor ?? th.gold} bold>{prefix}</Text> : null}
-      <Text color={th.text}>{before}</Text>
-      <Text color={th.cursorFg} backgroundColor={th.cursorBg}>
-        {under}
-      </Text>
-      <Text color={th.text}>{after}</Text>
-    </Text>
+    <Box flexDirection="column">
+      {vLines.map((ln, idx) => {
+        const pfx = ln.isFirst ? prefix : contPrefix;
+        const pColor = ln.isFirst ? (prefixColor ?? th.gold) : th.muted;
+        if (!focused || idx !== caretLineIdx) {
+          return (
+            <Text key={idx}>
+              {pfx ? <Text color={pColor} bold={ln.isFirst}>{pfx}</Text> : null}
+              <Text color={th.text}>{ln.text || " "}</Text>
+            </Text>
+          );
+        }
+        const rel = Math.max(0, Math.min(ln.text.length, clamped - ln.startOffset));
+        const before = ln.text.slice(0, rel);
+        const under = ln.text[rel] ?? " ";
+        const after = rel < ln.text.length ? ln.text.slice(rel + 1) : "";
+        return (
+          <Text key={idx}>
+            {pfx ? <Text color={pColor} bold={ln.isFirst}>{pfx}</Text> : null}
+            <Text color={th.text}>{before}</Text>
+            <Text color={th.cursorFg} backgroundColor={th.cursorBg}>{under}</Text>
+            <Text color={th.text}>{after}</Text>
+          </Text>
+        );
+      })}
+    </Box>
   );
+}
+
+export interface StatusBarHitZones {
+  warn?: [number, number]; // inclusive 1-based terminal columns
+  theme?: [number, number];
+  help: [number, number];
+}
+
+export function computeStatusBarLayout(
+  width: number,
+  unreadErrors: number,
+  themeName: string,
+): { showTheme: boolean; showWarn: boolean; helpLabel: string; zones: StatusBarHitZones } {
+  const helpLabel = width < 52 ? "F1 help" : "Press F1 for help";
+  const showTheme = width >= 54;
+  const showWarn = unreadErrors > 0;
+  const warnText = showWarn ? `⚠ ${unreadErrors}` : "";
+  const sepLen = 5; // "  •  "
+
+  // Right edge sits at column (width - 1) because paddingX=1 puts 1 blank cell on the right.
+  let rightCursor = width - 1;
+  const helpStart = Math.max(1, rightCursor - helpLabel.length + 1);
+  const zones: StatusBarHitZones = { help: [helpStart, rightCursor] };
+  rightCursor = helpStart - 1;
+
+  if (showTheme) {
+    rightCursor -= sepLen;
+    const tStart = Math.max(1, rightCursor - themeName.length + 1);
+    zones.theme = [tStart, rightCursor];
+    rightCursor = tStart - 1;
+  }
+  if (showWarn) {
+    rightCursor -= sepLen;
+    const wStart = Math.max(1, rightCursor - warnText.length + 1);
+    zones.warn = [wStart, rightCursor];
+  }
+  return { showTheme, showWarn, helpLabel, zones };
 }
 
 export function AppStatusBar({
@@ -245,7 +369,6 @@ export function AppStatusBar({
   messageText,
   messageSeverity = "info",
   restingText = "",
-  chordText = "",
   unreadErrors = 0,
   themeName,
 }: {
@@ -254,32 +377,32 @@ export function AppStatusBar({
   messageText?: string | null;
   messageSeverity?: "info" | "error";
   restingText?: string;
-  chordText?: string;
   unreadErrors?: number;
   themeName: string;
 }): React.ReactElement {
   const th = useTheme();
   const icons = useIcons();
+  const layout = computeStatusBarLayout(width, unreadErrors, themeName);
   const rightPlain =
-    (unreadErrors > 0 ? `${iconGlyph("warn", icons)}${unreadErrors}  •  ` : "") +
-    `${themeName}  •  Press F1 for help`;
-  const leftBudget = Math.max(12, width - rightPlain.length - 4);
-  const body = chordText || messageText || restingText;
+    (layout.showWarn ? `${iconGlyph("warn", icons)}${unreadErrors}  •  ` : "") +
+    (layout.showTheme ? `${themeName}  •  ` : "") +
+    layout.helpLabel;
+
+  const leftBudget = Math.max(6, width - rightPlain.length - 4);
+  const body = messageText || (width >= 64 ? restingText : "");
   const maxBody = Math.max(0, leftBudget - focusRegion.length - 5);
-  const clippedBody = body ? truncateText(body, maxBody) : "";
-  const bodyColor = chordText
-    ? th.gold
-    : messageText
-      ? messageSeverity === "error"
-        ? th.error
-        : th.info
-      : th.statusFg;
+  const clippedBody = body && maxBody > 3 ? truncateText(body, maxBody) : "";
+  const bodyColor = messageText
+    ? messageSeverity === "error"
+      ? th.error
+      : th.info
+    : th.statusFg;
 
   return (
     <Box width={width} backgroundColor={th.statusBg} justifyContent="space-between" paddingX={1}>
       <Box flexShrink={1}>
         <Text color={th.text} backgroundColor={th.statusBg} bold>
-          {focusRegion}
+          {truncateText(focusRegion, Math.max(4, leftBudget))}
         </Text>
         {clippedBody ? (
           <Text backgroundColor={th.statusBg}>
@@ -289,7 +412,7 @@ export function AppStatusBar({
         ) : null}
       </Box>
       <Box flexShrink={0}>
-        {unreadErrors > 0 && (
+        {layout.showWarn && (
           <Text color={th.error} backgroundColor={th.statusBg} bold>
             {iconGlyph("warn", icons)}
             {unreadErrors}
@@ -297,9 +420,13 @@ export function AppStatusBar({
           </Text>
         )}
         <Text color={th.statusFg} backgroundColor={th.statusBg}>
-          {themeName}
-          <Text color={th.readOnly} backgroundColor={th.statusBg}>{"  •  "}</Text>
-          Press F1 for help
+          {layout.showTheme ? (
+            <>
+              {themeName}
+              <Text color={th.readOnly} backgroundColor={th.statusBg}>{"  •  "}</Text>
+            </>
+          ) : null}
+          {layout.helpLabel}
         </Text>
       </Box>
     </Box>
@@ -310,9 +437,9 @@ export interface ConfirmAction {
   id: string;
   label: string;
   variant: ButtonVariant;
-  keyChar?: string; // single letter shortcut (case-insensitive)
-  isConfirm?: boolean; // Ctrl+Enter triggers this
-  isCancel?: boolean; // Esc triggers this
+  keyChar?: string;
+  isConfirm?: boolean;
+  isCancel?: boolean;
 }
 
 /**
@@ -322,7 +449,6 @@ export interface ConfirmAction {
  * - Enter does NOTHING (never presses a focused button!).
  * - Left/Right or Tab cycles buttons; Space presses the focused button.
  * - Focus NEVER starts on a danger button.
- * - No hint row; all keys live on the filled-block button labels.
  */
 export function ConfirmDialog({
   title,
@@ -331,6 +457,7 @@ export function ConfirmDialog({
   alertMessage,
   alertSeverity = "error",
   busy = false,
+  maxWidth = 80,
   isActive,
   onAction,
 }: {
@@ -340,10 +467,12 @@ export function ConfirmDialog({
   alertMessage?: string | null;
   alertSeverity?: "error" | "info";
   busy?: boolean;
+  maxWidth?: number;
   isActive: boolean;
   onAction: (actionId: string) => void;
 }): React.ReactElement {
   const th = useTheme();
+  const dialogWidth = Math.max(34, Math.min(64, maxWidth - 4));
   const initialFocus = (() => {
     const safeIdx = actions.findIndex((a) => a.variant !== "danger");
     return safeIdx >= 0 ? safeIdx : 0;
@@ -362,7 +491,7 @@ export function ConfirmDialog({
 
   useInput(
     (input, key) => {
-      if (!isActive || busy) return;
+      if (!isActive || busy || isMouseSequence(input)) return;
       if (key.escape) {
         if (cancelAction) onAction(cancelAction.id);
         return;
@@ -372,7 +501,6 @@ export function ConfirmDialog({
         return;
       }
       if (key.return) {
-        // MentalDesk invariant: Enter never confirms dialogs or triggers buttons.
         return;
       }
       if (key.leftArrow || (key.tab && key.shift)) {
@@ -404,7 +532,7 @@ export function ConfirmDialog({
       borderColor={th.border}
       paddingX={2}
       paddingY={1}
-      width={68}
+      width={dialogWidth}
     >
       <Text bold color={th.text}>
         {title}
@@ -416,7 +544,7 @@ export function ConfirmDialog({
           </Text>
         ))}
       </Box>
-      <Box marginTop={1} justifyContent="flex-end" gap={2}>
+      <Box marginTop={1} justifyContent="flex-end" gap={2} flexWrap="wrap">
         {actions.map((a, i) => (
           <AppButton
             key={a.id}

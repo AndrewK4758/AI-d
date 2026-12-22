@@ -45,8 +45,24 @@ export function useRawSpecialKeys({
 }
 
 /**
- * Matches Kitty keyboard Ctrl+Enter (key.ctrl && key.return) and standard terminal Ctrl+J (LF).
+ * Matches Kitty keyboard Ctrl+Enter (key.ctrl && key.return).
+ * Note: Ctrl+J inserts a newline per Antigravity CLI defaults and is NOT Ctrl+Enter.
  */
-export function isCtrlEnterKey(input: string, key: Key): boolean {
-  return Boolean((key.ctrl && key.return) || (key.ctrl && input === "j"));
+export function isCtrlEnterKey(_input: string, key: Key): boolean {
+  return Boolean(key.ctrl && key.return);
+}
+
+/**
+ * Antigravity CLI default newline bindings in the prompt box: Shift+Enter or Ctrl+J.
+ */
+export function isNewlineKey(input: string, key: Key): boolean {
+  return Boolean((key.return && key.shift) || (key.ctrl && input === "j"));
+}
+
+export function isAltBracketLeft(input: string, key: Key): boolean {
+  return Boolean(key.meta && input === "[");
+}
+
+export function isAltBracketRight(input: string, key: Key): boolean {
+  return Boolean(key.meta && input === "]");
 }

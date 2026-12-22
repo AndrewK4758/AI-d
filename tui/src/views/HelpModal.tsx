@@ -1,12 +1,8 @@
 import { Box, Text, useInput } from "ink";
 import React from "react";
+import { isMouseSequence } from "./mouse.js";
 import { useTheme } from "./theme.js";
 import { AppButton } from "./ui.js";
-
-export interface HelpSection {
-  heading: string;
-  entries: Array<[string, string]>;
-}
 
 export interface HelpModalProps {
   areaTitle: string;
@@ -33,12 +29,12 @@ export function HelpModal({
 }: HelpModalProps): React.ReactElement {
   const th = useTheme();
   const stacked = dialogMode || maxWidth < 88;
-  const boxWidth = Math.min(maxWidth - 2, stacked ? 64 : 88);
+  const boxWidth = Math.max(36, Math.min(maxWidth - 4, stacked ? 64 : 88));
 
   useInput(
-    (_input, key) => {
-      if (!isActive) return;
-      if (key.escape) {
+    (input, key) => {
+      if (!isActive || isMouseSequence(input)) return;
+      if (key.escape || input === "?") {
         onClose();
       }
     },
@@ -71,7 +67,7 @@ export function HelpModal({
       width={boxWidth}
     >
       <Text bold color={th.text}>
-        {dialogMode ? `${areaTitle} — Keys` : "Help"}
+        {dialogMode ? `${areaTitle} — Keys` : "Antigravity Shortcuts & Mouse"}
       </Text>
 
       <Box

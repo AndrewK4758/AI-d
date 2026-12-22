@@ -1,24 +1,45 @@
 import { Box, Text, useInput } from "ink";
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import type { StatusMessageEntry } from "./statusLog.js";
-import { useTheme } from "./theme.js";
+import { truncateText, useTheme } from "./theme.js";
 import { formatLocalAt } from "./times.js";
 import { AppButton, ScrollRail } from "./ui.js";
 
 export interface MessagesDialogProps {
   entries: StatusMessageEntry[];
+  maxWidth?: number;
+  maxHeight?: number;
+  mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   onClose: () => void;
 }
 
 export function MessagesDialog({
   entries,
+  maxWidth = 80,
+  maxHeight = 26,
+  mouseEvent = null,
   isActive,
   onClose,
 }: MessagesDialogProps): React.ReactElement {
   const th = useTheme();
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const maxRows = 10;
+  const lastMouseSeqRef = useRef(-1);
+  const boxWidth = Math.max(36, Math.min(78, maxWidth - 4));
+  const maxRows = Math.max(3, Math.min(10, maxHeight - 9));
+
+  useEffect(() => {
+    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
+    lastMouseSeqRef.current = mouseEvent.seq;
+    const ev = mouseEvent.event;
+    if (ev.kind === "wheel_up" && entries.length > 0) {
+      setSelectedIdx((i) => Math.max(0, i - 1));
+    } else if (ev.kind === "wheel_down" && entries.length > 0) {
+      setSelectedIdx((i) => Math.min(entries.length - 1, i + 1));
+    }
+  }, [isActive, mouseEvent, entries.length]);
+
   const clampedIdx = entries.length === 0 ? 0 : Math.min(selectedIdx, entries.length - 1);
   const scrollTop = Math.max(0, Math.min(entries.length - maxRows, clampedIdx - Math.floor(maxRows / 2)));
   const page = entries.slice(scrollTop, scrollTop + maxRows);
@@ -26,7 +47,7 @@ export function MessagesDialog({
 
   useInput(
     (input, key) => {
-      if (!isActive) return;
+      if (!isActive || isMouseSequence(input)) return;
       if (key.escape) {
         onClose();
         return;
@@ -47,7 +68,7 @@ export function MessagesDialog({
       borderColor={th.border}
       paddingX={2}
       paddingY={1}
-      width={78}
+      width={boxWidth}
     >
       <Text bold color={th.text}>
         Messages
@@ -64,6 +85,7 @@ export function MessagesDialog({
               const isSel = scrollTop + localIdx === clampedIdx;
               const rowBg = isSel ? th.activeBg : undefined;
               const when = formatLocalAt(entry.atMs, nowMs).padEnd(12, " ");
+              const msgBudget = Math.max(10, boxWidth - 22);
               return (
                 <Text
                   key={entry.id}
@@ -75,7 +97,7 @@ export function MessagesDialog({
                     {when}
                   </Text>
                   {"  "}
-                  {entry.text}
+                  {truncateText(entry.text, msgBudget)}
                 </Text>
               );
             })
