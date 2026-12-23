@@ -1,8 +1,11 @@
+import os from "node:os";
+import path from "node:path";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRequest,
   ConfigResponse,
+  ContextDir,
   EvalRunDetail,
   EvalRunSummary,
   HealthResponse,
@@ -52,6 +55,7 @@ import {
 import { ProxyInspector } from "./ProxyInspector.js";
 import { RenameDialog } from "./RenameDialog.js";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.js";
+import { WorkspaceDialog } from "./WorkspaceDialog.js";
 import {
   activeStatusEntry,
   createStatusLog,
@@ -84,6 +88,7 @@ type ModalKind =
   | "palette"
   | "models"
   | "settings"
+  | "workspace"
   | "messages"
   | "rename"
   | "stop_confirm"
@@ -96,6 +101,8 @@ const PAGE_CYCLE: Array<"home" | "proxy" | "eval"> = ["home", "proxy", "eval"];
 export interface SessionAgentState {
   sessionId?: string;
   title?: string;
+  workspaceRoot?: string;
+  contextDirs?: ContextDir[];
   activeRunId?: string | null;
   activeStartedAtMs?: number;
   turns: TurnItem[];
@@ -127,6 +134,7 @@ export interface AppProps {
   queuedRuns?: QueuedRunView[];
   models?: ProxyModelInfo[];
   workspaceRoot?: string;
+  defaultContextDirs?: ContextDir[];
   pendingApproval?: ApprovalRequest | null;
   pendingApprovals?: ApprovalRequest[];
   budgetSummary?: string;
@@ -181,6 +189,9 @@ export interface AppProps {
   onTestMCPServer?: (name: string) => void;
   onDiscoverJetBrains?: () => void;
   onConnectJetBrains?: (candidate?: JetBrainsCandidate) => void;
+  onUpdateWorkspace?: (sessionId: string | undefined, nextPath: string) => void;
+  onUpdateContextDirs?: (sessionId: string | undefined, nextDirs: ContextDir[]) => void;
+  onUpdateGlobalDirs?: (nextDirs: ContextDir[]) => void;
   onSubmitPrompt?: (prompt: string, sessionId?: string) => void;
   onSteerRun?: (message: string, mode: "inject" | "interrupt", sessionId?: string) => void;
   onPopQueued?: (sessionId?: string) => QueuedRunView | string | void;
@@ -224,6 +235,61 @@ function routeKey(r: Route): string {
   return r.page === "agent" ? r.sessionId ?? "__draft__" : "";
 }
 
+function dedupContextDirsCount(sessionDirs: ContextDir[], globalDirs: ContextDir[]): number {
+  const seen = new Set<string>();
+  for (const d of globalDirs) {
+    if (d.path) seen.add(d.path);
+  }
+  for (const d of sessionDirs) {
+    if (d.path) seen.add(d.path);
+  }
+  return seen.size;
+}
+
+function resolveCliDirPath(raw: string, baseDir: string): { path?: string; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { error: "Directory path cannot be empty" };
+  const expanded =
+    trimmed === "~"
+      ? os.homedir()
+      : trimmed.startsWith("~/")
+        ? path.join(os.homedir(), trimmed.slice(2))
+        : trimmed;
+  const resolved = path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(baseDir || process.cwd(), expanded);
+  const clean = resolved.length > 1 ? resolved.replace(/\/+$/, "") : resolved;
+  if (clean === "/") return { error: "Filesystem root '/' is not allowed" };
+  return { path: clean };
+}
+
+function parseDirAndMode(
+  raw: string,
+  baseDir: string,
+): { path?: string; mode?: "rw" | "ro"; error?: string } {
+  const parts = raw.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { error: "Directory path cannot be empty" };
+  let mode: "rw" | "ro" = "rw";
+  let rawPath = parts.join(" ");
+  if (parts.length >= 2) {
+    const tail = parts[parts.length - 1]!.toLowerCase();
+    if (tail === "ro" || tail === "rw") {
+      mode = tail;
+      rawPath = parts.slice(0, -1).join(" ");
+    }
+  }
+  if (rawPath.endsWith(":ro")) {
+    mode = "ro";
+    rawPath = rawPath.slice(0, -3);
+  } else if (rawPath.endsWith(":rw")) {
+    mode = "rw";
+    rawPath = rawPath.slice(0, -3);
+  }
+  const resolved = resolveCliDirPath(rawPath, baseDir);
+  if (resolved.error || !resolved.path) return { error: resolved.error };
+  return { path: resolved.path, mode };
+}
+
 export function App({
   health,
   sessions,
@@ -238,6 +304,7 @@ export function App({
   queuedRuns = [],
   models = [],
   workspaceRoot = "",
+  defaultContextDirs = [],
   pendingApproval = null,
   pendingApprovals = [],
   budgetSummary = "",
@@ -286,6 +353,9 @@ export function App({
   onTestMCPServer,
   onDiscoverJetBrains,
   onConnectJetBrains,
+  onUpdateWorkspace,
+  onUpdateContextDirs,
+  onUpdateGlobalDirs,
   onSubmitPrompt,
   onSteerRun,
   onPopQueued,
@@ -324,6 +394,7 @@ export function App({
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ sessionId?: string; currentTitle: string } | null>(null);
+  const [workspaceTarget, setWorkspaceTarget] = useState<{ sessionId?: string } | null>(null);
   const [clearDraftSignal, setClearDraftSignal] = useState(0);
   const [statusLog, setStatusLog] = useState<StatusLogState>(createStatusLog);
   const [homeFiltering, setHomeFiltering] = useState(false);
@@ -555,6 +626,7 @@ export function App({
       { id: "select_model", label: "Select model", keys: "Ctrl+M" },
       { id: "open_messages", label: "Messages", keys: "/messages" },
       { id: "open_settings", label: "Settings", keys: "/config" },
+      { id: "workspace_dirs", label: "Workspace & context dirs", keys: "/dirs" },
       { id: "manage_mcp", label: "MCP servers & JetBrains", keys: "/mcp" },
       { id: "connect_jetbrains", label: "Connect JetBrains IDE", keys: "/jetbrains" },
       { id: "daemon_config", label: "Daemon config", keys: "/config daemon" },
@@ -683,6 +755,10 @@ export function App({
           onRefreshConfig?.();
           setSettingsTab("appearance");
           setModal("settings");
+          break;
+        case "workspace_dirs":
+          setWorkspaceTarget({ sessionId: route.page === "agent" ? route.sessionId : undefined });
+          setModal("workspace");
           break;
         case "manage_mcp":
           onRefreshConfig?.();
@@ -836,6 +912,116 @@ export function App({
       if (lower === "/params" || lower === "/sampling") {
         setSettingsTab("model");
         setModal("settings");
+        return;
+      }
+      const getTargetWS = (): string => {
+        if (sessionId) {
+          return (
+            sessionStates?.[sessionId]?.workspaceRoot ??
+            sessions.find((s) => s.session_id === sessionId)?.workspace_root ??
+            workspaceRoot
+          );
+        }
+        return sessionStates?.["__draft__"]?.workspaceRoot ?? workspaceRoot;
+      };
+      const getTargetDirs = (): ContextDir[] => {
+        if (sessionId) {
+          return (
+            sessionStates?.[sessionId]?.contextDirs ??
+            sessions.find((s) => s.session_id === sessionId)?.context_dirs ??
+            []
+          );
+        }
+        return sessionStates?.["__draft__"]?.contextDirs ?? defaultContextDirs;
+      };
+      const applyAddDir = (arg: string) => {
+        const parsed = parseDirAndMode(arg, getTargetWS());
+        if (parsed.error || !parsed.path || !parsed.mode) {
+          addMessage("reply", "error", parsed.error ?? "Usage: /add-dir <path> [ro|rw]");
+          return;
+        }
+        const cur = getTargetDirs();
+        const next = [...cur];
+        const idx = next.findIndex((d) => d.path === parsed.path);
+        const entry: ContextDir = { path: parsed.path, mode: parsed.mode };
+        if (idx >= 0) next[idx] = entry;
+        else next.push(entry);
+        if (onUpdateContextDirs) onUpdateContextDirs(sessionId, next);
+        else addMessage("reply", "info", `Added ${shortenHome(parsed.path)} [${parsed.mode}]`);
+      };
+      const applyRemoveDir = (arg: string) => {
+        const rawArg = arg.trim();
+        if (!rawArg) {
+          addMessage("reply", "error", "Usage: /rm-dir <path>");
+          return;
+        }
+        const resolved = resolveCliDirPath(rawArg, getTargetWS()).path ?? rawArg;
+        const cur = getTargetDirs();
+        const next = cur.filter(
+          (d) => d.path !== rawArg && d.path !== resolved && shortenHome(d.path) !== rawArg,
+        );
+        if (next.length === cur.length) {
+          addMessage("reply", "error", `Directory not in session context: ${rawArg}`);
+          return;
+        }
+        if (onUpdateContextDirs) onUpdateContextDirs(sessionId, next);
+        else addMessage("reply", "info", `Removed ${rawArg}`);
+      };
+      if (lower === "/dirs") {
+        setWorkspaceTarget({ sessionId });
+        setModal("workspace");
+        return;
+      }
+      if (lower === "/context" || lower.startsWith("/context ")) {
+        const rest = trimmed.slice(8).trim();
+        if (!rest) {
+          setWorkspaceTarget({ sessionId });
+          setModal("workspace");
+          return;
+        }
+        const sp = rest.indexOf(" ");
+        const sub = (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
+        const arg = sp >= 0 ? rest.slice(sp + 1).trim() : "";
+        if (sub === "add") {
+          applyAddDir(arg);
+          return;
+        }
+        if (sub === "rm" || sub === "remove" || sub === "del" || sub === "delete") {
+          applyRemoveDir(arg);
+          return;
+        }
+        addMessage("reply", "error", "Usage: /context [add <path> [ro|rw] | rm <path>]");
+        return;
+      }
+      if (lower === "/add-dir" || lower.startsWith("/add-dir ")) {
+        const arg = trimmed.slice(8).trim();
+        if (!arg) {
+          setWorkspaceTarget({ sessionId });
+          setModal("workspace");
+          return;
+        }
+        applyAddDir(arg);
+        return;
+      }
+      if (lower === "/rm-dir" || lower.startsWith("/rm-dir ")) {
+        applyRemoveDir(trimmed.slice(7));
+        return;
+      }
+      if (lower === "/workspace" || lower === "/cd" || lower.startsWith("/workspace ") || lower.startsWith("/cd ")) {
+        const prefixLen = lower.startsWith("/workspace") ? 10 : 3;
+        const arg = trimmed.slice(prefixLen).trim();
+        if (!arg) {
+          setWorkspaceTarget({ sessionId });
+          setModal("workspace");
+          return;
+        }
+        const res = resolveCliDirPath(arg, getTargetWS());
+        if (res.error || !res.path) {
+          addMessage("reply", "error", res.error ?? "Invalid workspace path");
+          return;
+        }
+        if (onUpdateWorkspace) onUpdateWorkspace(sessionId, res.path);
+        else addMessage("reply", "info", `Workspace set to ${shortenHome(res.path)}`);
         return;
       }
       if (lower === "/mcp" || lower.startsWith("/mcp ")) {
@@ -1110,12 +1296,18 @@ export function App({
       onSteerRun,
       onSubmitPrompt,
       onTestMCPServer,
+      onUpdateContextDirs,
+      onUpdateWorkspace,
       onUpsertMCPServer,
       openMessages,
       openNewInstance,
       activeTitle,
       handleCopy,
       sampling,
+      defaultContextDirs,
+      sessionStates,
+      sessions,
+      workspaceRoot,
     ],
   );
 
@@ -1262,6 +1454,19 @@ export function App({
         ] as Array<[string, string]>,
       };
     }
+    if (modal === "workspace") {
+      return {
+        dialogMode: true,
+        areaTitle: "Workspace & Dirs",
+        areaEntries: [
+          ["p", "Edit primary workspace"],
+          ["a", "Add context/sandbox dir"],
+          ["m / Space", "Toggle rw / ro"],
+          ["x / Del", "Remove selected dir"],
+          ["Esc", "Close"],
+        ] as Array<[string, string]>,
+      };
+    }
     if (modal === "messages") {
       return {
         dialogMode: true,
@@ -1300,6 +1505,7 @@ export function App({
           ["1 / 2 (in dock)", "Allow once / deny"],
           ["Enter", "Open instance"],
           ["n / p / s / F", "New / pin / stop / fork"],
+          ["w / W", "Default / session dirs"],
           ["R / d / Del", "Rename / delete instance"],
           ["/  s:needs w:dir", "Search & filter"],
           ["Left / Right", "Switch page"],
@@ -1318,6 +1524,7 @@ export function App({
           ["Alt+C / /copy", "Copy reply (code | all)"],
           ["Ctrl+V / /paste", "Paste clipboard"],
           ["/rename [auto]", "Rename session"],
+          ["/dirs /add-dir /cd", "Workspace & sandbox dirs"],
           ["Ctrl+O / Ctrl+T", "Tools / thinking"],
           ["PgUp/PgDn / Wheel", "Scroll transcript"],
           ["y/1 s n/2 Esc", "Allow / session / deny"],
@@ -1353,6 +1560,7 @@ export function App({
     if (modal === "palette") return "Commands";
     if (modal === "models") return "Models";
     if (modal === "settings") return "Settings";
+    if (modal === "workspace") return "Workspace";
     if (modal === "messages") return "Messages";
     if (modal === "rename") return "Rename";
     if (modal === "stop_confirm") return "Stop instance";
@@ -1366,13 +1574,26 @@ export function App({
   })();
 
   const activeEntry = activeStatusEntry(statusLog);
-  const agentWs = shortenHome(effectiveSession?.workspace_root ?? workspaceRoot);
+  const globalExtraDirs = daemonConfig?.sandbox.extra_dirs ?? [];
+  const effectiveAgentWS =
+    currentAgentState?.workspaceRoot ?? effectiveSession?.workspace_root ?? workspaceRoot;
+  const effectiveSessionDirs =
+    currentAgentState?.contextDirs ??
+    effectiveSession?.context_dirs ??
+    (route.page === "agent" && route.sessionId ? [] : defaultContextDirs);
+  const effectiveExtraDirCount = dedupContextDirsCount(effectiveSessionDirs, globalExtraDirs);
+  const defaultExtraDirCount = dedupContextDirsCount(defaultContextDirs, globalExtraDirs);
+  const agentWs = shortenHome(effectiveAgentWS);
+  const extraDirSuffix =
+    effectiveExtraDirCount > 0
+      ? ` (+${effectiveExtraDirCount} dir${effectiveExtraDirCount === 1 ? "" : "s"})`
+      : "";
   const restingText =
     route.page === "home"
-      ? "Enter open · n new · R rename · d delete · F fork · s stop · Space info"
+      ? "Enter open · n new · w dirs · R rename · d delete · F fork · s stop · Space info"
       : route.page === "agent"
         // noinspection HttpUrlsUsage
-        ? `${agentWs}${termWidth >= 92 ? ` • http://${health.proxy_listen}` : ""}${termWidth >= 118 ? " • Shift+Tab mode · Alt+C copy · /mcp" : ""}`
+        ? `${agentWs}${extraDirSuffix}${termWidth >= 92 ? ` • http://${health.proxy_listen}` : ""}${termWidth >= 118 ? " • Shift+Tab mode · Alt+C copy · /dirs" : ""}`
         : route.page === "proxy"
           ? `${traces.length} trace${traces.length === 1 ? "" : "s"} · / filter · c cassette · r replay`
           : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"} · Enter diffs · f failing · R run`;
@@ -1591,6 +1812,44 @@ export function App({
                 onDiscoverJetBrains={onDiscoverJetBrains}
                 onConnectJetBrains={onConnectJetBrains}
               />
+            ) : modal === "workspace" && workspaceTarget ? (
+              (() => {
+                const tSid = workspaceTarget.sessionId;
+                const tSession = tSid ? sessions.find((s) => s.session_id === tSid) : undefined;
+                const tState = tSid ? sessionStates?.[tSid] : sessionStates?.["__draft__"];
+                const tWS = tState?.workspaceRoot ?? tSession?.workspace_root ?? workspaceRoot;
+                const tDirs =
+                  tState?.contextDirs ?? tSession?.context_dirs ?? (tSid ? [] : defaultContextDirs);
+                return (
+                  <WorkspaceDialog
+                    title={
+                      tSid
+                        ? `Workspace · ${truncateText(tSession?.title || tSid, 32)}`
+                        : "Default Workspace & Context Dirs"
+                    }
+                    primaryWorkspace={tWS}
+                    sessionDirs={tDirs}
+                    globalDirs={globalExtraDirs}
+                    canEditGlobal={Boolean(onUpdateGlobalDirs)}
+                    maxWidth={termWidth}
+                    isActive={modal === "workspace"}
+                    onReadClipboard={onReadClipboard}
+                    onUpdateWorkspace={(nextPath) => {
+                      if (onUpdateWorkspace) onUpdateWorkspace(tSid, nextPath);
+                      else addMessage("reply", "info", `Workspace set to ${shortenHome(nextPath)}`);
+                    }}
+                    onUpdateSessionDirs={(nextDirs) => {
+                      if (onUpdateContextDirs) onUpdateContextDirs(tSid, nextDirs);
+                      else addMessage("reply", "info", `Updated context dirs (${nextDirs.length})`);
+                    }}
+                    onUpdateGlobalDirs={onUpdateGlobalDirs}
+                    onClose={() => {
+                      setWorkspaceTarget(null);
+                      setModal(null);
+                    }}
+                  />
+                );
+              })()
             ) : modal === "messages" ? (
               <MessagesDialog
                 entries={statusLog.entries}
@@ -1698,6 +1957,8 @@ export function App({
             ) : route.page === "home" ? (
               <InstancesHome
                 sessions={sessions}
+                defaultWorkspace={workspaceRoot}
+                defaultContextDirCount={defaultExtraDirCount}
                 graphicsEnabled={graphicsEnabled}
                 loading={homeLoading}
                 reloading={homeReloading}
@@ -1710,6 +1971,14 @@ export function App({
                 onFilterFocusChange={setHomeFiltering}
                 onOpenSession={openSession}
                 onNewInstance={openNewInstance}
+                onOpenWorkspace={() => {
+                  setWorkspaceTarget({ sessionId: undefined });
+                  setModal("workspace");
+                }}
+                onEditSessionWorkspace={(ses) => {
+                  setWorkspaceTarget({ sessionId: ses.session_id });
+                  setModal("workspace");
+                }}
                 onForkSession={(sid) => onForkSession?.(sid)}
                 onStopSession={(ses) => {
                   if (ses.status === "running" || ses.status === "waiting_approval" || ses.status === "queued") {

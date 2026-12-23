@@ -35,8 +35,11 @@ go_test(
         "//backend/internal/runtime/adkstore",
         "//backend/internal/store/sqlite",
         "@com_github_modelcontextprotocol_go_sdk//mcp",
+        "@org_golang_google_adk_v2//agent",
         "@org_golang_google_adk_v2//artifact",
         "@org_golang_google_adk_v2//session",
+        "@org_golang_google_adk_v2//tool",
         "@org_golang_google_adk_v2//tool/mcptoolset",
+        "@org_golang_google_adk_v2//tool/toolconfirmation",
     ],
 )

@@ -1014,6 +1014,9 @@ export function SettingsDialog({
             })}
             <Box marginTop={1} flexDirection="column">
               <Text color={th.readOnly}>
+                {`  Global extra dirs: ${daemonConfig?.sandbox.extra_dirs?.length ?? 0} (manage via /dirs)`}
+              </Text>
+              <Text color={th.readOnly}>
                 {truncateText(
                   `  ${daemonConfig?.config_path || "(in-memory)"} · ${daemonConfig?.lane_count ?? 0} lanes · ${daemonConfig?.route_count ?? 0} routes`,
                   Math.max(20, contentWidth - 2),

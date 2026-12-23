@@ -20,6 +20,8 @@ import { AppButton, InlineSpinner, LoadStateBox, PaintedInput, ScrollRail } from
 
 export interface InstancesHomeProps {
   sessions: Session[];
+  defaultWorkspace?: string;
+  defaultContextDirCount?: number;
   graphicsEnabled?: boolean;
   loading?: boolean;
   reloading?: boolean;
@@ -32,6 +34,8 @@ export interface InstancesHomeProps {
   onFilterFocusChange?: (filtering: boolean) => void;
   onOpenSession: (sessionId: string) => void;
   onNewInstance: () => void;
+  onOpenWorkspace?: () => void;
+  onEditSessionWorkspace?: (session: Session) => void;
   onForkSession: (sessionId: string) => void;
   onStopSession: (session: Session) => void;
   onRenameSession?: (session: Session) => void;
@@ -123,6 +127,8 @@ function parseSearchQuery(raw: string): {
 
 export function InstancesHome({
   sessions,
+  defaultWorkspace = "",
+  defaultContextDirCount = 0,
   graphicsEnabled = false,
   loading = false,
   reloading = false,
@@ -135,6 +141,8 @@ export function InstancesHome({
   onFilterFocusChange,
   onOpenSession,
   onNewInstance,
+  onOpenWorkspace,
+  onEditSessionWorkspace,
   onForkSession,
   onStopSession,
   onRenameSession,
@@ -238,7 +246,7 @@ export function InstancesHome({
 
   const showHero = innerWidth >= 58;
   const heroOverhead = showHero ? 4 : 3;
-  const digestOverhead = digestOpen && selected ? 6 : 0;
+  const digestOverhead = digestOpen && selected ? 6 + ((selected.context_dirs?.length ?? 0) > 0 ? 1 : 0) : 0;
   const listRows = Math.max(3, viewportRows - heroOverhead - (filterOpen ? 2 : 0) - digestOverhead - 3);
   const scrollTop = Math.max(0, Math.min(visibleSessions.length - listRows, clampedIdx - Math.floor(listRows / 2)));
   const pageItems = visibleSessions.slice(scrollTop, scrollTop + listRows);
@@ -506,6 +514,10 @@ export function InstancesHome({
       }
       if (input === "n" || input === "N") {
         onNewInstance();
+      } else if (input === "w" && onOpenWorkspace) {
+        onOpenWorkspace();
+      } else if (input === "W" && selected && onEditSessionWorkspace) {
+        onEditSessionWorkspace(selected);
       } else if (input === "p" && selected) {
         setPinnedIds((prev) => {
           const next = new Set(prev);
@@ -584,6 +596,14 @@ export function InstancesHome({
               </Text>
               {reloading ? <InlineSpinner label="Refreshing…" color={th.readOnly} /> : null}
             </Box>
+            {defaultWorkspace ? (
+              <Text color={th.muted}>
+                {truncateText(
+                  `Workspace: ${shortenHome(defaultWorkspace)}${defaultContextDirCount > 0 ? ` (+${defaultContextDirCount} dir${defaultContextDirCount === 1 ? "" : "s"})` : ""}`,
+                  Math.max(18, innerWidth - BRAND_COLS - 4),
+                )}
+              </Text>
+            ) : null}
           </Box>
         </Box>
       ) : (
@@ -594,6 +614,14 @@ export function InstancesHome({
             {approvalCount > 0 ? ` · ${approvalCount} need you` : ""}
             {` · ${sessions.length} total`}
           </Text>
+          {defaultWorkspace ? (
+            <Text color={th.muted}>
+              {truncateText(
+                `${shortenHome(defaultWorkspace)}${defaultContextDirCount > 0 ? ` (+${defaultContextDirCount} dir${defaultContextDirCount === 1 ? "" : "s"})` : ""}`,
+                Math.max(16, innerWidth - 2),
+              )}
+            </Text>
+          ) : null}
         </Box>
       )}
 
@@ -716,6 +744,14 @@ export function InstancesHome({
               {truncateText(shortenHome(selected.workspace_root), Math.max(14, innerWidth - 16))}
             </Text>
           </Text>
+          {(selected.context_dirs?.length ?? 0) > 0 ? (
+            <Text>
+              <Text color={th.readOnly}>Context   </Text>
+              <Text color={th.info}>
+                {`${selected.context_dirs!.length} extra dir${selected.context_dirs!.length === 1 ? "" : "s"}`}
+              </Text>
+            </Text>
+          ) : null}
           {selected.last_prompt ? (
             <Box flexDirection="row">
               <Box width={10} flexShrink={0}>

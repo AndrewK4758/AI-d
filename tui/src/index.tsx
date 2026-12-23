@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { render } from "ink";
 import React, { useCallback, useEffect, useRef, useState } from "react";
@@ -41,6 +42,7 @@ import {
   type ApprovalRequest,
   type BudgetSummary,
   type ConfigResponse,
+  type ContextDir,
   type EvalRunDetail,
   type EvalRunSummary,
   type EventEnvelope,
@@ -108,6 +110,76 @@ function parseFlag(args: string[], flag: string): string | undefined {
     if (arg.startsWith(`${flag}=`)) return arg.slice(flag.length + 1);
   }
   return undefined;
+}
+
+function parseRepeatableFlag(args: string[], flag: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (arg === flag && args[i + 1]) {
+      out.push(args[i + 1]!);
+      i++;
+    } else if (arg.startsWith(`${flag}=`)) {
+      out.push(arg.slice(flag.length + 1));
+    }
+  }
+  return out;
+}
+
+function validateLocalDir(raw: string, baseDir: string): { path?: string; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { error: "Directory path cannot be empty" };
+  const expanded =
+    trimmed === "~"
+      ? os.homedir()
+      : trimmed.startsWith("~/")
+        ? path.join(os.homedir(), trimmed.slice(2))
+        : trimmed;
+  const resolved = path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(baseDir || process.cwd(), expanded);
+  const clean = resolved.length > 1 ? resolved.replace(/\/+$/, "") : resolved;
+  if (clean === "/") return { error: "Filesystem root '/' is not allowed" };
+  try {
+    const st = fs.statSync(clean);
+    if (!st.isDirectory()) return { error: `Not a directory: ${clean}` };
+  } catch {
+    return { error: `Directory not found: ${clean}` };
+  }
+  return { path: clean };
+}
+
+function parseDirFlagValue(raw: string, baseDir: string): ContextDir {
+  const trimmed = raw.trim();
+  let mode: "rw" | "ro" = "rw";
+  let pathPart = trimmed;
+  if (trimmed.endsWith(":ro")) {
+    mode = "ro";
+    pathPart = trimmed.slice(0, -3);
+  } else if (trimmed.endsWith(":rw")) {
+    mode = "rw";
+    pathPart = trimmed.slice(0, -3);
+  }
+  const res = validateLocalDir(pathPart, baseDir);
+  if (res.error || !res.path) {
+    throw new Error(`--add-dir ${raw}: ${res.error ?? "invalid directory"}`);
+  }
+  return { path: res.path, mode };
+}
+
+function dedupDirs(dirs: ContextDir[]): ContextDir[] {
+  const out: ContextDir[] = [];
+  const idxByPath = new Map<string, number>();
+  for (const d of dirs) {
+    const existing = idxByPath.get(d.path);
+    if (existing !== undefined) {
+      out[existing] = { path: d.path, mode: d.mode === "ro" ? "ro" : "rw" };
+    } else {
+      idxByPath.set(d.path, out.length);
+      out.push({ path: d.path, mode: d.mode === "ro" ? "ro" : "rw" });
+    }
+  }
+  return out;
 }
 
 function emptySessionState(profile: PolicyProfile = "default-strict"): SessionAgentState {
@@ -184,6 +256,7 @@ function formatCompactTokens(n: number): string {
 interface LiveShellProps {
   socketPath: string;
   workspaceRoot: string;
+  initialContextDirs: ContextDir[];
   initialModel: string;
   initialModels: ProxyModelInfo[];
   initialHealth: HealthResponse;
@@ -213,6 +286,7 @@ interface StatusState {
 function LiveShell({
   socketPath,
   workspaceRoot,
+  initialContextDirs,
   initialModel,
   initialModels,
   initialHealth,
@@ -239,6 +313,12 @@ function LiveShell({
   const [detail, setDetail] = useState<ProxyTraceDetail | null>(null);
   const [models, setModels] = useState<ProxyModelInfo[]>(initialModels);
   const [activeModel, setActiveModel] = useState(initialModel);
+  const [defaultWorkspace, setDefaultWorkspace] = useState(workspaceRoot);
+  const [defaultContextDirs, setDefaultContextDirs] = useState<ContextDir[]>(initialContextDirs);
+  const defaultWorkspaceRef = useRef(defaultWorkspace);
+  defaultWorkspaceRef.current = defaultWorkspace;
+  const defaultContextDirsRef = useRef(defaultContextDirs);
+  defaultContextDirsRef.current = defaultContextDirs;
   const [homeReloading, setHomeReloading] = useState(false);
   const [homeLoadError, setHomeLoadError] = useState("");
   const [status, setStatus] = useState<StatusState>({ text: "", severity: "info", kind: "reply", seq: 0 });
@@ -376,6 +456,8 @@ function LiveShell({
             ...prev,
             sessionId,
             title: snap.session.title || snap.session.last_prompt || prev.title,
+            workspaceRoot: snap.session.workspace_root,
+            contextDirs: snap.session.context_dirs ?? [],
             policyProfile: normalizeProfile(activeRun?.policy_profile ?? snap.session.policy_profile),
             modelOverride: activeRun?.model?.replace(/^aid\//, "") ?? prev.modelOverride,
             turns,
@@ -434,13 +516,34 @@ function LiveShell({
               refreshSessions = true;
               break;
             case "session.updated":
-              if (ev.session_id && typeof ev.payload.title === "string") {
+              if (ev.session_id) {
                 const sid = ev.session_id;
-                const nextTitle = ev.payload.title;
+                const nextTitle = typeof ev.payload.title === "string" ? ev.payload.title : undefined;
+                const nextWS = typeof ev.payload.workspace_root === "string" ? ev.payload.workspace_root : undefined;
+                const hasDirs = "context_dirs" in ev.payload;
+                const nextDirs = Array.isArray(ev.payload.context_dirs)
+                  ? (ev.payload.context_dirs as ContextDir[])
+                  : ev.payload.context_dirs === null
+                    ? []
+                    : undefined;
                 setSessions((prev) =>
-                  prev.map((s) => (s.session_id === sid ? { ...s, title: nextTitle } : s)),
+                  prev.map((s) =>
+                    s.session_id === sid
+                      ? {
+                          ...s,
+                          ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+                          ...(nextWS !== undefined ? { workspace_root: nextWS } : {}),
+                          ...(hasDirs && nextDirs !== undefined ? { context_dirs: nextDirs } : {}),
+                        }
+                      : s,
+                  ),
                 );
-                updateSession(sid, (p) => ({ ...p, title: nextTitle }));
+                updateSession(sid, (p) => ({
+                  ...p,
+                  ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+                  ...(nextWS !== undefined ? { workspaceRoot: nextWS } : {}),
+                  ...(hasDirs && nextDirs !== undefined ? { contextDirs: nextDirs } : {}),
+                }));
               }
               refreshSessions = true;
               break;
@@ -905,6 +1008,101 @@ function LiveShell({
     [socketPath, emitStatus],
   );
 
+  const handleUpdateWorkspace = useCallback(
+    (sessionId: string | undefined, nextPath: string) => {
+      if (!sessionId) {
+        const res = validateLocalDir(nextPath, defaultWorkspaceRef.current);
+        if (res.error || !res.path) {
+          emitStatus(res.error ?? "Invalid workspace directory", "error", "news");
+          return;
+        }
+        setDefaultWorkspace(res.path);
+        updateSession(DRAFT_KEY, (p) => ({ ...p, workspaceRoot: res.path }));
+        emitStatus(`Default workspace set to ${res.path}`);
+        return;
+      }
+      updateSessionApi(socketPath, sessionId, { workspace_root: nextPath })
+        .then((updated) => {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.session_id === updated.session_id
+                ? { ...s, workspace_root: updated.workspace_root, context_dirs: updated.context_dirs }
+                : s,
+            ),
+          );
+          updateSession(updated.session_id, (p) => ({
+            ...p,
+            workspaceRoot: updated.workspace_root,
+            contextDirs: updated.context_dirs ?? p.contextDirs,
+          }));
+          emitStatus(`Workspace updated to ${updated.workspace_root}`);
+        })
+        .catch((err) => emitStatus(`Workspace update failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, updateSession, emitStatus],
+  );
+
+  const handleUpdateContextDirs = useCallback(
+    (sessionId: string | undefined, nextDirs: ContextDir[]) => {
+      if (!sessionId) {
+        const validated: ContextDir[] = [];
+        for (const d of nextDirs) {
+          const res = validateLocalDir(d.path, defaultWorkspaceRef.current);
+          if (res.error || !res.path) {
+            emitStatus(res.error ?? "Invalid context directory", "error", "news");
+            return;
+          }
+          validated.push({ path: res.path, mode: d.mode === "ro" ? "ro" : "rw" });
+        }
+        const deduped = dedupDirs(validated);
+        setDefaultContextDirs(deduped);
+        updateSession(DRAFT_KEY, (p) => ({ ...p, contextDirs: deduped }));
+        emitStatus(`Default context dirs: ${deduped.length}`);
+        return;
+      }
+      updateSessionApi(socketPath, sessionId, { context_dirs: nextDirs })
+        .then((updated) => {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.session_id === updated.session_id
+                ? { ...s, workspace_root: updated.workspace_root, context_dirs: updated.context_dirs }
+                : s,
+            ),
+          );
+          updateSession(updated.session_id, (p) => ({
+            ...p,
+            workspaceRoot: updated.workspace_root,
+            contextDirs: updated.context_dirs ?? [],
+          }));
+          emitStatus(`Context dirs updated (${updated.context_dirs?.length ?? 0})`);
+        })
+        .catch((err) => emitStatus(`Context dirs update failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, updateSession, emitStatus],
+  );
+
+  const handleUpdateGlobalDirs = useCallback(
+    (nextDirs: ContextDir[]) => {
+      const baseSandbox = daemonConfig?.sandbox ?? {
+        mode: "strict" as const,
+        bwrap_path: "/usr/bin/bwrap",
+        allow_network: false,
+      };
+      updateConfig(socketPath, {
+        sandbox: {
+          ...baseSandbox,
+          extra_dirs: nextDirs,
+        },
+      })
+        .then((next) => {
+          setDaemonConfig(next);
+          emitStatus(`Global sandbox dirs updated (${next.sandbox.extra_dirs?.length ?? 0})`);
+        })
+        .catch((err) => emitStatus(`Global dirs update failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, daemonConfig, emitStatus],
+  );
+
   const handleCompactSession = useCallback(
     (sessionId: string | undefined, instructions: string) => {
       if (!sessionId) {
@@ -1177,9 +1375,16 @@ function LiveShell({
       if (curState.activeStatus !== "running") {
         updateSession(key, (p) => ({ ...p, activeStatus: "running", activeStartedAtMs: Date.now() }));
       }
+      const draftWorkspace = curState.workspaceRoot ?? defaultWorkspaceRef.current;
+      const draftDirs = curState.contextDirs ?? defaultContextDirsRef.current;
       startRun(socketPath, {
         prompt,
-        workspace_root: workspaceRoot,
+        ...(sessionId
+          ? {}
+          : {
+              workspace_root: draftWorkspace,
+              ...(draftDirs.length > 0 ? { context_dirs: draftDirs } : {}),
+            }),
         session_id: sessionId,
         title: !sessionId && curState.title ? curState.title : undefined,
         model: chosenModel,
@@ -1212,6 +1417,8 @@ function LiveShell({
             updateSession(DRAFT_KEY, (p) => ({
               ...emptySessionState(p.policyProfile),
               modelOverride: p.modelOverride,
+              workspaceRoot: p.workspaceRoot,
+              contextDirs: p.contextDirs,
             }));
             if (routeRef.current.page === "agent" && !routeRef.current.sessionId) {
               pushRoute({ page: "agent", sessionId: res.session_id });
@@ -1321,7 +1528,8 @@ function LiveShell({
       pendingApprovals={approvals}
       activeModel={activeModel}
       models={models}
-      workspaceRoot={workspaceRoot}
+      workspaceRoot={defaultWorkspace}
+      defaultContextDirs={defaultContextDirs}
       traces={traces}
       selectedTraceDetail={detail}
       evalRuns={evalRuns}
@@ -1364,6 +1572,9 @@ function LiveShell({
       onTestMCPServer={handleTestMCPServer}
       onDiscoverJetBrains={handleDiscoverJetBrains}
       onConnectJetBrains={handleConnectJetBrains}
+      onUpdateWorkspace={handleUpdateWorkspace}
+      onUpdateContextDirs={handleUpdateContextDirs}
+      onUpdateGlobalDirs={handleUpdateGlobalDirs}
       onSubmitPrompt={handleSubmitPrompt}
       onSteerRun={handleSteerRun}
       onPopQueued={handlePopQueued}
@@ -1389,9 +1600,28 @@ async function main(): Promise<void> {
   const socketPath = defaultSocketPath();
   const dbPath = defaultDBPath();
   const daemonBin = resolveDaemonBin();
-  const workspaceRoot = process.env.BUILD_WORKING_DIRECTORY || process.cwd();
-  const defaultSuites = path.join(workspaceRoot, "evals", "suites");
-  const suitesDir = process.env.AID_SUITES_DIR || (fs.existsSync(defaultSuites) ? defaultSuites : undefined);
+  const bwd = process.env.BUILD_WORKING_DIRECTORY || process.cwd();
+  const explicitWS =
+    parseFlag(args, "--workspace") ??
+    parseFlag(args, "--cwd") ??
+    parseFlag(args, "-C") ??
+    process.env.AID_WORKSPACE;
+  let workspaceRoot = bwd;
+  if (explicitWS) {
+    const wsRes = validateLocalDir(explicitWS, bwd);
+    if (wsRes.error || !wsRes.path) {
+      throw new Error(`Invalid workspace directory ${explicitWS}: ${wsRes.error}`);
+    }
+    workspaceRoot = wsRes.path;
+  }
+  const initialContextDirs = dedupDirs(
+    parseRepeatableFlag(args, "--add-dir").map((raw) => parseDirFlagValue(raw, workspaceRoot)),
+  );
+  const wsSuites = path.join(workspaceRoot, "evals", "suites");
+  const bwdSuites = path.join(bwd, "evals", "suites");
+  const suitesDir =
+    process.env.AID_SUITES_DIR ||
+    (fs.existsSync(wsSuites) ? wsSuites : fs.existsSync(bwdSuites) ? bwdSuites : undefined);
 
   const themeArg = parseFlag(args, "--theme");
   const sessionArg = parseFlag(args, "--session");
@@ -1455,6 +1685,7 @@ async function main(): Promise<void> {
     <LiveShell
       socketPath={socketPath}
       workspaceRoot={workspaceRoot}
+      initialContextDirs={initialContextDirs}
       initialModel={parseFlag(args, "--model") ?? process.env.AID_MODEL ?? ""}
       initialModels={models}
       initialHealth={health}

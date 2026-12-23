@@ -9,6 +9,7 @@ import { EventCoalescer } from "./client/coalescer.js";
 import type {
   ApprovalRequest,
   ConfigResponse,
+  ContextDir,
   EvalRunDetail,
   HealthResponse,
   JetBrainsCandidate,
@@ -873,22 +874,22 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     );
     try {
       await sleep(20);
-      // Open full / menu -> starts at 1/32 (/agents)
+      // Open full / menu -> starts at 1/38 (/agents)
       inst.stdin.write("/");
       await sleep(20);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/32/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/38/);
 
-      // Down arrow 5 times -> 6/32 (/steer, expects argument -> Enter fills "/steer ")
+      // Down arrow 5 times -> 6/38 (/steer, expects argument -> Enter fills "/steer ")
       for (let i = 0; i < 5; i++) {
         inst.stdin.write("\x1b[B");
         await sleep(10);
       }
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/32/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/38/);
       inst.stdin.write("\r");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/steer /);
 
-      // Clear and scroll past 6 items down to /models (index 11 -> 12/32), Tab completes highlighted item
+      // Clear and scroll past 6 items down to /models (index 11 -> 12/38), Tab completes highlighted item
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
@@ -898,20 +899,20 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
         await sleep(10);
       }
       const midFrame = stripAnsi(inst.lastFrame() ?? "");
-      assert.match(midFrame, /12\/32/);
+      assert.match(midFrame, /12\/38/);
       assert.match(midFrame, /▸ \/models/);
       inst.stdin.write("\t");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/models/);
 
-      // Up arrow wraps around from 1/32 -> 32/32 (/quit) and navigate /c -> /config to execute on Enter
+      // Up arrow wraps around from 1/38 -> 38/38 (/quit) and navigate /c -> /config to execute on Enter
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
       await sleep(15);
       inst.stdin.write("\x1b[A");
       await sleep(15);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /32\/32/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /38\/38/);
 
       inst.stdin.write("\x15");
       await sleep(15);
@@ -1517,6 +1518,189 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       assert.equal(upserted[3]?.name, "extra");
       assert.equal(upserted[3]?.transport, "sse");
       assert.equal(connectedJB[1]?.ide, "goland");
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports workspace & context dir slash commands, WorkspaceDialog, Home w/W keys, and resting bar count", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const sendKey = async (inst: ReturnType<typeof render>, seq: string) => {
+      inst.stdin.write(seq);
+      await sleep(12);
+    };
+    const wsUpdates: Array<[string | undefined, string]> = [];
+    const dirUpdates: Array<[string | undefined, ContextDir[]]> = [];
+    const globalUpdates: ContextDir[][] = [];
+
+    const cfgWithGlobal: ConfigResponse = {
+      config_path: "/tmp/aid-cfg.yaml",
+      writable: true,
+      proxy_listen: "127.0.0.1:4000",
+      guardrails: {
+        secret_mode: "redact",
+        reversible_memory_map: true,
+        max_repair_buffer_bytes: 262144,
+        tag_lookahead_bytes: 32,
+        retry_on_malformed_tool: true,
+      },
+      sandbox: {
+        mode: "strict",
+        bwrap_path: "/usr/bin/bwrap",
+        allow_network: false,
+        extra_dirs: [{ path: "/tmp/global-shared", mode: "ro" }],
+      },
+      budgets: {
+        per_session_usd: 2,
+        daily_usd: 15,
+        monthly_usd: 120,
+        per_session_max_tokens: 500000,
+        on_exceed: "deny_cloud_allow_local",
+      },
+      mcp_servers: [],
+      lane_count: 1,
+      route_count: 1,
+      policy_rule_count: 0,
+    };
+
+    const sessionsWithDirs: Session[] = [
+      {
+        ...sampleSessions[1]!,
+        session_id: "ses_dirs",
+        workspace_root: "/tmp/project-a",
+        context_dirs: [
+          { path: "/tmp/initial-rw", mode: "rw" },
+          { path: "/tmp/global-shared", mode: "ro" }, // overlaps global -> deduped to 2 total
+        ],
+      },
+    ];
+
+    const submitCmd = async (inst: ReturnType<typeof render>, cmd: string) => {
+      inst.stdin.write(cmd);
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(20);
+    };
+
+    const Harness = (): React.ReactElement => {
+      const [sesList, setSesList] = React.useState<Session[]>(sessionsWithDirs);
+      const [defWS, setDefWS] = React.useState("/tmp/default-proj");
+      const [defDirs, setDefDirs] = React.useState<ContextDir[]>([{ path: "/tmp/def-extra", mode: "rw" }]);
+      const [cfg, setCfg] = React.useState<ConfigResponse>(cfgWithGlobal);
+      return React.createElement(App, {
+        health: sampleHealth,
+        sessions: sesList,
+        workspaceRoot: defWS,
+        defaultContextDirs: defDirs,
+        daemonConfig: cfg,
+        initialRoute: { page: "agent", sessionId: "ses_dirs" },
+        socketPath: sampleHealth.control_socket,
+        onUpdateWorkspace: (sid, p) => {
+          wsUpdates.push([sid, p]);
+          if (sid) setSesList((prev) => prev.map((s) => (s.session_id === sid ? { ...s, workspace_root: p } : s)));
+          else setDefWS(p);
+        },
+        onUpdateContextDirs: (sid, dirs) => {
+          dirUpdates.push([sid, dirs]);
+          if (sid) setSesList((prev) => prev.map((s) => (s.session_id === sid ? { ...s, context_dirs: dirs } : s)));
+          else setDefDirs(dirs);
+        },
+        onUpdateGlobalDirs: (dirs) => {
+          globalUpdates.push(dirs);
+          setCfg((prev) => ({ ...prev, sandbox: { ...prev.sandbox, extra_dirs: dirs } }));
+        },
+      });
+    };
+
+    const inst = render(React.createElement(Harness));
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 120, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 28, configurable: true });
+      tty.emit("resize");
+      await sleep(25);
+
+      const bottomLine = stripAnsi(inst.lastFrame() ?? "").split("\n").pop() ?? "";
+      assert.match(bottomLine, /\+2 dirs/);
+
+      // /add-dir /tmp/extra, /add-dir /tmp/docs:ro, /rm-dir /tmp/initial-rw, /cd /tmp/other
+      await submitCmd(inst, "/add-dir /tmp/extra");
+      assert.deepEqual(dirUpdates[0], [
+        "ses_dirs",
+        [
+          { path: "/tmp/initial-rw", mode: "rw" },
+          { path: "/tmp/global-shared", mode: "ro" },
+          { path: "/tmp/extra", mode: "rw" },
+        ],
+      ]);
+
+      await submitCmd(inst, "/add-dir /tmp/docs:ro");
+      assert.equal(dirUpdates[1]?.[1]?.[3]?.path, "/tmp/docs");
+      assert.equal(dirUpdates[1]?.[1]?.[3]?.mode, "ro");
+
+      await submitCmd(inst, "/rm-dir /tmp/initial-rw");
+      assert.deepEqual(dirUpdates[2], [
+        "ses_dirs",
+        [
+          { path: "/tmp/global-shared", mode: "ro" },
+          { path: "/tmp/extra", mode: "rw" },
+          { path: "/tmp/docs", mode: "ro" },
+        ],
+      ]);
+
+      await submitCmd(inst, "/cd /tmp/other");
+      assert.deepEqual(wsUpdates[0], ["ses_dirs", "/tmp/other"]);
+
+      // /dirs opens WorkspaceDialog (3 session + 1 global = 4)
+      await submitCmd(inst, "/dirs");
+      const modalFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(modalFrame, /Primary Workspace \(rw\)/);
+      assert.match(modalFrame, /Context & Bubblewrap Sandbox Dirs \(4\)/);
+
+      // Toggle selected session dir (/tmp/global-shared) ro -> rw via 'm'
+      await sendKey(inst, "m");
+      assert.equal(dirUpdates[3]?.[1]?.[0]?.mode, "rw");
+
+      // Remove selected session dir via 'x'
+      await sendKey(inst, "x");
+      assert.equal(dirUpdates[4]?.[1]?.length, 2);
+
+      // Edit primary workspace inline via 'p'
+      await sendKey(inst, "p");
+      await sendKey(inst, "\x15"); // Ctrl+U clear
+      await submitCmd(inst, "/tmp/edited-ws");
+      assert.deepEqual(wsUpdates[1], ["ses_dirs", "/tmp/edited-ws"]);
+
+      // Add a global dir via inline 'a' form (path, Tab, toggle mode -> ro, Tab, toggle scope -> global, Ctrl+Enter)
+      await sendKey(inst, "a");
+      await sendKey(inst, "/tmp/added-global");
+      await sendKey(inst, "\t"); // -> Access
+      await sendKey(inst, "l"); // -> ro
+      await sendKey(inst, "\t"); // -> Scope
+      await sendKey(inst, "l"); // -> global
+      await sendKey(inst, "\x1b[13;5u"); // Ctrl+Enter submit
+      assert.deepEqual(globalUpdates[0], [
+        { path: "/tmp/global-shared", mode: "ro" },
+        { path: "/tmp/added-global", mode: "ro" },
+      ]);
+
+      // Close modal, return Home, test 'w' (default) and 'W' (selected session)
+      inst.stdin.write("\x1b");
+      await sleep(35);
+      await submitCmd(inst, "/home");
+      const homeFrame = stripAnsi(inst.lastFrame() ?? "");
+      // defaultContextDirs has /tmp/def-extra + global has 2 => 3 dirs total
+      assert.match(homeFrame, /Workspace: \/tmp\/default-proj \(\+3 dirs\)/);
+
+      await sendKey(inst, "w");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /Default Workspace & Context Dirs/);
+      inst.stdin.write("\x1b");
+      await sleep(35);
+
+      await sendKey(inst, "W");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /Workspace · RefactorRouterPage/);
     } finally {
       inst.unmount();
     }

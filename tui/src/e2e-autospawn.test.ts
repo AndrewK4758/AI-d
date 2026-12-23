@@ -53,7 +53,7 @@ describe("aidd auto-spawn end-to-end over UDS", () => {
     daemonPid = Number(health.pid);
 
     assert.equal(health.status, "ok");
-    assert.equal(health.db_schema_version, 1);
+    assert.equal(health.db_schema_version, 2);
     assert.match(health.proxy_listen, /^127\.0\.0\.1:\d+$/);
     assert.ok(daemonPid > 0);
 

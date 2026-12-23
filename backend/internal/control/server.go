@@ -116,6 +116,71 @@ func (s *Server) ListSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, controlapi.SessionListResponse{Sessions: out})
 }
 
+func apiContextDirsToStore(in *[]controlapi.ContextDir) (*[]store.ContextDir, error) {
+	if in == nil {
+		return nil, nil
+	}
+	raw := make([]store.ContextDir, 0, len(*in))
+	for _, d := range *in {
+		mode := ""
+		if d.Mode != nil {
+			mode = string(*d.Mode)
+		}
+		raw = append(raw, store.ContextDir{Path: d.Path, Mode: mode})
+	}
+	validated, err := runtime.ValidateAndNormalizeContextDirs(raw)
+	if err != nil {
+		return nil, err
+	}
+	if validated == nil {
+		validated = []store.ContextDir{}
+	}
+	return &validated, nil
+}
+
+func storeContextDirsToAPI(in []store.ContextDir) *[]controlapi.ContextDir {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]controlapi.ContextDir, 0, len(in))
+	for _, d := range in {
+		mode := controlapi.ContextDirMode(d.Mode)
+		if mode == "" {
+			mode = controlapi.Rw
+		}
+		out = append(out, controlapi.ContextDir{Path: d.Path, Mode: &mode})
+	}
+	return &out
+}
+
+func apiContextDirsToConfig(in *[]controlapi.ContextDir) ([]config.ContextDir, error) {
+	converted, err := apiContextDirsToStore(in)
+	if err != nil || converted == nil {
+		return nil, err
+	}
+	out := make([]config.ContextDir, 0, len(*converted))
+	for _, d := range *converted {
+		out = append(out, config.ContextDir{Path: d.Path, Mode: d.Mode})
+	}
+	return out, nil
+}
+
+func configContextDirsToAPI(in []config.ContextDir) *[]controlapi.ContextDir {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]controlapi.ContextDir, 0, len(in))
+	for _, d := range in {
+		m := d.Mode
+		if m == "" {
+			m = "rw"
+		}
+		mode := controlapi.ContextDirMode(m)
+		out = append(out, controlapi.ContextDir{Path: d.Path, Mode: &mode})
+	}
+	return &out
+}
+
 func (s *Server) CreateSession(w http.ResponseWriter, r *http.Request) {
 	var req controlapi.CreateSessionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -125,6 +190,15 @@ func (s *Server) CreateSession(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.AgentName) == "" || strings.TrimSpace(req.WorkspaceRoot) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "agent_name and workspace_root are required")
 		return
+	}
+	ctxDirsPtr, err := apiContextDirsToStore(req.ContextDirs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_context_dir", err.Error())
+		return
+	}
+	var ctxDirs []store.ContextDir
+	if ctxDirsPtr != nil {
+		ctxDirs = *ctxDirsPtr
 	}
 
 	title := ""
@@ -141,6 +215,7 @@ func (s *Server) CreateSession(w http.ResponseWriter, r *http.Request) {
 		Title:         title,
 		AgentName:     req.AgentName,
 		WorkspaceRoot: req.WorkspaceRoot,
+		ContextDirs:   ctxDirs,
 		PolicyProfile: policyProfile,
 	})
 	if err != nil {
@@ -152,6 +227,7 @@ func (s *Server) CreateSession(w http.ResponseWriter, r *http.Request) {
 		"session_id":     rec.SessionID,
 		"agent_name":     rec.AgentName,
 		"workspace_root": rec.WorkspaceRoot,
+		"context_dirs":   rec.ContextDirs,
 		"policy_profile": rec.PolicyProfile,
 		"title":          rec.Title,
 	})
@@ -215,49 +291,93 @@ func (s *Server) UpdateSession(w http.ResponseWriter, r *http.Request, sessionId
 	}
 	title := strings.TrimSpace(derefStr(req.Title))
 	autoGen := req.AutoGenerate != nil && *req.AutoGenerate
-	if title == "" && !autoGen {
-		writeError(w, http.StatusBadRequest, "invalid_request", "title or auto_generate=true is required")
+	hasTitleChange := title != "" || autoGen
+	hasWSChange := req.WorkspaceRoot != nil || req.ContextDirs != nil
+	if !hasTitleChange && !hasWSChange {
+		writeError(w, http.StatusBadRequest, "invalid_request", "title, auto_generate=true, workspace_root, or context_dirs is required")
 		return
 	}
-	var (
-		updated store.SessionRecord
-		err     error
-	)
-	if s.cfg.Runtime != nil {
-		updated, err = s.cfg.Runtime.RenameSession(r.Context(), sessionId, title, autoGen)
-	} else {
-		nextTitle := title
-		if autoGen && nextTitle == "" {
-			rec, gerr := s.cfg.Store.GetSession(r.Context(), sessionId)
-			if gerr != nil {
-				err = gerr
-			} else {
-				base := strings.TrimSpace(filepath.Base(rec.WorkspaceRoot))
-				if base == "" || base == "." || base == string(filepath.Separator) {
-					nextTitle = "Untitled session"
+
+	var normWS *string
+	if req.WorkspaceRoot != nil {
+		p, err := runtime.ValidateAndNormalizeDir(*req.WorkspaceRoot)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_workspace", err.Error())
+			return
+		}
+		normWS = &p
+	}
+	normDirs, err := apiContextDirsToStore(req.ContextDirs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_context_dir", err.Error())
+		return
+	}
+
+	var updated store.SessionRecord
+	if hasTitleChange {
+		if s.cfg.Runtime != nil {
+			updated, err = s.cfg.Runtime.RenameSession(r.Context(), sessionId, title, autoGen)
+		} else {
+			nextTitle := title
+			if autoGen && nextTitle == "" {
+				rec, gerr := s.cfg.Store.GetSession(r.Context(), sessionId)
+				if gerr != nil {
+					err = gerr
 				} else {
-					nextTitle = base + " session"
+					base := strings.TrimSpace(filepath.Base(rec.WorkspaceRoot))
+					if base == "" || base == "." || base == string(filepath.Separator) {
+						nextTitle = "Untitled session"
+					} else {
+						nextTitle = base + " session"
+					}
 				}
 			}
+			if err == nil {
+				updated, err = s.cfg.Store.UpdateSessionTitle(r.Context(), sessionId, nextTitle)
+			}
+			if err == nil && !hasWSChange {
+				s.cfg.Broker.Publish("session.updated", "", updated.SessionID, "", map[string]any{
+					"session_id":     updated.SessionID,
+					"title":          updated.Title,
+					"workspace_root": updated.WorkspaceRoot,
+					"context_dirs":   updated.ContextDirs,
+				})
+			}
 		}
-		if err == nil {
-			updated, err = s.cfg.Store.UpdateSessionTitle(r.Context(), sessionId, nextTitle)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+			return
 		}
-		if err == nil {
-			s.cfg.Broker.Publish("session.updated", "", updated.SessionID, "", map[string]any{
-				"session_id": updated.SessionID,
-				"title":      updated.Title,
-			})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+			return
 		}
 	}
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
-		return
+
+	if hasWSChange {
+		if s.cfg.Runtime != nil {
+			updated, err = s.cfg.Runtime.UpdateSessionWorkspace(r.Context(), sessionId, normWS, normDirs)
+		} else {
+			updated, err = s.cfg.Store.UpdateSessionWorkspace(r.Context(), sessionId, normWS, normDirs)
+			if err == nil {
+				s.cfg.Broker.Publish("session.updated", "", updated.SessionID, "", map[string]any{
+					"session_id":     updated.SessionID,
+					"title":          updated.Title,
+					"workspace_root": updated.WorkspaceRoot,
+					"context_dirs":   updated.ContextDirs,
+				})
+			}
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+			return
+		}
 	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
+
 	writeJSON(w, http.StatusOK, s.enrichSessionAPI(r.Context(), updated))
 }
 
@@ -615,12 +735,22 @@ func (s *Server) StartRun(w http.ResponseWriter, r *http.Request) {
 			compactThreshold = &v
 		}
 	}
+	ctxDirsPtr, err := apiContextDirsToStore(req.ContextDirs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_context_dir", err.Error())
+		return
+	}
+	var ctxDirs []store.ContextDir
+	if ctxDirsPtr != nil {
+		ctxDirs = *ctxDirsPtr
+	}
 	rec, err := s.cfg.Runtime.StartRun(r.Context(), runtime.StartRunParams{
 		SessionID:        derefStr(req.SessionId),
 		AgentName:        derefStr(req.AgentName),
 		Title:            derefStr(req.Title),
 		Prompt:           req.Prompt,
 		WorkspaceRoot:    derefStr(req.WorkspaceRoot),
+		ContextDirs:      ctxDirs,
 		Model:            derefStr(req.Model),
 		PolicyProfile:    derefStr(req.PolicyProfile),
 		Generation:       genOpts,
@@ -1223,6 +1353,7 @@ func sessionToAPI(rec store.SessionRecord) controlapi.Session {
 		Title:         rec.Title,
 		AgentName:     rec.AgentName,
 		WorkspaceRoot: rec.WorkspaceRoot,
+		ContextDirs:   storeContextDirsToAPI(rec.ContextDirs),
 		PolicyProfile: rec.PolicyProfile,
 		StateJson:     rec.StateJSON,
 		CreatedAtNs:   rec.CreatedAtNS,
@@ -1504,6 +1635,7 @@ func (s *Server) configResponseLocked() controlapi.ConfigResponse {
 			Mode:         controlapi.SandboxSettingsMode(cfg.Sandbox.Mode),
 			BwrapPath:    cfg.Sandbox.BwrapPath,
 			AllowNetwork: cfg.Sandbox.AllowNetwork,
+			ExtraDirs:    configContextDirsToAPI(cfg.Sandbox.ExtraDirs),
 		},
 		Budgets: controlapi.BudgetsSettings{
 			PerSessionUsd:       cfg.Budgets.PerSessionUSD,
@@ -1574,6 +1706,14 @@ func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 		next.Sandbox.Mode = string(req.Sandbox.Mode)
 		next.Sandbox.BwrapPath = strings.TrimSpace(req.Sandbox.BwrapPath)
 		next.Sandbox.AllowNetwork = req.Sandbox.AllowNetwork
+		if req.Sandbox.ExtraDirs != nil {
+			extraDirs, err := apiContextDirsToConfig(req.Sandbox.ExtraDirs)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_context_dir", err.Error())
+				return
+			}
+			next.Sandbox.ExtraDirs = extraDirs
+		}
 	}
 	if req.Budgets != nil {
 		next.Budgets.PerSessionUSD = req.Budgets.PerSessionUsd

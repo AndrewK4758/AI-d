@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -158,9 +159,35 @@ func (s *DB) SchemaVersion(ctx context.Context) (int64, error) {
 	return ver.Int64, nil
 }
 
+func marshalContextDirs(dirs []store.ContextDir) string {
+	if len(dirs) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(dirs)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func unmarshalContextDirs(raw string) []store.ContextDir {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return nil
+	}
+	var out []store.ContextDir
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (s *DB) ListSessions(ctx context.Context) ([]store.SessionRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT session_id, parent_id, title, agent_name, workspace_root, policy_profile, state_json, created_at_ns, updated_at_ns
+		SELECT session_id, parent_id, title, agent_name, workspace_root, context_dirs_json, policy_profile, state_json, created_at_ns, updated_at_ns
 		FROM sessions
 		ORDER BY updated_at_ns DESC, session_id DESC`)
 	if err != nil {
@@ -172,12 +199,14 @@ func (s *DB) ListSessions(ctx context.Context) ([]store.SessionRecord, error) {
 	for rows.Next() {
 		var rec store.SessionRecord
 		var parent sql.NullString
+		var contextDirsJSON string
 		if err := rows.Scan(
 			&rec.SessionID,
 			&parent,
 			&rec.Title,
 			&rec.AgentName,
 			&rec.WorkspaceRoot,
+			&contextDirsJSON,
 			&rec.PolicyProfile,
 			&rec.StateJSON,
 			&rec.CreatedAtNS,
@@ -189,6 +218,7 @@ func (s *DB) ListSessions(ctx context.Context) ([]store.SessionRecord, error) {
 			p := parent.String
 			rec.ParentID = &p
 		}
+		rec.ContextDirs = unmarshalContextDirs(contextDirsJSON)
 		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {
@@ -233,12 +263,17 @@ func (s *DB) CreateSession(ctx context.Context, params store.CreateSessionParams
 		parentPtr = &p
 	}
 
+	var dirsCopy []store.ContextDir
+	if len(params.ContextDirs) > 0 {
+		dirsCopy = append([]store.ContextDir{}, params.ContextDirs...)
+	}
 	rec := store.SessionRecord{
 		SessionID:     id,
 		ParentID:      parentPtr,
 		Title:         strings.TrimSpace(params.Title),
 		AgentName:     agentName,
 		WorkspaceRoot: workspaceRoot,
+		ContextDirs:   dirsCopy,
 		PolicyProfile: policyProfile,
 		StateJSON:     stateJSON,
 		CreatedAtNS:   now,
@@ -246,9 +281,9 @@ func (s *DB) CreateSession(ctx context.Context, params store.CreateSessionParams
 	}
 
 	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO sessions (session_id, parent_id, title, agent_name, workspace_root, policy_profile, state_json, created_at_ns, updated_at_ns)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.SessionID, parentVal, rec.Title, rec.AgentName, rec.WorkspaceRoot, rec.PolicyProfile, rec.StateJSON, rec.CreatedAtNS, rec.UpdatedAtNS,
+		INSERT INTO sessions (session_id, parent_id, title, agent_name, workspace_root, context_dirs_json, policy_profile, state_json, created_at_ns, updated_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.SessionID, parentVal, rec.Title, rec.AgentName, rec.WorkspaceRoot, marshalContextDirs(rec.ContextDirs), rec.PolicyProfile, rec.StateJSON, rec.CreatedAtNS, rec.UpdatedAtNS,
 	); err != nil {
 		return store.SessionRecord{}, fmt.Errorf("insert session: %w", err)
 	}
@@ -258,10 +293,11 @@ func (s *DB) CreateSession(ctx context.Context, params store.CreateSessionParams
 func (s *DB) GetSession(ctx context.Context, sessionID string) (store.SessionRecord, error) {
 	var rec store.SessionRecord
 	var parent sql.NullString
+	var contextDirsJSON string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT session_id, parent_id, title, agent_name, workspace_root, policy_profile, state_json, created_at_ns, updated_at_ns
+		SELECT session_id, parent_id, title, agent_name, workspace_root, context_dirs_json, policy_profile, state_json, created_at_ns, updated_at_ns
 		FROM sessions WHERE session_id = ?`, sessionID).Scan(
-		&rec.SessionID, &parent, &rec.Title, &rec.AgentName, &rec.WorkspaceRoot, &rec.PolicyProfile, &rec.StateJSON, &rec.CreatedAtNS, &rec.UpdatedAtNS,
+		&rec.SessionID, &parent, &rec.Title, &rec.AgentName, &rec.WorkspaceRoot, &contextDirsJSON, &rec.PolicyProfile, &rec.StateJSON, &rec.CreatedAtNS, &rec.UpdatedAtNS,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.SessionRecord{}, store.ErrNotFound
@@ -273,6 +309,7 @@ func (s *DB) GetSession(ctx context.Context, sessionID string) (store.SessionRec
 		p := parent.String
 		rec.ParentID = &p
 	}
+	rec.ContextDirs = unmarshalContextDirs(contextDirsJSON)
 	return rec, nil
 }
 
@@ -308,6 +345,40 @@ func (s *DB) UpdateSessionTitle(ctx context.Context, sessionID, title string) (s
 	)
 	if err != nil {
 		return store.SessionRecord{}, fmt.Errorf("update session title: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return store.SessionRecord{}, err
+	}
+	if n == 0 {
+		return store.SessionRecord{}, store.ErrNotFound
+	}
+	return s.GetSession(ctx, sessionID)
+}
+
+func (s *DB) UpdateSessionWorkspace(ctx context.Context, sessionID string, workspaceRoot *string, contextDirs *[]store.ContextDir) (store.SessionRecord, error) {
+	cur, err := s.GetSession(ctx, sessionID)
+	if err != nil {
+		return store.SessionRecord{}, err
+	}
+	nextWS := cur.WorkspaceRoot
+	if workspaceRoot != nil {
+		trimmed := strings.TrimSpace(*workspaceRoot)
+		if trimmed == "" {
+			return store.SessionRecord{}, errors.New("workspace_root cannot be empty")
+		}
+		nextWS = trimmed
+	}
+	nextDirs := cur.ContextDirs
+	if contextDirs != nil {
+		nextDirs = *contextDirs
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET workspace_root = ?, context_dirs_json = ?, updated_at_ns = ? WHERE session_id = ?`,
+		nextWS, marshalContextDirs(nextDirs), time.Now().UnixNano(), sessionID,
+	)
+	if err != nil {
+		return store.SessionRecord{}, fmt.Errorf("update session workspace: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -633,10 +704,11 @@ func (s *DB) ForkSession(ctx context.Context, parentSessionID, title string) (st
 	defer func() { _ = tx.Rollback() }()
 
 	var parent store.SessionRecord
+	var contextDirsJSON string
 	err = tx.QueryRowContext(ctx, `
-		SELECT session_id, title, agent_name, workspace_root, policy_profile, state_json
+		SELECT session_id, title, agent_name, workspace_root, context_dirs_json, policy_profile, state_json
 		FROM sessions WHERE session_id = ?`, parentSessionID).Scan(
-		&parent.SessionID, &parent.Title, &parent.AgentName, &parent.WorkspaceRoot, &parent.PolicyProfile, &parent.StateJSON,
+		&parent.SessionID, &parent.Title, &parent.AgentName, &parent.WorkspaceRoot, &contextDirsJSON, &parent.PolicyProfile, &parent.StateJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.SessionRecord{}, store.ErrNotFound
@@ -644,6 +716,7 @@ func (s *DB) ForkSession(ctx context.Context, parentSessionID, title string) (st
 	if err != nil {
 		return store.SessionRecord{}, fmt.Errorf("lookup parent session: %w", err)
 	}
+	parent.ContextDirs = unmarshalContextDirs(contextDirsJSON)
 
 	newIDStr, err := newID("ses")
 	if err != nil {
@@ -665,6 +738,7 @@ func (s *DB) ForkSession(ctx context.Context, parentSessionID, title string) (st
 		Title:         forkTitle,
 		AgentName:     parent.AgentName,
 		WorkspaceRoot: parent.WorkspaceRoot,
+		ContextDirs:   parent.ContextDirs,
 		PolicyProfile: parent.PolicyProfile,
 		StateJSON:     parent.StateJSON,
 		CreatedAtNS:   now,
@@ -672,9 +746,9 @@ func (s *DB) ForkSession(ctx context.Context, parentSessionID, title string) (st
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO sessions (session_id, parent_id, title, agent_name, workspace_root, policy_profile, state_json, created_at_ns, updated_at_ns)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.SessionID, pid, rec.Title, rec.AgentName, rec.WorkspaceRoot, rec.PolicyProfile, rec.StateJSON, rec.CreatedAtNS, rec.UpdatedAtNS,
+		INSERT INTO sessions (session_id, parent_id, title, agent_name, workspace_root, context_dirs_json, policy_profile, state_json, created_at_ns, updated_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.SessionID, pid, rec.Title, rec.AgentName, rec.WorkspaceRoot, marshalContextDirs(rec.ContextDirs), rec.PolicyProfile, rec.StateJSON, rec.CreatedAtNS, rec.UpdatedAtNS,
 	); err != nil {
 		return store.SessionRecord{}, fmt.Errorf("insert forked session: %w", err)
 	}

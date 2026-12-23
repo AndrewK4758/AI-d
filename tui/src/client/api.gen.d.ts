@@ -535,12 +535,18 @@ export interface components {
         LaneListResponse: {
             lanes: components["schemas"]["LaneSummary"][];
         };
+        ContextDir: {
+            path: string;
+            /** @enum {string} */
+            mode?: "rw" | "ro";
+        };
         Session: {
             session_id: string;
             parent_id?: string | null;
             title: string;
             agent_name: string;
             workspace_root: string;
+            context_dirs?: components["schemas"]["ContextDir"][];
             policy_profile: string;
             state_json: string;
             /** Format: int64 */
@@ -587,6 +593,7 @@ export interface components {
             title?: string;
             agent_name: string;
             workspace_root: string;
+            context_dirs?: components["schemas"]["ContextDir"][];
             policy_profile?: string;
         };
         SessionListResponse: {
@@ -770,6 +777,7 @@ export interface components {
             title?: string;
             prompt: string;
             workspace_root?: string;
+            context_dirs?: components["schemas"]["ContextDir"][];
             model?: string;
             policy_profile?: string;
             generation?: components["schemas"]["GenerationSettings"];
@@ -836,6 +844,8 @@ export interface components {
         UpdateSessionRequest: {
             title?: string;
             auto_generate?: boolean;
+            workspace_root?: string;
+            context_dirs?: components["schemas"]["ContextDir"][];
         };
         RunDetail: {
             run_id: string;
@@ -1040,6 +1050,7 @@ export interface components {
             mode: "strict" | "policy-only";
             bwrap_path: string;
             allow_network: boolean;
+            extra_dirs?: components["schemas"]["ContextDir"][];
         };
         BudgetsSettings: {
             /** Format: double */

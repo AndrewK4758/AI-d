@@ -9,12 +9,18 @@ var (
 	ErrNotFound = errors.New("not found")
 )
 
+type ContextDir struct {
+	Path string `json:"path"`
+	Mode string `json:"mode"` // rw | ro
+}
+
 type SessionRecord struct {
 	SessionID     string
 	ParentID      *string
 	Title         string
 	AgentName     string
 	WorkspaceRoot string
+	ContextDirs   []ContextDir
 	PolicyProfile string
 	StateJSON     string
 	CreatedAtNS   int64
@@ -27,6 +33,7 @@ type CreateSessionParams struct {
 	Title         string
 	AgentName     string
 	WorkspaceRoot string
+	ContextDirs   []ContextDir
 	PolicyProfile string
 	StateJSON     string
 }
@@ -155,6 +162,7 @@ type Store interface {
 	GetSession(ctx context.Context, sessionID string) (SessionRecord, error)
 	UpdateSessionState(ctx context.Context, sessionID, stateJSON string) error
 	UpdateSessionTitle(ctx context.Context, sessionID, title string) (SessionRecord, error)
+	UpdateSessionWorkspace(ctx context.Context, sessionID string, workspaceRoot *string, contextDirs *[]ContextDir) (SessionRecord, error)
 	DeleteSession(ctx context.Context, sessionID string) error
 	ForkSession(ctx context.Context, parentSessionID, title string) (SessionRecord, error)
 	AppendADKEvent(ctx context.Context, rec ADKEventRecord) (int64, error)

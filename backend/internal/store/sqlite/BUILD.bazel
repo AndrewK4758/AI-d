@@ -3,7 +3,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "sqlite",
     srcs = ["sqlite.go"],
-    embedsrcs = ["migrations/0001_init.sql"],
+    embedsrcs = [
+        "migrations/0001_init.sql",
+        "migrations/0002_session_context_dirs.sql",
+    ],
     importpath = "github.com/ak/aid/backend/internal/store/sqlite",
     visibility = ["//backend:__subpackages__"],
     deps = [

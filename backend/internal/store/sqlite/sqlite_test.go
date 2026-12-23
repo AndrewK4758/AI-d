@@ -41,15 +41,15 @@ func TestOpenPragmasAndIdempotentReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion(): %v", err)
 	}
-	if ver != 1 {
-		t.Fatalf("SchemaVersion() = %d, want 1", ver)
+	if ver != 2 {
+		t.Fatalf("SchemaVersion() = %d, want 2", ver)
 	}
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close(): %v", err)
 	}
 
-	// Idempotent reopen must keep schema version 1 without errors.
+	// Idempotent reopen must keep schema version 2 without errors.
 	db2, err := sqlite.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("second Open() failed: %v", err)
@@ -60,8 +60,8 @@ func TestOpenPragmasAndIdempotentReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second SchemaVersion(): %v", err)
 	}
-	if ver2 != 1 {
-		t.Fatalf("second SchemaVersion() = %d, want 1", ver2)
+	if ver2 != 2 {
+		t.Fatalf("second SchemaVersion() = %d, want 2", ver2)
 	}
 }
 
@@ -502,5 +502,63 @@ func TestEvalRunsAndResults(t *testing.T) {
 	results, err := db.ListEvalResults(ctx, "eval_1")
 	if err != nil || len(results) != 1 || !results[0].Passed {
 		t.Fatalf("ListEvalResults: %+v err=%v", results, err)
+	}
+}
+
+func TestSessionContextDirsCreateUpdateAndFork(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "ctxdirs.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	initialDirs := []store.ContextDir{
+		{Path: "/tmp/shared-lib", Mode: "rw"},
+		{Path: "/tmp/docs", Mode: "ro"},
+	}
+	ses, err := db.CreateSession(ctx, store.CreateSessionParams{
+		SessionID:     "ses_ctx_1",
+		Title:         "Multi-dir",
+		AgentName:     "aid",
+		WorkspaceRoot: "/tmp/proj",
+		ContextDirs:   initialDirs,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if len(ses.ContextDirs) != 2 || ses.ContextDirs[1].Mode != "ro" {
+		t.Fatalf("unexpected initial ContextDirs: %+v", ses.ContextDirs)
+	}
+
+	got, err := db.GetSession(ctx, ses.SessionID)
+	if err != nil || len(got.ContextDirs) != 2 || got.ContextDirs[0].Path != "/tmp/shared-lib" {
+		t.Fatalf("GetSession ContextDirs mismatch: %+v err=%v", got.ContextDirs, err)
+	}
+
+	newWS := "/tmp/other-proj"
+	updatedDirs := []store.ContextDir{{Path: "/tmp/extra", Mode: "rw"}}
+	updated, err := db.UpdateSessionWorkspace(ctx, ses.SessionID, &newWS, &updatedDirs)
+	if err != nil {
+		t.Fatalf("UpdateSessionWorkspace: %v", err)
+	}
+	if updated.WorkspaceRoot != newWS || len(updated.ContextDirs) != 1 || updated.ContextDirs[0].Path != "/tmp/extra" {
+		t.Fatalf("unexpected updated session: %+v", updated)
+	}
+
+	blankWS := "   "
+	if _, err := db.UpdateSessionWorkspace(ctx, ses.SessionID, &blankWS, nil); err == nil {
+		t.Fatalf("expected error for blank workspace_root")
+	}
+	if _, err := db.UpdateSessionWorkspace(ctx, "ses_missing", &newWS, nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing session, got %v", err)
+	}
+
+	forked, err := db.ForkSession(ctx, ses.SessionID, "Forked multi-dir")
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+	if forked.WorkspaceRoot != newWS || len(forked.ContextDirs) != 1 || forked.ContextDirs[0].Path != "/tmp/extra" {
+		t.Fatalf("forked session did not inherit workspace/context_dirs: %+v", forked)
 	}
 }
