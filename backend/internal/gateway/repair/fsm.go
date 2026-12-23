@@ -262,6 +262,7 @@ func (f *FSM) handleOverflow() []ir.StreamEvent {
 		prefix = "```json"
 	case StateToolGemma4:
 		prefix = "<|tool_call>"
+	case StateText, StateMaybeTag, StateThinking, StateToolBareJSON:
 	}
 	raw := prefix + string(f.buf)
 	f.buf = f.buf[:0]

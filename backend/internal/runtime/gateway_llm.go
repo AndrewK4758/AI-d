@@ -72,15 +72,6 @@ func NewGatewayLLM(gw *gateway.Service, alias, sessionID string) *GatewayLLM {
 	}
 }
 
-func NewGatewayLLMWithOptions(gw *gateway.Service, alias, sessionID string, opts GenerationOptions) *GatewayLLM {
-	return &GatewayLLM{
-		gw:        gw,
-		alias:     alias,
-		sessionID: sessionID,
-		opts:      opts,
-	}
-}
-
 func (g *GatewayLLM) SetOptions(opts GenerationOptions) {
 	g.mu.Lock()
 	g.opts = opts

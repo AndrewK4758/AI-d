@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/ak/aid/backend/internal/control/controlapi"
 	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/store/sqlite"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func shortTempDir(t *testing.T) string {
@@ -51,7 +53,7 @@ func TestDaemonLockExclusivity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first AcquireLock failed: %v", err)
 	}
-	defer f1.Close()
+	defer func() { _ = f1.Close() }()
 
 	f2, err := control.AcquireLock(lockPath)
 	if !errors.Is(err, control.ErrAlreadyLocked) {
@@ -74,13 +76,13 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	ln, err := control.ListenUnix(sockPath)
 	if err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	info, err := os.Stat(sockPath)
 	if err != nil {
@@ -108,7 +110,7 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /healthz: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /healthz status = %d, want 200", resp.StatusCode)
 	}
@@ -134,7 +136,7 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /v1/sessions: %v", err)
 	}
-	defer postResp.Body.Close()
+	defer func() { _ = postResp.Body.Close() }()
 	if postResp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /v1/sessions status = %d, want 201", postResp.StatusCode)
 	}
@@ -148,7 +150,7 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /v1/sessions: %v", err)
 	}
-	defer listResp.Body.Close()
+	defer func() { _ = listResp.Body.Close() }()
 	var list controlapi.SessionListResponse
 	if err := json.NewDecoder(listResp.Body).Decode(&list); err != nil {
 		t.Fatalf("decode sessions: %v", err)
@@ -166,7 +168,7 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /v1/events: %v", err)
 	}
-	defer sseResp.Body.Close()
+	defer func() { _ = sseResp.Body.Close() }()
 	if sseResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/events status = %d, want 200", sseResp.StatusCode)
 	}
@@ -204,7 +206,7 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /v1/approvals: %v", err)
 	}
-	defer aprResp.Body.Close()
+	defer func() { _ = aprResp.Body.Close() }()
 	if aprResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/approvals status = %d, want 200", aprResp.StatusCode)
 	}
@@ -221,7 +223,7 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /v1/runs/missing: %v", err)
 	}
-	defer runResp.Body.Close()
+	defer func() { _ = runResp.Body.Close() }()
 	if runResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("GET /v1/runs/missing status = %d, want 503", runResp.StatusCode)
 	}
@@ -231,7 +233,7 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST fork: %v", err)
 	}
-	defer forkResp.Body.Close()
+	defer func() { _ = forkResp.Body.Close() }()
 	if forkResp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST fork status = %d, want 201", forkResp.StatusCode)
 	}
@@ -295,7 +297,7 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 		t.Fatalf("decode snapshot: %v", err)
 	}
 	_ = snapResp.Body.Close()
-	if snap.Session.SessionId != created.SessionId || snap.Session.Status == nil || *snap.Session.Status != controlapi.SessionStatus("idle") {
+	if snap.Session.SessionId != created.SessionId || snap.Session.Status == nil || string(*snap.Session.Status) != "idle" {
 		t.Fatalf("unexpected snapshot session: %+v", snap.Session)
 	}
 	if len(snap.Turns) != 0 || len(snap.Queued) != 0 || len(snap.PendingApprovals) != 0 {
@@ -422,7 +424,7 @@ func TestControlServerGenerationValidationAndCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.Mode = "policy-only"
@@ -440,7 +442,7 @@ func TestControlServerGenerationValidationAndCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	srv := control.NewServer(control.ServerConfig{
 		ControlSocket: sockPath,
@@ -479,4 +481,147 @@ func TestControlServerGenerationValidationAndCompact(t *testing.T) {
 		t.Fatalf("expected 404 on missing session compact, got resp=%v err=%v", missResp, err)
 	}
 	_ = missResp.Body.Close()
+}
+
+func TestControlServerConfigMCPAndJetBrains(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := shortTempDir(t)
+	sockPath := filepath.Join(dir, "daemon.sock")
+	dbPath := filepath.Join(dir, "state.db")
+	cfgPath := filepath.Join(dir, "config.yaml")
+
+	db, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: filepath.Join(dir, "artifacts"),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	srv := control.NewServer(control.ServerConfig{
+		ControlSocket: sockPath,
+		Config:        cfg,
+		ConfigPath:    cfgPath,
+		Store:         db,
+		Runtime:       mgr,
+	})
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Shutdown(context.Background()) }()
+
+	client := unixHTTPClient(sockPath)
+
+	// 1. Real loopback Streamable HTTP MCP mock server
+	mcpSrv := mcp.NewServer(&mcp.Implementation{Name: "jb-mock", Version: "1.2.3"}, nil)
+	type emptyArgs struct{}
+	mcp.AddTool(mcpSrv, &mcp.Tool{Name: "inspect_file", Description: "Inspect file"}, func(_ context.Context, _ *mcp.CallToolRequest, _ emptyArgs) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+	})
+	httpMCP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server { return mcpSrv }, nil))
+	defer httpMCP.Close()
+
+	// 2. POST /v1/mcp/servers persists secret masked in GET response, preserves secret on update
+	upsertBody := `{"name":"docs","transport":"streamable_http","url":"` + httpMCP.URL + `","headers":{"Authorization":"Bearer TOPSECRET"},"tool_policy":"ask_user"}`
+	upResp, err := client.Post("http://unix/v1/mcp/servers", "application/json", strings.NewReader(upsertBody))
+	if err != nil || upResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/mcp/servers: resp=%v err=%v", upResp, err)
+	}
+	var upSpec controlapi.MCPServerSpec
+	_ = json.NewDecoder(upResp.Body).Decode(&upSpec)
+	_ = upResp.Body.Close()
+	if upSpec.Headers == nil || (*upSpec.Headers)["Authorization"] != "***" {
+		t.Fatalf("expected masked Authorization header, got %+v", upSpec.Headers)
+	}
+
+	// Send masked value back -> server keeps original secret on disk
+	updBody := `{"name":"docs","transport":"streamable_http","url":"` + httpMCP.URL + `","headers":{"Authorization":"***"},"tool_policy":"allow"}`
+	upResp2, err := client.Post("http://unix/v1/mcp/servers", "application/json", strings.NewReader(updBody))
+	if err != nil || upResp2.StatusCode != http.StatusOK {
+		t.Fatalf("POST update /v1/mcp/servers: resp=%v err=%v", upResp2, err)
+	}
+	_ = upResp2.Body.Close()
+	savedCfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load saved: %v", err)
+	}
+	if len(savedCfg.MCPServers) != 1 || savedCfg.MCPServers[0].Headers["Authorization"] != "Bearer TOPSECRET" || savedCfg.MCPServers[0].ToolPolicy != "allow" {
+		t.Fatalf("unexpected persisted MCP server config: %+v", savedCfg.MCPServers)
+	}
+
+	// 3. POST /v1/mcp/servers/docs/test succeeds against real Streamable HTTP MCP server
+	testResp, err := client.Post("http://unix/v1/mcp/servers/docs/test", "application/json", strings.NewReader(`{}`))
+	if err != nil || testResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST test docs: resp=%v err=%v", testResp, err)
+	}
+	var probe controlapi.MCPProbeResult
+	_ = json.NewDecoder(testResp.Body).Decode(&probe)
+	_ = testResp.Body.Close()
+	if !probe.Connected || probe.ToolCount != 1 {
+		t.Fatalf("unexpected probe: %+v", probe)
+	}
+
+	// 4. POST /v1/mcp/jetbrains/connect connects and probes mock IDE URL
+	jbResp, err := client.Post("http://unix/v1/mcp/jetbrains/connect", "application/json", strings.NewReader(`{"ide":"intellij","url":"`+httpMCP.URL+`"}`))
+	if err != nil || jbResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST jetbrains connect: resp=%v err=%v", jbResp, err)
+	}
+	var jbOut controlapi.ConnectJetBrainsResponse
+	_ = json.NewDecoder(jbResp.Body).Decode(&jbOut)
+	_ = jbResp.Body.Close()
+	if jbOut.Server.Name != "jetbrains_intellij" || !jbOut.Probe.Connected {
+		t.Fatalf("unexpected jetbrains connect response: %+v", jbOut)
+	}
+
+	// 5. PUT /v1/config validates (400) and persists valid changes
+	badPut, _ := http.NewRequest(http.MethodPut, "http://unix/v1/config", strings.NewReader(`{"guardrails":{"secret_mode":"yolo","reversible_memory_map":true,"max_repair_buffer_bytes":1024,"tag_lookahead_bytes":16,"retry_on_malformed_tool":true}}`))
+	badPut.Header.Set("Content-Type", "application/json")
+	badResp, err := client.Do(badPut)
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid PUT /v1/config, got resp=%v err=%v", badResp, err)
+	}
+	_ = badResp.Body.Close()
+
+	goodPut, _ := http.NewRequest(http.MethodPut, "http://unix/v1/config", strings.NewReader(`{"guardrails":{"secret_mode":"block","reversible_memory_map":false,"max_repair_buffer_bytes":131072,"tag_lookahead_bytes":16,"retry_on_malformed_tool":false},"budgets":{"per_session_usd":3.5,"daily_usd":20,"monthly_usd":150,"per_session_max_tokens":100000,"on_exceed":"warn"}}`))
+	goodPut.Header.Set("Content-Type", "application/json")
+	goodResp, err := client.Do(goodPut)
+	if err != nil || goodResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid PUT /v1/config, got resp=%v err=%v", goodResp, err)
+	}
+	var cfgOut controlapi.ConfigResponse
+	_ = json.NewDecoder(goodResp.Body).Decode(&cfgOut)
+	_ = goodResp.Body.Close()
+	if cfgOut.Guardrails.SecretMode != "block" || cfgOut.Budgets.DailyUsd != 20 || len(cfgOut.McpServers) != 2 {
+		t.Fatalf("unexpected ConfigResponse: %+v", cfgOut)
+	}
+
+	// 6. DELETE /v1/mcp/servers/docs removes it and returns 404 on repeat
+	delReq, _ := http.NewRequest(http.MethodDelete, "http://unix/v1/mcp/servers/docs", nil)
+	delResp, err := client.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE docs: resp=%v err=%v", delResp, err)
+	}
+	_ = delResp.Body.Close()
+	delAgain, _ := http.NewRequest(http.MethodDelete, "http://unix/v1/mcp/servers/docs", nil)
+	delAgainResp, err := client.Do(delAgain)
+	if err != nil || delAgainResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting missing server, got resp=%v err=%v", delAgainResp, err)
+	}
+	_ = delAgainResp.Body.Close()
 }

@@ -382,6 +382,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read active daemon configuration with secret env/header values masked */
+        get: operations["getConfig"];
+        /** Validate, persist, and hot-reload daemon configuration */
+        put: operations["updateConfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List configured MCP servers (secret-like env/headers masked) */
+        get: operations["listMCPServers"];
+        put?: never;
+        /** Add or update an MCP server and hot-reload config */
+        post: operations["upsertMCPServer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/servers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a configured MCP server and hot-reload config */
+        delete: operations["deleteMCPServer"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/servers/{name}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Probe a configured MCP server and list its exposed tools */
+        post: operations["testMCPServer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/jetbrains/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Discover running JetBrains IDEs listening on local MCP loopback ports */
+        get: operations["discoverJetBrains"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/jetbrains/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Save and probe a JetBrains IDE MCP Server connection */
+        post: operations["connectJetBrains"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/evals/{eval_run_id}": {
         parameters: {
             query?: never;
@@ -855,6 +959,120 @@ export interface components {
             created_at_ns: number;
             summary_rows: components["schemas"]["EvalModelSummary"][];
             results: components["schemas"]["EvalCaseResult"][];
+        };
+        MCPServerSpec: {
+            name: string;
+            enabled?: boolean;
+            /** @enum {string} */
+            transport?: "auto" | "stdio" | "streamable_http" | "sse";
+            command?: string;
+            args?: string[];
+            env?: {
+                [key: string]: string;
+            };
+            url?: string;
+            headers?: {
+                [key: string]: string;
+            };
+            /** @enum {string} */
+            tool_policy?: "ask_user" | "allow" | "deny";
+        };
+        MCPServerListResponse: {
+            servers: components["schemas"]["MCPServerSpec"][];
+        };
+        DeleteMCPServerResponse: {
+            name: string;
+            deleted: boolean;
+        };
+        MCPProbeResult: {
+            name: string;
+            connected: boolean;
+            transport: string;
+            server_name?: string;
+            server_version?: string;
+            /** Format: int64 */
+            tool_count: number;
+            tools?: string[];
+            /** Format: int64 */
+            latency_ms: number;
+            error?: string;
+        };
+        JetBrainsCandidate: {
+            ide: string;
+            name: string;
+            /** Format: int64 */
+            port: number;
+            url: string;
+            transport: string;
+            reachable: boolean;
+            already_configured: boolean;
+            /** Format: int64 */
+            tool_count: number;
+            server_version?: string;
+            error?: string;
+        };
+        JetBrainsDiscoverResponse: {
+            ides: components["schemas"]["JetBrainsCandidate"][];
+        };
+        ConnectJetBrainsRequest: {
+            ide?: string;
+            url?: string;
+            name?: string;
+            /** @enum {string} */
+            tool_policy?: "ask_user" | "allow" | "deny";
+        };
+        ConnectJetBrainsResponse: {
+            server: components["schemas"]["MCPServerSpec"];
+            probe: components["schemas"]["MCPProbeResult"];
+        };
+        GuardrailsSettings: {
+            /** @enum {string} */
+            secret_mode: "redact" | "block" | "warn";
+            reversible_memory_map: boolean;
+            /** Format: int64 */
+            max_repair_buffer_bytes: number;
+            /** Format: int64 */
+            tag_lookahead_bytes: number;
+            retry_on_malformed_tool: boolean;
+        };
+        SandboxSettings: {
+            /** @enum {string} */
+            mode: "strict" | "policy-only";
+            bwrap_path: string;
+            allow_network: boolean;
+        };
+        BudgetsSettings: {
+            /** Format: double */
+            per_session_usd: number;
+            /** Format: double */
+            daily_usd: number;
+            /** Format: double */
+            monthly_usd: number;
+            /** Format: int64 */
+            per_session_max_tokens: number;
+            /** @enum {string} */
+            on_exceed: "deny" | "deny_cloud_allow_local" | "warn";
+        };
+        ConfigResponse: {
+            config_path: string;
+            writable: boolean;
+            proxy_listen: string;
+            guardrails: components["schemas"]["GuardrailsSettings"];
+            sandbox: components["schemas"]["SandboxSettings"];
+            budgets: components["schemas"]["BudgetsSettings"];
+            mcp_servers: components["schemas"]["MCPServerSpec"][];
+            /** Format: int64 */
+            lane_count: number;
+            /** Format: int64 */
+            route_count: number;
+            /** Format: int64 */
+            policy_rule_count: number;
+        };
+        UpdateConfigRequest: {
+            guardrails?: components["schemas"]["GuardrailsSettings"];
+            sandbox?: components["schemas"]["SandboxSettings"];
+            budgets?: components["schemas"]["BudgetsSettings"];
+            mcp_servers?: components["schemas"]["MCPServerSpec"][];
         };
     };
     responses: never;
@@ -1720,6 +1938,263 @@ export interface operations {
                 };
             };
             /** @description Eval error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active configuration snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigResponse"];
+                };
+            };
+        };
+    };
+    updateConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateConfigRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated configuration snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigResponse"];
+                };
+            };
+            /** @description Invalid configuration */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Failed to persist or reload configuration */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listMCPServers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configured MCP servers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPServerListResponse"];
+                };
+            };
+        };
+    };
+    upsertMCPServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPServerSpec"];
+            };
+        };
+        responses: {
+            /** @description Saved MCP server spec */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPServerSpec"];
+                };
+            };
+            /** @description Invalid MCP server config */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Failed to save or reload MCP server config */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deleteMCPServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description MCP server removed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteMCPServerResponse"];
+                };
+            };
+            /** @description MCP server not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Failed to save or reload config */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    testMCPServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Probe outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPProbeResult"];
+                };
+            };
+            /** @description MCP server not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    discoverJetBrains: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Discovered JetBrains IDEs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JetBrainsDiscoverResponse"];
+                };
+            };
+        };
+    };
+    connectJetBrains: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectJetBrainsRequest"];
+            };
+        };
+        responses: {
+            /** @description JetBrains MCP server saved and probed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectJetBrainsResponse"];
+                };
+            };
+            /** @description Invalid JetBrains connect request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Failed to persist or reload config */
             500: {
                 headers: {
                     [name: string]: unknown;

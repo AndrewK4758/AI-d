@@ -56,7 +56,7 @@ func TestCrossDialectRepairSecretScrubRecordAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Lanes = map[string]config.LaneConfig{
@@ -159,7 +159,7 @@ func TestFailoverAcrossLanesAndModelsProxy(t *testing.T) {
 	defer live.Close()
 
 	db, _ := sqlite.Open(ctx, filepath.Join(t.TempDir(), "fb.db"))
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Lanes = map[string]config.LaneConfig{
@@ -214,7 +214,7 @@ func TestExecuteIRWithRepairAndTracePersistence(t *testing.T) {
 	defer upstream.Close()
 
 	db, _ := sqlite.Open(ctx, filepath.Join(t.TempDir(), "ir.db"))
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	cfg := config.DefaultConfig()
 	cfg.Lanes = map[string]config.LaneConfig{
 		"local-gpu": {
@@ -292,7 +292,7 @@ func TestResponsesGeminiEmbeddingsPropsBudgetAndShadow(t *testing.T) {
 	defer shadowSrv.Close()
 
 	db, _ := sqlite.Open(ctx, filepath.Join(t.TempDir(), "m3gw.db"))
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Budgets = config.BudgetsConfig{PerSessionUSD: 0.0001, OnExceed: "deny_cloud_allow_local"}
@@ -573,7 +573,7 @@ func TestNonStreamSameDialectPassthroughRecordsUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Lanes["local-gpu"] = config.LaneConfig{
@@ -602,7 +602,7 @@ func TestNonStreamSameDialectPassthroughRecordsUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /v1/chat/completions: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	gotBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, string(gotBody))
@@ -642,7 +642,7 @@ func TestExecuteIRAbortsImmediatelyOnCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cfg := config.DefaultConfig()
 	cfg.Lanes["local-gpu"] = config.LaneConfig{

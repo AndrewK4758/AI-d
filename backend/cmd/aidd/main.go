@@ -26,7 +26,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: aidd <serve|status|doctor|run|eval|version> [flags]")
+		_, _ = fmt.Fprintln(os.Stderr, "usage: aidd <serve|status|doctor|run|eval|version> [flags]")
 		os.Exit(2)
 	}
 
@@ -51,7 +51,7 @@ func main() {
 	}
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "aidd %s: %v\n", sub, err)
+		_, _ = fmt.Fprintf(os.Stderr, "aidd %s: %v\n", sub, err)
 		os.Exit(1)
 	}
 }
@@ -207,8 +207,14 @@ func cmdServe(args []string) error {
 
 	evalEng := eval.NewEngine(gw, db, gw.Scanner(), broker, *suitesDir, *cassettesDir)
 
+	saveConfigPath := *configPath
+	if strings.TrimSpace(saveConfigPath) == "" {
+		saveConfigPath = config.DefaultConfigPath()
+	}
+
 	var a2aHandler http.Handler
 	wsDir, _ := os.Getwd()
+	// noinspection HttpUrlsUsage
 	a2aBaseURL := "http://127.0.0.1:4001"
 	if *a2aListen != "" {
 		a2aBaseURL = "http://" + *a2aListen
@@ -244,6 +250,8 @@ func cmdServe(args []string) error {
 	srv := control.NewServer(control.ServerConfig{
 		ProxyListen:   boundProxy,
 		ControlSocket: *socketPath,
+		Config:        cfg,
+		ConfigPath:    saveConfigPath,
 		Store:         db,
 		Broker:        broker,
 		Gateway:       gw,
@@ -318,7 +326,7 @@ func unixGetHealthz(socketPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("healthz status %d", resp.StatusCode)
 	}

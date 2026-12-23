@@ -240,7 +240,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			yield(ir.StreamEvent{}, fmt.Errorf("%s", msg))
 			return
 		}
-		defer upstreamResp.Body.Close()
+		defer func() { _ = upstreamResp.Body.Close() }()
 		defer func() {
 			if activeLease != nil {
 				activeLease.Release(upstreamResp.StatusCode < 500)
@@ -322,15 +322,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				seq++
 				lastAt = now
 
-				var evs []ir.StreamEvent
-				switch egress {
-				case ir.DialectAnthropic:
-					evs, _ = dialect.ParseAnthropicSSEEvent(eventName, data)
-				case ir.DialectGemini:
-					evs, _ = dialect.ParseGeminiSSEData(data)
-				default:
-					evs, _ = oaiParser.Feed(data)
-				}
+				evs := parseDialectSSEEvents(egress, eventName, data, oaiParser)
 				for _, ev := range evs {
 					if ev.Type == ir.EventTextDelta {
 						for _, pe := range fsm.Feed(ev.Text) {
@@ -452,13 +444,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				ToolCalls:      tcJSON,
 			},
 		}
-		elapsedSec := time.Since(started).Seconds()
-		tokPerSec := 0.0
-		if usage.OutputTokens > 0 && elapsedSec > 0 {
-			tokPerSec = float64(usage.OutputTokens) / elapsedSec
-		}
-		usage.EstimatedCostUSD = EstimateCostUSD(chosen.laneCfg.Driver, chosen.model, usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens)
-		s.recordBudget(context.Background(), traceID, sessionID, usage.InputTokens+usage.OutputTokens, usage.EstimatedCostUSD)
+		tokPerSec := s.finalizeStreamMetrics(context.Background(), traceID, sessionID, chosen, &usage, started)
 		s.persistTrace(store.ProxyTraceRecord{
 			TraceID:        traceID,
 			SessionID:      sessionID,

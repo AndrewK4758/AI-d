@@ -1,20 +1,30 @@
 import { Box, Text, useInput } from "ink";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import type {
+  BudgetsSettings,
+  ConfigResponse,
+  GuardrailsSettings,
+  JetBrainsCandidate,
+  MCPProbeResult,
+  MCPServerSpec,
+  SandboxSettings,
+  UpdateConfigRequest,
+} from "../client/uds-client.js";
 import {
   DEFAULT_SAMPLING_PREFS,
   type ModelSamplingPrefs,
 } from "../client/ui-store.js";
 import { isCtrlEnterKey, useRawSpecialKeys } from "./keys.js";
 import type { GraphicsMode } from "./kittyGraphics.js";
-import { isMouseSequence } from "./mouse.js";
-import { useTheme, type IconStyle, type ThemeId } from "./theme.js";
+import { isMouseSequence, stripMouseSequences } from "./mouse.js";
+import { truncateText, useTheme, type IconStyle, type ThemeId } from "./theme.js";
 import { AppButton } from "./ui.js";
 
 const DEFAULT_THEME: ThemeId = "solar-forge";
 const DEFAULT_ICON_STYLE: IconStyle = "plain";
 const DEFAULT_GRAPHICS_MODE: GraphicsMode = "auto";
 
-export type SettingsTab = "appearance" | "model";
+export type SettingsTab = "appearance" | "model" | "mcp" | "daemon";
 
 const THEME_OPTIONS: Array<{ id: ThemeId; label: string }> = [
   { id: "solar-forge", label: "Solar Forge" },
@@ -31,6 +41,20 @@ const GRAPHICS_OPTIONS: Array<{ id: GraphicsMode; label: string }> = [
   { id: "on", label: "On" },
   { id: "off", label: "Off" },
 ];
+
+const SECRET_MODES: Array<GuardrailsSettings["secret_mode"]> = ["redact", "block", "warn"];
+const SANDBOX_MODES: Array<SandboxSettings["mode"]> = ["strict", "policy-only"];
+const BUDGET_ACTIONS: Array<BudgetsSettings["on_exceed"]> = [
+  "deny_cloud_allow_local",
+  "deny",
+  "warn",
+];
+const MCP_TRANSPORTS: Array<"streamable_http" | "sse" | "stdio"> = [
+  "streamable_http",
+  "sse",
+  "stdio",
+];
+const MCP_POLICIES: Array<"ask_user" | "allow" | "deny"> = ["ask_user", "allow", "deny"];
 
 interface NumericRowSpec {
   key: keyof Omit<ModelSamplingPrefs, "autoCompact" | "seed">;
@@ -59,6 +83,60 @@ const MODEL_NUMERIC_ROWS: NumericRowSpec[] = [
 const MODEL_KEEP_IDX = 1 + MODEL_NUMERIC_ROWS.length; // 10
 const MODEL_CANCEL_IDX = MODEL_KEEP_IDX + 1; // 11
 const MODEL_FOCUS_COUNT = MODEL_CANCEL_IDX + 1; // 12
+
+const DAEMON_KEEP_IDX = 9;
+const DAEMON_CANCEL_IDX = 10;
+const DAEMON_FOCUS_COUNT = 11;
+
+interface DaemonDraft {
+  guardrails: GuardrailsSettings;
+  sandbox: SandboxSettings;
+  budgets: BudgetsSettings;
+}
+
+function defaultDaemonDraft(cfg?: ConfigResponse | null): DaemonDraft {
+  return {
+    guardrails: cfg?.guardrails
+      ? { ...cfg.guardrails }
+      : {
+          secret_mode: "redact",
+          reversible_memory_map: true,
+          max_repair_buffer_bytes: 262144,
+          tag_lookahead_bytes: 32,
+          retry_on_malformed_tool: true,
+        },
+    sandbox: cfg?.sandbox
+      ? { ...cfg.sandbox }
+      : {
+          mode: "strict",
+          bwrap_path: "/usr/bin/bwrap",
+          allow_network: false,
+        },
+    budgets: cfg?.budgets
+      ? { ...cfg.budgets }
+      : {
+          per_session_usd: 2,
+          daily_usd: 15,
+          monthly_usd: 120,
+          per_session_max_tokens: 500000,
+          on_exceed: "deny_cloud_allow_local",
+        },
+  };
+}
+
+function daemonDraftEqual(a: DaemonDraft, b: DaemonDraft): boolean {
+  return (
+    a.guardrails.secret_mode === b.guardrails.secret_mode &&
+    a.guardrails.reversible_memory_map === b.guardrails.reversible_memory_map &&
+    a.guardrails.retry_on_malformed_tool === b.guardrails.retry_on_malformed_tool &&
+    a.sandbox.mode === b.sandbox.mode &&
+    a.sandbox.allow_network === b.sandbox.allow_network &&
+    a.budgets.on_exceed === b.budgets.on_exceed &&
+    a.budgets.per_session_usd === b.budgets.per_session_usd &&
+    a.budgets.daily_usd === b.budgets.daily_usd &&
+    a.budgets.monthly_usd === b.budgets.monthly_usd
+  );
+}
 
 function formatRowValue(spec: NumericRowSpec, value: number | undefined): string {
   if (value === undefined) return "default";
@@ -89,12 +167,22 @@ function samplingEqual(a: ModelSamplingPrefs, b: ModelSamplingPrefs): boolean {
   );
 }
 
+function cycleItem<T>(list: readonly T[], current: T, dir: -1 | 1): T {
+  const idx = list.indexOf(current);
+  const start = idx >= 0 ? idx : 0;
+  return list[(start + dir + list.length) % list.length]!;
+}
+
 export interface SettingsDialogProps {
   initialTheme: ThemeId;
   initialIconStyle: IconStyle;
   initialGraphicsMode?: GraphicsMode;
   initialSampling?: ModelSamplingPrefs;
   initialTab?: SettingsTab;
+  daemonConfig?: ConfigResponse | null;
+  mcpProbes?: Record<string, MCPProbeResult>;
+  jetbrainsCandidates?: JetBrainsCandidate[];
+  jetbrainsDiscovering?: boolean;
   graphicsReason?: string;
   maxWidth?: number;
   isActive: boolean;
@@ -116,7 +204,33 @@ export interface SettingsDialogProps {
     graphicsMode: GraphicsMode,
     sampling: ModelSamplingPrefs,
   ) => void;
+  onSaveDaemonConfig?: (patch: UpdateConfigRequest) => void;
+  onUpsertMCPServer?: (spec: MCPServerSpec) => void;
+  onDeleteMCPServer?: (name: string) => void;
+  onTestMCPServer?: (name: string) => void;
+  onDiscoverJetBrains?: () => void;
+  onConnectJetBrains?: (candidate?: JetBrainsCandidate) => void;
 }
+
+interface AddMCPFormState {
+  name: string;
+  transport: "streamable_http" | "sse" | "stdio";
+  target: string;
+  args: string;
+  policy: "ask_user" | "allow" | "deny";
+  fieldIdx: number; // 0..4
+  error: string;
+}
+
+const EMPTY_ADD_FORM: AddMCPFormState = {
+  name: "",
+  transport: "streamable_http",
+  target: "",
+  args: "",
+  policy: "ask_user",
+  fieldIdx: 0,
+  error: "",
+};
 
 export function SettingsDialog({
   initialTheme,
@@ -124,33 +238,66 @@ export function SettingsDialog({
   initialGraphicsMode = DEFAULT_GRAPHICS_MODE,
   initialSampling = DEFAULT_SAMPLING_PREFS,
   initialTab = "appearance",
+  daemonConfig = null,
+  mcpProbes = {},
+  jetbrainsCandidates = [],
+  jetbrainsDiscovering = false,
   graphicsReason = "",
-  maxWidth = 80,
+  maxWidth = 84,
   isActive,
   onPreview,
   onKeep,
   onCancel,
+  onSaveDaemonConfig,
+  onUpsertMCPServer,
+  onDeleteMCPServer,
+  onTestMCPServer,
+  onDiscoverJetBrains,
+  onConnectJetBrains,
 }: SettingsDialogProps): React.ReactElement {
   const th = useTheme();
-  const boxWidth = Math.max(40, Math.min(80, maxWidth - 4));
-  const stacked = boxWidth < 62;
+  const boxWidth = Math.max(44, Math.min(84, maxWidth - 4));
+  const stacked = boxWidth < 64;
+  const contentWidth = stacked ? boxWidth - 6 : boxWidth - 31;
+
   const [baselineTheme] = useState<ThemeId>(initialTheme);
   const [baselineIcons] = useState<IconStyle>(initialIconStyle);
   const [baselineGraphics] = useState<GraphicsMode>(initialGraphicsMode);
   const [baselineSampling] = useState<ModelSamplingPrefs>({ ...initialSampling });
+  const [baselineDaemon, setBaselineDaemon] = useState<DaemonDraft>(() =>
+    defaultDaemonDraft(daemonConfig),
+  );
 
   const [draftTheme, setDraftTheme] = useState<ThemeId>(initialTheme);
   const [draftIcons, setDraftIcons] = useState<IconStyle>(initialIconStyle);
   const [draftGraphics, setDraftGraphics] = useState<GraphicsMode>(initialGraphicsMode);
   const [draftSampling, setDraftSampling] = useState<ModelSamplingPrefs>({ ...initialSampling });
+  const [draftDaemon, setDraftDaemon] = useState<DaemonDraft>(() =>
+    defaultDaemonDraft(daemonConfig),
+  );
+
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [focusIdx, setFocusIdx] = useState(0);
+  const [mcpIdx, setMcpIdx] = useState(0);
+  const [addForm, setAddForm] = useState<AddMCPFormState | null>(null);
 
+  const daemonDirty = !daemonDraftEqual(draftDaemon, baselineDaemon);
   const appearanceDirty =
     draftTheme !== baselineTheme ||
     draftIcons !== baselineIcons ||
     draftGraphics !== baselineGraphics;
   const modelDirty = !samplingEqual(draftSampling, baselineSampling);
+
+  useEffect(() => {
+    if (daemonConfig && !daemonDirty) {
+      const next = defaultDaemonDraft(daemonConfig);
+      setBaselineDaemon(next);
+      setDraftDaemon(next);
+    }
+  }, [daemonConfig, daemonDirty]);
+
+  const servers = daemonConfig?.mcp_servers ?? [];
+  const clampedMcpIdx = servers.length === 0 ? 0 : Math.min(mcpIdx, servers.length - 1);
 
   const setThemeWithPreview = (next: ThemeId) => {
     setDraftTheme(next);
@@ -168,24 +315,142 @@ export function SettingsDialog({
   };
 
   const switchTab = (next: SettingsTab) => {
+    setAddForm(null);
     setTab(next);
     setFocusIdx(0);
   };
 
+  const commitAll = () => {
+    if (daemonDirty && onSaveDaemonConfig) {
+      onSaveDaemonConfig({
+        guardrails: draftDaemon.guardrails,
+        sandbox: draftDaemon.sandbox,
+        budgets: draftDaemon.budgets,
+      });
+    }
+    onKeep(draftTheme, draftIcons, draftGraphics, draftSampling);
+  };
+
+  const submitAddForm = (form: AddMCPFormState) => {
+    const cleanName = form.name.trim();
+    const cleanTarget = form.target.trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(cleanName)) {
+      setAddForm({ ...form, error: "Name must match [a-zA-Z0-9_-]+" });
+      return;
+    }
+    if (!cleanTarget) {
+      setAddForm({
+        ...form,
+        error: form.transport === "stdio" ? "Command is required" : "URL is required",
+      });
+      return;
+    }
+    if (
+      form.transport !== "stdio" &&
+      !cleanTarget.startsWith("http://") &&
+      !cleanTarget.startsWith("https://")
+    ) {
+      setAddForm({ ...form, error: "URL must start with http:// or https://" });
+      return;
+    }
+    const spec: MCPServerSpec =
+      form.transport === "stdio"
+        ? {
+            name: cleanName,
+            enabled: true,
+            transport: "stdio",
+            command: cleanTarget,
+            args: form.args.trim() ? form.args.trim().split(/\s+/) : undefined,
+            tool_policy: form.policy,
+          }
+        : {
+            name: cleanName,
+            enabled: true,
+            transport: form.transport,
+            url: cleanTarget,
+            tool_policy: form.policy,
+          };
+    onUpsertMCPServer?.(spec);
+    setAddForm(null);
+  };
+
   useRawSpecialKeys({
     isActive,
-    onCtrlEnter: () => onKeep(draftTheme, draftIcons, draftGraphics, draftSampling),
+    onCtrlEnter: () => {
+      if (addForm) {
+        submitAddForm(addForm);
+        return;
+      }
+      commitAll();
+    },
   });
 
   useInput(
     (input, key) => {
       if (!isActive || isMouseSequence(input)) return;
+
+      // Inline Add MCP Server form captures ALL keys (including 1..4 for ports/IPs)
+      if (addForm) {
+        if (key.escape) {
+          setAddForm(null);
+          return;
+        }
+        if (isCtrlEnterKey(input, key)) {
+          submitAddForm(addForm);
+          return;
+        }
+        if (key.tab && key.shift) {
+          setAddForm({ ...addForm, fieldIdx: (addForm.fieldIdx + 4) % 5 });
+          return;
+        }
+        if (key.tab || key.return || key.downArrow) {
+          if (key.return && addForm.fieldIdx === 4) {
+            submitAddForm(addForm);
+            return;
+          }
+          setAddForm({ ...addForm, fieldIdx: (addForm.fieldIdx + 1) % 5 });
+          return;
+        }
+        if (key.upArrow) {
+          setAddForm({ ...addForm, fieldIdx: (addForm.fieldIdx + 4) % 5 });
+          return;
+        }
+        if (addForm.fieldIdx === 1) {
+          if (key.rightArrow || input === "l" || input === " ") {
+            setAddForm({ ...addForm, transport: cycleItem(MCP_TRANSPORTS, addForm.transport, 1), error: "" });
+          } else if (key.leftArrow || input === "h") {
+            setAddForm({ ...addForm, transport: cycleItem(MCP_TRANSPORTS, addForm.transport, -1), error: "" });
+          }
+          return;
+        }
+        if (addForm.fieldIdx === 4) {
+          if (key.rightArrow || input === "l" || input === " ") {
+            setAddForm({ ...addForm, policy: cycleItem(MCP_POLICIES, addForm.policy, 1), error: "" });
+          } else if (key.leftArrow || input === "h") {
+            setAddForm({ ...addForm, policy: cycleItem(MCP_POLICIES, addForm.policy, -1), error: "" });
+          }
+          return;
+        }
+        const fieldKey = addForm.fieldIdx === 0 ? "name" : addForm.fieldIdx === 2 ? "target" : "args";
+        if (key.backspace || key.delete) {
+          setAddForm({ ...addForm, [fieldKey]: addForm[fieldKey].slice(0, -1), error: "" });
+          return;
+        }
+        if (input && !key.ctrl && !key.meta) {
+          const clean = stripMouseSequences(input).replace(/[\r\n]/g, "");
+          if (clean) {
+            setAddForm({ ...addForm, [fieldKey]: addForm[fieldKey] + clean, error: "" });
+          }
+        }
+        return;
+      }
+
       if (key.escape) {
         onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling);
         return;
       }
       if (isCtrlEnterKey(input, key)) {
-        onKeep(draftTheme, draftIcons, draftGraphics, draftSampling);
+        commitAll();
         return;
       }
       if (key.return) {
@@ -197,6 +462,14 @@ export function SettingsDialog({
       }
       if (input === "2") {
         switchTab("model");
+        return;
+      }
+      if (input === "3") {
+        switchTab("mcp");
+        return;
+      }
+      if (input === "4") {
+        switchTab("daemon");
         return;
       }
 
@@ -237,7 +510,7 @@ export function SettingsDialog({
           return;
         }
         if (focusIdx === 3 && (input === " " || key.rightArrow)) {
-          if (input === " ") onKeep(draftTheme, draftIcons, draftGraphics, draftSampling);
+          if (input === " ") commitAll();
           else setFocusIdx(4);
           return;
         }
@@ -248,77 +521,213 @@ export function SettingsDialog({
         return;
       }
 
-      // Model & Context tab
+      if (tab === "model") {
+        if (key.tab && key.shift) {
+          setFocusIdx((f) => (f + MODEL_FOCUS_COUNT - 1) % MODEL_FOCUS_COUNT);
+          return;
+        }
+        if (key.tab || key.downArrow || input === "j") {
+          setFocusIdx((f) => (f + 1) % MODEL_FOCUS_COUNT);
+          return;
+        }
+        if (key.upArrow || input === "k") {
+          setFocusIdx((f) => (f + MODEL_FOCUS_COUNT - 1) % MODEL_FOCUS_COUNT);
+          return;
+        }
+        if (input === "R" || input === "r") {
+          setDraftSampling({ ...DEFAULT_SAMPLING_PREFS });
+          return;
+        }
+        if (key.backspace || key.delete) {
+          if (focusIdx === 0) {
+            setDraftSampling((prev) => ({ ...prev, autoCompact: DEFAULT_SAMPLING_PREFS.autoCompact }));
+          } else if (focusIdx >= 1 && focusIdx < MODEL_KEEP_IDX) {
+            const spec = MODEL_NUMERIC_ROWS[focusIdx - 1]!;
+            setDraftSampling((prev) => {
+              const next = { ...prev };
+              if (spec.required) next.compactThreshold = DEFAULT_SAMPLING_PREFS.compactThreshold;
+              else delete next[spec.key];
+              return next;
+            });
+          }
+          return;
+        }
+        if (focusIdx === 0) {
+          if (key.leftArrow || key.rightArrow || input === "h" || input === "l" || input === " ") {
+            setDraftSampling((prev) => ({ ...prev, autoCompact: !prev.autoCompact }));
+          }
+          return;
+        }
+        if (focusIdx >= 1 && focusIdx < MODEL_KEEP_IDX) {
+          const spec = MODEL_NUMERIC_ROWS[focusIdx - 1]!;
+          if (key.rightArrow || input === "l") {
+            setDraftSampling((prev) => ({ ...prev, [spec.key]: stepRowValue(spec, prev[spec.key], 1) }));
+          } else if (key.leftArrow || input === "h") {
+            setDraftSampling((prev) => ({ ...prev, [spec.key]: stepRowValue(spec, prev[spec.key], -1) }));
+          }
+          return;
+        }
+        if (focusIdx === MODEL_KEEP_IDX && (input === " " || key.rightArrow)) {
+          if (input === " ") commitAll();
+          else setFocusIdx(MODEL_CANCEL_IDX);
+          return;
+        }
+        if (focusIdx === MODEL_CANCEL_IDX && (input === " " || key.leftArrow)) {
+          if (input === " ") onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling);
+          else setFocusIdx(MODEL_KEEP_IDX);
+        }
+        return;
+      }
+
+      if (tab === "mcp") {
+        if (key.downArrow || input === "j") {
+          if (servers.length > 0) setMcpIdx((i) => (i + 1) % servers.length);
+          return;
+        }
+        if (key.upArrow || input === "k") {
+          if (servers.length > 0) setMcpIdx((i) => (i - 1 + servers.length) % servers.length);
+          return;
+        }
+        if (input === "a") {
+          setAddForm({ ...EMPTY_ADD_FORM });
+          return;
+        }
+        if (input === "d") {
+          onDiscoverJetBrains?.();
+          return;
+        }
+        if (input === "J") {
+          const target =
+            jetbrainsCandidates.find((c) => !c.already_configured) ?? jetbrainsCandidates[0];
+          onConnectJetBrains?.(target);
+          return;
+        }
+        const selected = servers[clampedMcpIdx];
+        if (!selected) return;
+        if (input === "t") {
+          onTestMCPServer?.(selected.name);
+        } else if (input === " ") {
+          onUpsertMCPServer?.({
+            ...selected,
+            enabled: selected.enabled === false,
+          });
+        } else if (input === "p") {
+          const curPolicy = selected.tool_policy ?? "ask_user";
+          onUpsertMCPServer?.({
+            ...selected,
+            tool_policy: cycleItem(MCP_POLICIES, curPolicy, 1),
+          });
+        } else if (input === "x" || key.delete) {
+          onDeleteMCPServer?.(selected.name);
+        }
+        return;
+      }
+
+      // Daemon Config tab
       if (key.tab && key.shift) {
-        setFocusIdx((f) => (f + MODEL_FOCUS_COUNT - 1) % MODEL_FOCUS_COUNT);
+        setFocusIdx((f) => (f + DAEMON_FOCUS_COUNT - 1) % DAEMON_FOCUS_COUNT);
         return;
       }
-      if (key.tab) {
-        setFocusIdx((f) => (f + 1) % MODEL_FOCUS_COUNT);
-        return;
-      }
-      if (key.downArrow || input === "j") {
-        setFocusIdx((f) => (f + 1) % MODEL_FOCUS_COUNT);
+      if (key.tab || key.downArrow || input === "j") {
+        setFocusIdx((f) => (f + 1) % DAEMON_FOCUS_COUNT);
         return;
       }
       if (key.upArrow || input === "k") {
-        setFocusIdx((f) => (f + MODEL_FOCUS_COUNT - 1) % MODEL_FOCUS_COUNT);
+        setFocusIdx((f) => (f + DAEMON_FOCUS_COUNT - 1) % DAEMON_FOCUS_COUNT);
         return;
       }
-      if (input === "R" || input === "r") {
-        setDraftSampling({ ...DEFAULT_SAMPLING_PREFS });
-        return;
-      }
-      if (key.backspace || key.delete) {
-        if (focusIdx === 0) {
-          setDraftSampling((prev) => ({ ...prev, autoCompact: DEFAULT_SAMPLING_PREFS.autoCompact }));
-        } else if (focusIdx >= 1 && focusIdx < MODEL_KEEP_IDX) {
-          const spec = MODEL_NUMERIC_ROWS[focusIdx - 1]!;
-          setDraftSampling((prev) => {
-            const next = { ...prev };
-            if (spec.required) {
-              next.compactThreshold = DEFAULT_SAMPLING_PREFS.compactThreshold;
-            } else {
-              delete next[spec.key];
-            }
-            return next;
-          });
-        }
-        return;
-      }
-      if (focusIdx === 0) {
-        if (key.leftArrow || key.rightArrow || input === "h" || input === "l" || input === " ") {
-          setDraftSampling((prev) => ({ ...prev, autoCompact: !prev.autoCompact }));
-        }
-        return;
-      }
-      if (focusIdx >= 1 && focusIdx < MODEL_KEEP_IDX) {
-        const spec = MODEL_NUMERIC_ROWS[focusIdx - 1]!;
-        if (key.rightArrow || input === "l") {
-          setDraftSampling((prev) => ({
-            ...prev,
-            [spec.key]: stepRowValue(spec, prev[spec.key], 1),
-          }));
-        } else if (key.leftArrow || input === "h") {
-          setDraftSampling((prev) => ({
-            ...prev,
-            [spec.key]: stepRowValue(spec, prev[spec.key], -1),
-          }));
-        }
-        return;
-      }
-      if (focusIdx === MODEL_KEEP_IDX && (input === " " || key.rightArrow)) {
-        if (input === " ") onKeep(draftTheme, draftIcons, draftGraphics, draftSampling);
-        else setFocusIdx(MODEL_CANCEL_IDX);
-        return;
-      }
-      if (focusIdx === MODEL_CANCEL_IDX && (input === " " || key.leftArrow)) {
+      const dir: -1 | 1 | 0 =
+        key.rightArrow || input === "l"
+          ? 1
+          : key.leftArrow || input === "h"
+            ? -1
+            : 0;
+      if (focusIdx === 0 && (dir !== 0 || input === " ")) {
+        const d: -1 | 1 = dir === 0 ? 1 : dir;
+        setDraftDaemon((prev) => ({
+          ...prev,
+          guardrails: { ...prev.guardrails, secret_mode: cycleItem(SECRET_MODES, prev.guardrails.secret_mode, d) },
+        }));
+      } else if (focusIdx === 1 && (dir !== 0 || input === " ")) {
+        setDraftDaemon((prev) => ({
+          ...prev,
+          guardrails: { ...prev.guardrails, reversible_memory_map: !prev.guardrails.reversible_memory_map },
+        }));
+      } else if (focusIdx === 2 && (dir !== 0 || input === " ")) {
+        setDraftDaemon((prev) => ({
+          ...prev,
+          guardrails: { ...prev.guardrails, retry_on_malformed_tool: !prev.guardrails.retry_on_malformed_tool },
+        }));
+      } else if (focusIdx === 3 && (dir !== 0 || input === " ")) {
+        const d: -1 | 1 = dir === 0 ? 1 : dir;
+        setDraftDaemon((prev) => ({
+          ...prev,
+          sandbox: { ...prev.sandbox, mode: cycleItem(SANDBOX_MODES, prev.sandbox.mode, d) },
+        }));
+      } else if (focusIdx === 4 && (dir !== 0 || input === " ")) {
+        setDraftDaemon((prev) => ({
+          ...prev,
+          sandbox: { ...prev.sandbox, allow_network: !prev.sandbox.allow_network },
+        }));
+      } else if (focusIdx === 5 && (dir !== 0 || input === " ")) {
+        const d: -1 | 1 = dir === 0 ? 1 : dir;
+        setDraftDaemon((prev) => ({
+          ...prev,
+          budgets: { ...prev.budgets, on_exceed: cycleItem(BUDGET_ACTIONS, prev.budgets.on_exceed, d) },
+        }));
+      } else if (focusIdx === 6 && dir !== 0) {
+        setDraftDaemon((prev) => ({
+          ...prev,
+          budgets: {
+            ...prev.budgets,
+            per_session_usd: Number(Math.max(0, Math.min(100, prev.budgets.per_session_usd + dir * 0.5)).toFixed(2)),
+          },
+        }));
+      } else if (focusIdx === 7 && dir !== 0) {
+        setDraftDaemon((prev) => ({
+          ...prev,
+          budgets: {
+            ...prev.budgets,
+            daily_usd: Number(Math.max(0, Math.min(500, prev.budgets.daily_usd + dir)).toFixed(2)),
+          },
+        }));
+      } else if (focusIdx === 8 && dir !== 0) {
+        setDraftDaemon((prev) => ({
+          ...prev,
+          budgets: {
+            ...prev.budgets,
+            monthly_usd: Number(Math.max(0, Math.min(2000, prev.budgets.monthly_usd + dir * 10)).toFixed(2)),
+          },
+        }));
+      } else if (focusIdx === DAEMON_KEEP_IDX && (input === " " || key.rightArrow)) {
+        if (input === " ") commitAll();
+        else setFocusIdx(DAEMON_CANCEL_IDX);
+      } else if (focusIdx === DAEMON_CANCEL_IDX && (input === " " || key.leftArrow)) {
         if (input === " ") onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling);
-        else setFocusIdx(MODEL_KEEP_IDX);
+        else setFocusIdx(DAEMON_KEEP_IDX);
       }
     },
     { isActive },
   );
+
+  const daemonRows: Array<{ label: string; value: string; color?: string }> = [
+    { label: "Secret guardrail", value: draftDaemon.guardrails.secret_mode, color: th.gold },
+    { label: "Reversible map", value: draftDaemon.guardrails.reversible_memory_map ? "on" : "off", color: draftDaemon.guardrails.reversible_memory_map ? th.success : th.warning },
+    { label: "Retry bad tools", value: draftDaemon.guardrails.retry_on_malformed_tool ? "on" : "off", color: draftDaemon.guardrails.retry_on_malformed_tool ? th.success : th.warning },
+    { label: "Sandbox mode", value: draftDaemon.sandbox.mode, color: draftDaemon.sandbox.mode === "strict" ? th.success : th.warning },
+    { label: "Sandbox network", value: draftDaemon.sandbox.allow_network ? "on" : "off", color: draftDaemon.sandbox.allow_network ? th.warning : th.success },
+    { label: "On budget cap", value: draftDaemon.budgets.on_exceed, color: th.info },
+    { label: "Session cap ($)", value: `$${draftDaemon.budgets.per_session_usd.toFixed(2)}` },
+    { label: "Daily cap ($)", value: `$${draftDaemon.budgets.daily_usd.toFixed(2)}` },
+    { label: "Monthly cap ($)", value: `$${draftDaemon.budgets.monthly_usd.toFixed(2)}` },
+  ];
+
+  const tabItems: Array<{ id: SettingsTab; label: string; dirty: boolean }> = [
+    { id: "appearance", label: "1 Appearance", dirty: appearanceDirty },
+    { id: "model", label: "2 Model & Context", dirty: modelDirty },
+    { id: "mcp", label: "3 MCP & JetBrains", dirty: false },
+    { id: "daemon", label: "4 Daemon Config", dirty: daemonDirty },
+  ];
 
   return (
     <Box
@@ -336,7 +745,8 @@ export function SettingsDialog({
       <Box marginTop={1} flexDirection={stacked ? "column" : "row"} gap={stacked ? 1 : 2}>
         <Box
           flexDirection={stacked ? "row" : "column"}
-          gap={stacked ? 2 : 0}
+          flexWrap={stacked ? "wrap" : "nowrap"}
+          gap={stacked ? 1 : 0}
           width={stacked ? undefined : 23}
           flexShrink={0}
           borderStyle={stacked ? undefined : "single"}
@@ -347,20 +757,18 @@ export function SettingsDialog({
           borderColor={th.border}
           paddingRight={stacked ? 0 : 1}
         >
-          <Text
-            color={tab === "appearance" ? th.text : th.subtext}
-            backgroundColor={tab === "appearance" ? th.activeBg : undefined}
-            bold={tab === "appearance"}
-          >
-            {tab === "appearance" ? "▸ " : "  "}1 Appearance{appearanceDirty ? " •" : ""}
-          </Text>
-          <Text
-            color={tab === "model" ? th.text : th.subtext}
-            backgroundColor={tab === "model" ? th.activeBg : undefined}
-            bold={tab === "model"}
-          >
-            {tab === "model" ? "▸ " : "  "}2 Model & Context{modelDirty ? " •" : ""}
-          </Text>
+          {tabItems.map((t) => (
+            <Text
+              key={t.id}
+              color={tab === t.id ? th.text : th.subtext}
+              backgroundColor={tab === t.id ? th.activeBg : undefined}
+              bold={tab === t.id}
+            >
+              {tab === t.id ? "▸ " : "  "}
+              {t.label}
+              {t.dirty ? " •" : ""}
+            </Text>
+          ))}
         </Box>
 
         {tab === "appearance" ? (
@@ -436,7 +844,7 @@ export function SettingsDialog({
               </Text>
             </Box>
           </Box>
-        ) : (
+        ) : tab === "model" ? (
           <Box flexDirection="column" flexGrow={1}>
             <Text
               backgroundColor={focusIdx === 0 ? th.activeBg : undefined}
@@ -477,19 +885,176 @@ export function SettingsDialog({
               {"  h/l tweak · Backspace reset · R all"}
             </Text>
           </Box>
+        ) : tab === "mcp" ? (
+          <Box flexDirection="column" flexGrow={1}>
+            <Text bold color={th.gold}>
+              MCP Servers ({servers.length})
+            </Text>
+            {servers.length === 0 ? (
+              <Text color={th.readOnly}>  No MCP servers configured. Press a to add or J for JetBrains.</Text>
+            ) : (
+              servers.slice(0, 5).map((srv, idx) => {
+                const active = !addForm && idx === clampedMcpIdx;
+                const enabled = srv.enabled !== false;
+                const probe = mcpProbes[srv.name];
+                const probeTag = probe
+                  ? probe.connected
+                    ? `ok (${probe.tool_count}t)`
+                    : "err"
+                  : "untested";
+                const endpoint = srv.url || srv.command || "";
+                const line = `${srv.name} · ${srv.transport ?? "auto"} · ${enabled ? "on" : "off"} · ${srv.tool_policy ?? "ask_user"} · ${probeTag}`;
+                return (
+                  <Box key={srv.name} flexDirection="column">
+                    <Text
+                      backgroundColor={active ? th.activeBg : undefined}
+                      color={active ? th.text : th.subtext}
+                      bold={active}
+                    >
+                      {active ? "▸ " : "  "}
+                      {truncateText(line, Math.max(20, contentWidth - 4))}
+                    </Text>
+                    {active && endpoint && (
+                      <Text color={th.readOnly}>
+                        {"    "}
+                        {truncateText(endpoint, Math.max(16, contentWidth - 6))}
+                      </Text>
+                    )}
+                  </Box>
+                );
+              })
+            )}
+
+            <Box marginTop={1} flexDirection="column">
+              <Text bold color={th.info}>
+                JetBrains IDEs{jetbrainsDiscovering ? " (scanning…)" : ""}
+              </Text>
+              {jetbrainsCandidates.length === 0 ? (
+                <Text color={th.readOnly}>
+                  {"  No running JetBrains IDEs detected — press d to rescan"}
+                </Text>
+              ) : (
+                jetbrainsCandidates.slice(0, 4).map((jb) => (
+                  <Text key={`${jb.ide}-${jb.port}`} color={th.subtext}>
+                    {"  "}
+                    <Text color={jb.already_configured ? th.success : th.gold}>
+                      {jb.already_configured ? "● " : "○ "}
+                    </Text>
+                    {`${jb.ide} :${jb.port} (${jb.tool_count} tools)`}
+                    <Text color={th.readOnly}>
+                      {jb.already_configured ? " connected" : " [J connect]"}
+                    </Text>
+                  </Text>
+                ))
+              )}
+            </Box>
+
+            {addForm && (
+              <Box
+                marginTop={1}
+                flexDirection="column"
+                borderStyle="single"
+                borderColor={th.gold}
+                paddingX={1}
+              >
+                <Text bold color={th.gold}>
+                  Add MCP Server
+                </Text>
+                {[
+                  { label: "Name", value: addForm.name || "(e.g. docs)" },
+                  { label: "Transport", value: `‹ ${addForm.transport} ›` },
+                  { label: addForm.transport === "stdio" ? "Command" : "URL", value: addForm.target || (addForm.transport === "stdio" ? "(e.g. npx)" : "(http://127.0.0.1:...)") },
+                  { label: "Args", value: addForm.args || "(optional, space-sep)" },
+                  { label: "Policy", value: `‹ ${addForm.policy} ›` },
+                ].map((f, fIdx) => (
+                  <Text
+                    key={f.label}
+                    color={addForm.fieldIdx === fIdx ? th.text : th.subtext}
+                    backgroundColor={addForm.fieldIdx === fIdx ? th.activeBg : undefined}
+                    bold={addForm.fieldIdx === fIdx}
+                  >
+                    {addForm.fieldIdx === fIdx ? "▸ " : "  "}
+                    {f.label.padEnd(10, " ")}
+                    {truncateText(f.value, Math.max(12, contentWidth - 16))}
+                  </Text>
+                ))}
+                {addForm.error ? <Text color={th.error}>{addForm.error}</Text> : null}
+                <Text color={th.readOnly}>Tab field · Ctrl+Enter save · Esc cancel</Text>
+              </Box>
+            )}
+
+            {!addForm && (
+              <Box marginTop={1}>
+                <Text color={th.readOnly}>
+                  {"  a add · d scan · J connect · t test · Space on/off · p policy · x rm"}
+                </Text>
+              </Box>
+            )}
+          </Box>
+        ) : (
+          <Box flexDirection="column" flexGrow={1}>
+            {daemonRows.map((row, idx) => {
+              const active = focusIdx === idx;
+              return (
+                <Text
+                  key={row.label}
+                  backgroundColor={active ? th.activeBg : undefined}
+                  color={active ? th.gold : th.subtext}
+                  bold={active}
+                >
+                  {active ? "▸ " : "  "}
+                  {row.label.padEnd(18, " ")}
+                  <Text color={row.color ?? th.text}>
+                    {active ? "‹ " : "  "}
+                    {row.value}
+                    {active ? " ›" : ""}
+                  </Text>
+                </Text>
+              );
+            })}
+            <Box marginTop={1} flexDirection="column">
+              <Text color={th.readOnly}>
+                {truncateText(
+                  `  ${daemonConfig?.config_path || "(in-memory)"} · ${daemonConfig?.lane_count ?? 0} lanes · ${daemonConfig?.route_count ?? 0} routes`,
+                  Math.max(20, contentWidth - 2),
+                )}
+              </Text>
+              <Text color={th.readOnly}>{"  h/l tweak · Ctrl+Enter save & reload"}</Text>
+            </Box>
+          </Box>
         )}
       </Box>
 
       <Box marginTop={1} justifyContent="flex-end" gap={2} flexWrap="wrap">
         <AppButton
-          label="Ctrl+Enter Keep"
+          label={addForm ? "Ctrl+Enter Add" : "Ctrl+Enter Keep"}
           variant="primary"
-          focused={tab === "appearance" ? focusIdx === 3 : focusIdx === MODEL_KEEP_IDX}
+          focused={
+            addForm
+              ? false
+              : tab === "appearance"
+                ? focusIdx === 3
+                : tab === "model"
+                  ? focusIdx === MODEL_KEEP_IDX
+                  : tab === "daemon"
+                    ? focusIdx === DAEMON_KEEP_IDX
+                    : false
+          }
         />
         <AppButton
           label="Esc Cancel"
           variant="secondary"
-          focused={tab === "appearance" ? focusIdx === 4 : focusIdx === MODEL_CANCEL_IDX}
+          focused={
+            addForm
+              ? false
+              : tab === "appearance"
+                ? focusIdx === 4
+                : tab === "model"
+                  ? focusIdx === MODEL_CANCEL_IDX
+                  : tab === "daemon"
+                    ? focusIdx === DAEMON_CANCEL_IDX
+                    : false
+          }
         />
       </Box>
     </Box>

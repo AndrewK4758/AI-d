@@ -178,7 +178,7 @@ export function ProxyInspector({
           return;
         }
         if (input && !key.ctrl && !key.meta) {
-          const clean = stripMouseSequences(input).replace(/\r|\n/g, "");
+          const clean = stripMouseSequences(input).replace(/[\r\n]/g, "");
           if (clean) {
             setFilterQuery((q) => q.slice(0, filterCursor) + clean + q.slice(filterCursor));
             setFilterCursor((c) => c + clean.length);
@@ -232,6 +232,7 @@ export function ProxyInspector({
           <Text bold color={th.text}>
             Proxy
           </Text>
+          {/* noinspection HttpUrlsUsage */}
           <Text color={th.success}>http://{proxyListen}</Text>
           {lanes.slice(0, 3).map((l) => {
             const dotColor = l.state === "closed" ? th.success : l.state === "half_open" ? th.warning : th.error;
@@ -271,6 +272,7 @@ export function ProxyInspector({
         <LoadStateBox
           state={traces.length === 0 ? "empty" : "content"}
           emptyTitle="No proxy traces yet"
+          // noinspection HttpUrlsUsage
           emptyHint={`Send traffic to http://${proxyListen}`}
           height={Math.max(5, maxRows)}
         >

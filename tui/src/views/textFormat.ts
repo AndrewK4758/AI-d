@@ -129,7 +129,7 @@ const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*$/;
 const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 const BLOCKQUOTE_RE = /^\s*>\s?(.*)$/;
-const TASK_LIST_RE = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/;
+const TASK_LIST_RE = /^(\s*)[-*+]\s+\[([ xX])]\s+(.*)$/;
 const UNORDERED_LIST_RE = /^(\s*)[-*+]\s+(.*)$/;
 const ORDERED_LIST_RE = /^(\s*)(\d+)[.)]\s+(.*)$/;
 

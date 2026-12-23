@@ -2,11 +2,14 @@ package tools_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/gateway/guard"
 	"github.com/ak/aid/backend/internal/runtime/adkstore"
 	"github.com/ak/aid/backend/internal/runtime/tools"
@@ -77,7 +80,7 @@ func TestInMemoryMCPToolsetDiscovery(t *testing.T) {
 		t.Fatalf("mcptoolset.New: %v", err)
 	}
 	if closer, ok := ts.(interface{ Close() error }); ok {
-		defer closer.Close()
+		defer func() { _ = closer.Close() }()
 	}
 	if ts.Name() == "" {
 		t.Fatalf("expected non-empty toolset name")
@@ -90,7 +93,7 @@ func TestOffloadIfOversizedAndSecretScrubbing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	sc, _ := guard.NewScanner(guard.ModeRedact, nil)
 	sesSvc := adkstore.NewSessionService(db, sc)
 	if _, err := sesSvc.Create(ctx, &session.CreateRequest{AppName: "aid", UserID: "local", SessionID: "ses_off"}); err != nil {
@@ -116,5 +119,57 @@ func TestOffloadIfOversizedAndSecretScrubbing(t *testing.T) {
 	}
 	if strings.Contains(loaded.Part.Text, canary) {
 		t.Fatalf("secret leaked in stored artifact")
+	}
+}
+
+func TestBuildMCPToolsetsResilientAndProbeHTTP(t *testing.T) {
+	ctx := context.Background()
+	disabled := false
+	enabled := true
+	sets, warns := tools.BuildMCPToolsetsResilient([]config.MCPServerConfig{
+		{Name: "off", Enabled: &disabled, Transport: "stdio", Command: "definitely-not-used"},
+		{Name: "bad", Enabled: &enabled, Transport: "stdio"},
+		{Name: "echo_stdio", Enabled: &enabled, Transport: "stdio", Command: "/bin/true", Env: map[string]string{"AID_TEST_ENV": "1"}},
+	})
+	defer tools.CloseToolsets(sets)
+	if len(warns) != 1 || warns[0].Name != "bad" {
+		t.Fatalf("expected 1 warning for 'bad', got %+v", warns)
+	}
+	if len(sets) != 1 {
+		t.Fatalf("expected 1 initialized toolset, got %d", len(sets))
+	}
+
+	mcpSrv := mcp.NewServer(&mcp.Implementation{Name: "jetbrains-mock", Version: "2.0.0"}, nil)
+	type pingArgs struct {
+		Value string `json:"value"`
+	}
+	mcp.AddTool(mcpSrv, &mcp.Tool{Name: "jb_ping", Description: "Ping IDE"}, func(_ context.Context, _ *mcp.CallToolRequest, a pingArgs) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: a.Value}}}, nil, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server { return mcpSrv }, nil)
+	httpSrv := httptest.NewServer(handler)
+	defer httpSrv.Close()
+
+	cfg, err := tools.JetBrainsMCPServerConfig("intellij", httpSrv.URL, "", "ask_user")
+	if err != nil {
+		t.Fatalf("JetBrainsMCPServerConfig: %v", err)
+	}
+	if cfg.Name != "jetbrains_intellij" || cfg.Transport != "streamable_http" {
+		t.Fatalf("unexpected JetBrains config: %+v", cfg)
+	}
+	probe := tools.ProbeMCPServer(ctx, cfg)
+	if !probe.Connected || probe.ToolCount != 1 || len(probe.Tools) != 1 || probe.Tools[0] != "jb_ping" {
+		t.Fatalf("unexpected probe result: %+v", probe)
+	}
+	if probe.ServerName != "jetbrains-mock" || probe.ServerVersion != "2.0.0" {
+		t.Fatalf("unexpected server info in probe: %+v", probe)
+	}
+
+	defCfg, err := tools.JetBrainsMCPServerConfig("goland", "", "", "")
+	if err != nil || defCfg.URL != "http://127.0.0.1:64422/stream" || defCfg.ToolPolicy != "ask_user" {
+		t.Fatalf("unexpected default goland config: %+v err=%v", defCfg, err)
+	}
+	if _, err := tools.JetBrainsMCPServerConfig("unknown_ide", "", "", ""); err == nil {
+		t.Fatalf("expected error for unknown IDE slug")
 	}
 }

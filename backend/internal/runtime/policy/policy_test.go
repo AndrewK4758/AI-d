@@ -78,7 +78,7 @@ func TestApprovalBrokerApproveSessionAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	_, _ = db.CreateSession(ctx, store.CreateSessionParams{SessionID: "ses_1", AgentName: "aid", WorkspaceRoot: "/tmp"})
 
 	sc, _ := guard.NewScanner(guard.ModeRedact, nil)

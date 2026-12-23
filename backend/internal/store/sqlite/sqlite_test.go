@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"errors"
 	"context"
 	"path/filepath"
 	"strings"
@@ -53,7 +54,7 @@ func TestOpenPragmasAndIdempotentReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Open() failed: %v", err)
 	}
-	defer db2.Close()
+	defer func() { _ = db2.Close() }()
 
 	ver2, err := db2.SchemaVersion(ctx)
 	if err != nil {
@@ -70,7 +71,7 @@ func TestFTS5MemorySearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	if _, err := db.SQL().ExecContext(ctx,
 		`INSERT INTO memory_fts(memory_id, scope, content) VALUES (?, ?, ?)`,
@@ -97,7 +98,7 @@ func TestSessionsCRUDTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	cases := []struct {
 		name    string
@@ -168,7 +169,7 @@ func TestProxyTracesPersistenceAndFilters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	t1 := store.ProxyTraceRecord{
 		TraceID:        "tr_1",
@@ -226,7 +227,7 @@ func TestProxyTracesPersistenceAndFilters(t *testing.T) {
 	if err != nil || got.CassetteSHA256 != "sha_xyz" {
 		t.Fatalf("GetProxyTrace(tr_2) = %+v, err=%v", got, err)
 	}
-	if _, err := db.GetProxyTrace(ctx, "missing"); err != store.ErrNotFound {
+	if _, err := db.GetProxyTrace(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("GetProxyTrace(missing) err = %v, want ErrNotFound", err)
 	}
 }
@@ -237,7 +238,7 @@ func TestADKEventsArtifactsAndApprovalsAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	ses, err := db.CreateSession(ctx, store.CreateSessionParams{
 		SessionID:     "ses_fixed",
@@ -257,7 +258,7 @@ func TestADKEventsArtifactsAndApprovalsAudit(t *testing.T) {
 	if renamed.Title != "Renamed Session" {
 		t.Fatalf("Title = %q, want Renamed Session", renamed.Title)
 	}
-	if _, err := db.UpdateSessionTitle(ctx, "ses_missing_title", "Nope"); err != store.ErrNotFound {
+	if _, err := db.UpdateSessionTitle(ctx, "ses_missing_title", "Nope"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing session title update, got %v", err)
 	}
 	gotSes, err := db.GetSession(ctx, ses.SessionID)
@@ -318,10 +319,10 @@ func TestADKEventsArtifactsAndApprovalsAudit(t *testing.T) {
 	if err := db.DeleteSession(ctx, ses.SessionID); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
 	}
-	if _, err := db.GetSession(ctx, ses.SessionID); err != store.ErrNotFound {
+	if _, err := db.GetSession(ctx, ses.SessionID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
-	if err := db.DeleteSession(ctx, "ses_does_not_exist"); err != store.ErrNotFound {
+	if err := db.DeleteSession(ctx, "ses_does_not_exist"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound deleting missing session, got %v", err)
 	}
 
@@ -357,7 +358,7 @@ func TestForkMemoryAndBudgetLedger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	parent, err := db.CreateSession(ctx, store.CreateSessionParams{
 		SessionID:     "ses_parent",
@@ -393,7 +394,7 @@ func TestForkMemoryAndBudgetLedger(t *testing.T) {
 	if err != nil || len(forkEvs) != 1 || forkEvs[0].PayloadJSON != `{"id":"e1"}` {
 		t.Fatalf("forked events mismatch: %+v err=%v", forkEvs, err)
 	}
-	if _, err := db.ForkSession(ctx, "missing_ses", "x"); err != store.ErrNotFound {
+	if _, err := db.ForkSession(ctx, "missing_ses", "x"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing parent, got %v", err)
 	}
 
@@ -465,7 +466,7 @@ func TestEvalRunsAndResults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	if err := db.RecordEvalRun(ctx, store.EvalRunRecord{
 		EvalRunID:   "eval_1",
@@ -491,7 +492,7 @@ func TestEvalRunsAndResults(t *testing.T) {
 	if err != nil || got.SuiteName != "tool-repair-v1" {
 		t.Fatalf("GetEvalRun: %+v err=%v", got, err)
 	}
-	if _, err := db.GetEvalRun(ctx, "missing"); err != store.ErrNotFound {
+	if _, err := db.GetEvalRun(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 	runs, err := db.ListEvalRuns(ctx, 10)

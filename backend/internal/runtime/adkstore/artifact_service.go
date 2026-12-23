@@ -87,15 +87,23 @@ func (a *ArtifactService) Save(ctx context.Context, req *artifact.SaveRequest) (
 	return &artifact.SaveResponse{Version: nextVer}, nil
 }
 
+func (a *ArtifactService) resolveRecord(ctx context.Context, sessionID, fileName string, version *int64) (int64, store.ArtifactRecord, error) {
+	ver, err := a.resolveVersion(ctx, sessionID, fileName, version)
+	if err != nil {
+		return 0, store.ArtifactRecord{}, err
+	}
+	rec, err := a.store.GetArtifact(ctx, formatArtifactID(sessionID, fileName, ver))
+	if err != nil {
+		return 0, store.ArtifactRecord{}, err
+	}
+	return ver, rec, nil
+}
+
 func (a *ArtifactService) Load(ctx context.Context, req *artifact.LoadRequest) (*artifact.LoadResponse, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	ver, err := a.resolveVersion(ctx, req.SessionID, req.FileName, req.Version)
-	if err != nil {
-		return nil, err
-	}
-	rec, err := a.store.GetArtifact(ctx, formatArtifactID(req.SessionID, req.FileName, ver))
+	_, rec, err := a.resolveRecord(ctx, req.SessionID, req.FileName, req.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -156,11 +164,7 @@ func (a *ArtifactService) GetArtifactVersion(ctx context.Context, req *artifact.
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	ver, err := a.resolveVersion(ctx, req.SessionID, req.FileName, req.Version)
-	if err != nil {
-		return nil, err
-	}
-	rec, err := a.store.GetArtifact(ctx, formatArtifactID(req.SessionID, req.FileName, ver))
+	ver, rec, err := a.resolveRecord(ctx, req.SessionID, req.FileName, req.Version)
 	if err != nil {
 		return nil, err
 	}

@@ -233,27 +233,10 @@ func NewOpenAIStreamParser() *OpenAIStreamParser {
 	return &OpenAIStreamParser{}
 }
 
-func (p *OpenAIStreamParser) Feed(data string) ([]ir.StreamEvent, error) {
-	trimmed := strings.TrimSpace(data)
-	if trimmed == "" {
-		return nil, nil
-	}
-	if trimmed == "[DONE]" {
-		events := p.flushTools()
-		if !p.doneEmitted {
-			reason := p.pendingFinish
-			if reason == "" {
-				reason = "stop"
-			}
-			p.doneEmitted = true
-			p.pendingFinish = ""
-			events = append(events, ir.StreamEvent{Type: ir.EventDone, FinishReason: reason})
-		}
-		return events, nil
-	}
+func parseOpenAIStreamChunkBase(trimmed string) (*oaiStreamChunk, []ir.StreamEvent, error) {
 	var chunk oaiStreamChunk
 	if err := json.Unmarshal([]byte(trimmed), &chunk); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var events []ir.StreamEvent
 	if chunk.Usage != nil {
@@ -278,6 +261,34 @@ func (p *OpenAIStreamParser) Feed(data string) ([]ir.StreamEvent, error) {
 		if ch.Delta.Content != "" {
 			events = append(events, ir.StreamEvent{Type: ir.EventTextDelta, Text: ch.Delta.Content})
 		}
+	}
+	return &chunk, events, nil
+}
+
+func (p *OpenAIStreamParser) Feed(data string) ([]ir.StreamEvent, error) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if trimmed == "[DONE]" {
+		events := p.flushTools()
+		if !p.doneEmitted {
+			reason := p.pendingFinish
+			if reason == "" {
+				reason = "stop"
+			}
+			p.doneEmitted = true
+			p.pendingFinish = ""
+			events = append(events, ir.StreamEvent{Type: ir.EventDone, FinishReason: reason})
+		}
+		return events, nil
+	}
+	chunk, events, err := parseOpenAIStreamChunkBase(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if len(chunk.Choices) > 0 {
+		ch := chunk.Choices[0]
 		for _, tc := range ch.Delta.ToolCalls {
 			idx := 0
 			if tc.Index != nil {
@@ -428,33 +439,12 @@ func ParseOpenAISSEData(data string) ([]ir.StreamEvent, error) {
 		}
 		return nil, nil
 	}
-	var chunk oaiStreamChunk
-	if err := json.Unmarshal([]byte(trimmed), &chunk); err != nil {
+	chunk, events, err := parseOpenAIStreamChunkBase(trimmed)
+	if err != nil {
 		return nil, err
-	}
-	var events []ir.StreamEvent
-	if chunk.Usage != nil {
-		events = append(events, ir.StreamEvent{
-			Type: ir.EventUsage,
-			Usage: &ir.UsageMetrics{
-				InputTokens:       chunk.Usage.PromptTokens,
-				OutputTokens:      chunk.Usage.CompletionTokens,
-				CachedInputTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
-			},
-		})
 	}
 	if len(chunk.Choices) > 0 {
 		ch := chunk.Choices[0]
-		reasoning := ch.Delta.ReasoningContent
-		if reasoning == "" {
-			reasoning = ch.Delta.Reasoning
-		}
-		if reasoning != "" {
-			events = append(events, ir.StreamEvent{Type: ir.EventThinkingDelta, Text: reasoning})
-		}
-		if ch.Delta.Content != "" {
-			events = append(events, ir.StreamEvent{Type: ir.EventTextDelta, Text: ch.Delta.Content})
-		}
 		for _, tc := range ch.Delta.ToolCalls {
 			if tc.Function.Name != "" || tc.Function.Arguments != "" {
 				events = append(events, ir.StreamEvent{

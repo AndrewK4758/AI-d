@@ -166,7 +166,7 @@ func (s *DB) ListSessions(ctx context.Context) ([]store.SessionRecord, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	out := make([]store.SessionRecord, 0)
 	for rows.Next() {
@@ -378,7 +378,7 @@ func (s *DB) ListADKEvents(ctx context.Context, sessionID string) ([]store.ADKEv
 	if err != nil {
 		return nil, fmt.Errorf("list adk_events: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]store.ADKEventRecord, 0)
 	for rows.Next() {
 		var rec store.ADKEventRecord
@@ -416,7 +416,7 @@ func (s *DB) ListArtifacts(ctx context.Context, sessionID string) ([]store.Artif
 	if err != nil {
 		return nil, fmt.Errorf("list artifacts: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]store.ArtifactRecord, 0)
 	for rows.Next() {
 		var rec store.ArtifactRecord
@@ -499,7 +499,7 @@ func (s *DB) ListApprovalsAudit(ctx context.Context, sessionID string) ([]store.
 	if err != nil {
 		return nil, fmt.Errorf("list approvals_audit: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]store.ApprovalAuditRecord, 0)
 	for rows.Next() {
 		var rec store.ApprovalAuditRecord
@@ -580,7 +580,7 @@ func (s *DB) ListProxyTraces(ctx context.Context, filter store.TraceFilter) ([]s
 	if err != nil {
 		return nil, fmt.Errorf("list proxy_traces: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	out := make([]store.ProxyTraceRecord, 0)
 	for rows.Next() {
@@ -764,7 +764,7 @@ func (s *DB) SearchMemoryFTS(ctx context.Context, scope, query string, limit int
 	if err != nil {
 		return nil, fmt.Errorf("search memory_fts: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	out := make([]store.MemoryEntryRecord, 0)
 	for rows.Next() {
@@ -799,7 +799,7 @@ func (s *DB) ListMemoryWithEmbeddings(ctx context.Context, scope string, limit i
 	if err != nil {
 		return nil, fmt.Errorf("list memory embeddings: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	out := make([]store.MemoryEntryRecord, 0)
 	for rows.Next() {
@@ -926,7 +926,7 @@ func (s *DB) ListEvalRuns(ctx context.Context, limit int) ([]store.EvalRunRecord
 	if err != nil {
 		return nil, fmt.Errorf("list eval_runs: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]store.EvalRunRecord, 0)
 	for rows.Next() {
 		var rec store.EvalRunRecord
@@ -945,7 +945,7 @@ func (s *DB) ListEvalResults(ctx context.Context, evalRunID string) ([]store.Eva
 	if err != nil {
 		return nil, fmt.Errorf("list eval_results: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]store.EvalResultRecord, 0)
 	for rows.Next() {
 		var rec store.EvalResultRecord

@@ -7,13 +7,17 @@ import {
   cancelRun,
   clearSessionQueue,
   compactSession,
+  connectJetBrains,
   decideApproval,
   defaultDBPath,
   defaultSocketPath,
+  deleteMCPServer,
   deleteSession,
+  discoverJetBrains,
   ensureDaemon,
   forkSession,
   getBudgets,
+  getConfig,
   getEval,
   getSessionQueue,
   getSessionSnapshot,
@@ -30,20 +34,28 @@ import {
   startRun,
   steerRun,
   subscribeEvents,
+  testMCPServer,
+  updateConfig,
   updateSession as updateSessionApi,
+  upsertMCPServer,
   type ApprovalRequest,
   type BudgetSummary,
+  type ConfigResponse,
   type EvalRunDetail,
   type EvalRunSummary,
   type EventEnvelope,
   type GenerationSettings,
   type HealthResponse,
+  type JetBrainsCandidate,
+  type MCPProbeResult,
+  type MCPServerSpec,
   type ProxyModelInfo,
   type ProxyTrace,
   type ProxyTraceDetail,
   type Session,
   type SteerRecord,
   type StepItem,
+  type UpdateConfigRequest,
 } from "./client/uds-client.js";
 import {
   DEFAULT_SAMPLING_PREFS,
@@ -78,6 +90,8 @@ const SUBSCRIBED_TOPICS = [
   "run.failed",
   "run.cancelled",
   "run.compacted",
+  "config.updated",
+  "mcp.server.warning",
   "budget.warning",
   "budget.exceeded",
   "eval.progress",
@@ -177,6 +191,7 @@ interface LiveShellProps {
   initialTraces: ProxyTrace[];
   initialApprovals: ApprovalRequest[];
   initialEvals: EvalRunSummary[];
+  initialConfig: ConfigResponse | null;
   initialRoute: Route;
   initialTheme: ThemeId;
   initialIconStyle: IconStyle;
@@ -205,6 +220,7 @@ function LiveShell({
   initialTraces,
   initialApprovals,
   initialEvals,
+  initialConfig,
   initialRoute,
   initialTheme,
   initialIconStyle,
@@ -232,6 +248,10 @@ function LiveShell({
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
   const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
   const [sampling, setSampling] = useState<ModelSamplingPrefs>(initialSampling);
+  const [daemonConfig, setDaemonConfig] = useState<ConfigResponse | null>(initialConfig);
+  const [mcpProbes, setMcpProbes] = useState<Record<string, MCPProbeResult>>({});
+  const [jetbrainsCandidates, setJetbrainsCandidates] = useState<JetBrainsCandidate[]>([]);
+  const [jetbrainsDiscovering, setJetbrainsDiscovering] = useState(false);
   const samplingRef = useRef<ModelSamplingPrefs>(sampling);
   samplingRef.current = sampling;
 
@@ -653,6 +673,16 @@ function LiveShell({
               refreshEvals = true;
               emitStatus(`Eval completed: ${String(ev.payload.eval_run_id ?? "")}`, "info", "news");
               break;
+            case "config.updated":
+              getConfig(socketPath).then(setDaemonConfig).catch(() => {});
+              break;
+            case "mcp.server.warning":
+              emitStatus(
+                `MCP warning (${String(ev.payload.server ?? "?")}): ${String(ev.payload.error ?? "failed")}`,
+                "error",
+                "news",
+              );
+              break;
           }
         }
 
@@ -768,6 +798,111 @@ function LiveShell({
       }
     },
     [persistUI, theme, iconStyle, graphicsMode, emitStatus],
+  );
+
+  const handleRefreshConfig = useCallback(() => {
+    getConfig(socketPath)
+      .then(setDaemonConfig)
+      .catch((err) => emitStatus(`Couldn't load config: ${String(err)}`, "error", "news"));
+  }, [socketPath, emitStatus]);
+
+  const handleSaveDaemonConfig = useCallback(
+    (patch: UpdateConfigRequest) => {
+      updateConfig(socketPath, patch)
+        .then((next) => {
+          setDaemonConfig(next);
+          emitStatus("Daemon config saved & reloaded");
+        })
+        .catch((err) => emitStatus(`Config save failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, emitStatus],
+  );
+
+  const handleUpsertMCPServer = useCallback(
+    (spec: MCPServerSpec) => {
+      upsertMCPServer(socketPath, spec)
+        .then(() => getConfig(socketPath))
+        .then((next) => {
+          setDaemonConfig(next);
+          emitStatus(`Saved MCP server "${spec.name}"`);
+        })
+        .catch((err) => emitStatus(`MCP save failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, emitStatus],
+  );
+
+  const handleDeleteMCPServer = useCallback(
+    (name: string) => {
+      deleteMCPServer(socketPath, name)
+        .then(() => getConfig(socketPath))
+        .then((next) => {
+          setDaemonConfig(next);
+          setMcpProbes((prev) => {
+            const copy = { ...prev };
+            delete copy[name];
+            return copy;
+          });
+          emitStatus(`Removed MCP server "${name}"`);
+        })
+        .catch((err) => emitStatus(`MCP delete failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, emitStatus],
+  );
+
+  const handleTestMCPServer = useCallback(
+    (name: string) => {
+      testMCPServer(socketPath, name)
+        .then((probe) => {
+          setMcpProbes((prev) => ({ ...prev, [name]: probe }));
+          if (probe.connected) {
+            emitStatus(`MCP "${name}": connected (${probe.tool_count} tools, ${probe.latency_ms}ms)`);
+          } else {
+            emitStatus(`MCP "${name}": ${probe.error || "unreachable"}`, "error", "news");
+          }
+        })
+        .catch((err) => emitStatus(`MCP test failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, emitStatus],
+  );
+
+  const handleDiscoverJetBrains = useCallback(() => {
+    setJetbrainsDiscovering(true);
+    discoverJetBrains(socketPath)
+      .then((list) => {
+        setJetbrainsCandidates(list);
+        emitStatus(
+          list.length > 0
+            ? `Found ${list.length} JetBrains IDE(s)`
+            : "No running JetBrains IDEs detected on local MCP ports",
+        );
+      })
+      .catch((err) => emitStatus(`JetBrains scan failed: ${String(err)}`, "error", "news"))
+      .finally(() => setJetbrainsDiscovering(false));
+  }, [socketPath, emitStatus]);
+
+  const handleConnectJetBrains = useCallback(
+    (candidate?: JetBrainsCandidate) => {
+      connectJetBrains(socketPath, {
+        ide: candidate?.ide || "intellij",
+        url: candidate?.url,
+        name: candidate?.name,
+        tool_policy: "ask_user",
+      })
+        .then((res) => {
+          setMcpProbes((prev) => ({ ...prev, [res.server.name]: res.probe }));
+          return Promise.all([getConfig(socketPath), discoverJetBrains(socketPath)]).then(([cfg, list]) => {
+            setDaemonConfig(cfg);
+            setJetbrainsCandidates(list);
+            if (res.probe.connected) {
+              emitStatus(`Connected ${res.server.name} (${res.probe.tool_count} tools)`);
+            } else {
+              emitStatus(`Saved ${res.server.name}, probe failed: ${res.probe.error || "offline"}`, "error", "news");
+            }
+          });
+        })
+        .catch((err) => emitStatus(`JetBrains connect failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, emitStatus],
   );
 
   const handleCompactSession = useCallback(
@@ -1202,6 +1337,10 @@ function LiveShell({
       initialIconStyle={iconStyle}
       initialGraphicsMode={graphicsMode}
       initialSampling={sampling}
+      daemonConfig={daemonConfig}
+      mcpProbes={mcpProbes}
+      jetbrainsCandidates={jetbrainsCandidates}
+      jetbrainsDiscovering={jetbrainsDiscovering}
       graphicsSupported={graphicsSupported}
       graphicsReason={graphicsReason}
       mouseEnabled={mouseEnabled}
@@ -1218,6 +1357,13 @@ function LiveShell({
       onSavePreferences={handleSavePreferences}
       onCompactSession={handleCompactSession}
       onUpdateSampling={handleUpdateSampling}
+      onRefreshConfig={handleRefreshConfig}
+      onSaveDaemonConfig={handleSaveDaemonConfig}
+      onUpsertMCPServer={handleUpsertMCPServer}
+      onDeleteMCPServer={handleDeleteMCPServer}
+      onTestMCPServer={handleTestMCPServer}
+      onDiscoverJetBrains={handleDiscoverJetBrains}
+      onConnectJetBrains={handleConnectJetBrains}
       onSubmitPrompt={handleSubmitPrompt}
       onSteerRun={handleSteerRun}
       onPopQueued={handlePopQueued}
@@ -1254,12 +1400,13 @@ async function main(): Promise<void> {
   const saved = !noRestore ? loadUIState() : null;
 
   const health = await ensureDaemon({ socketPath, dbPath, daemonBin, suitesDir });
-  const [sessions, traces, approvals, evalRuns, models] = await Promise.all([
+  const [sessions, traces, approvals, evalRuns, models, initialConfig] = await Promise.all([
     listSessions(socketPath),
     listTraces(socketPath),
     listApprovals(socketPath),
     listEvals(socketPath),
     listProxyModels(health.proxy_listen),
+    getConfig(socketPath).catch(() => null),
   ]);
 
   let initialRoute: Route = { page: "home" };
@@ -1315,6 +1462,7 @@ async function main(): Promise<void> {
       initialTraces={traces}
       initialApprovals={approvals}
       initialEvals={evalRuns}
+      initialConfig={initialConfig}
       initialRoute={initialRoute}
       initialTheme={initialTheme}
       initialIconStyle={initialIconStyle}

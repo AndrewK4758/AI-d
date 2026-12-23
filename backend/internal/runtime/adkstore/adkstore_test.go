@@ -55,7 +55,7 @@ func TestSessionServicePersistenceAndSecretScrubbing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen sqlite: %v", err)
 	}
-	defer db2.Close()
+	defer func() { _ = db2.Close() }()
 	svc2 := adkstore.NewSessionService(db2, sc)
 	got, err := svc2.Get(ctx, &session.GetRequest{AppName: "aid", UserID: "local", SessionID: "ses_adk_1"})
 	if err != nil {
@@ -79,7 +79,7 @@ func TestSessionServicePersistenceAndSecretScrubbing(t *testing.T) {
 func TestArtifactServiceVersioning(t *testing.T) {
 	ctx := context.Background()
 	db, _ := sqlite.Open(ctx, filepath.Join(t.TempDir(), "art.db"))
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	sc, _ := guard.NewScanner(guard.ModeRedact, nil)
 	sesSvc := adkstore.NewSessionService(db, sc)
 	_, err := sesSvc.Create(ctx, &session.CreateRequest{AppName: "aid", UserID: "local", SessionID: "ses_art"})
@@ -138,7 +138,7 @@ func TestMemoryServiceHybridSearchAndSecretScrubbing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	sc, _ := guard.NewScanner(guard.ModeRedact, nil)
 	memSvc := adkstore.NewMemoryService(db, sc, fakeEmbedder{})

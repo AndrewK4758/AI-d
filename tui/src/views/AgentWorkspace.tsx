@@ -2,9 +2,7 @@ import { Box, Text, useInput } from "ink";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRequest,
-  ProxyModelInfo,
   RunSummary,
-  Session,
   SteerRecord,
   StepItem,
 } from "../client/uds-client.js";
@@ -54,25 +52,15 @@ export interface ComposerState {
 }
 
 export interface AgentWorkspaceProps {
-  sessionTitle?: string;
-  sessionId?: string;
-  sessions: Session[];
   turns: TurnItem[];
   activeThinking: string;
   activeText: string;
   activeStatus: string;
   activeStartedAtMs?: number;
-  activeModel?: string;
-  policyProfile?: PolicyProfile;
   steps?: StepItem[];
   steers?: SteerRecord[];
   queuedRuns?: QueuedRunView[];
-  models?: ProxyModelInfo[];
-  workspaceRoot?: string;
-  proxyListen?: string;
   pendingApproval: ApprovalRequest | null;
-  budgetSummary?: string;
-  compactedCount?: number;
   viewportRows?: number;
   innerWidth?: number;
   mouseEvent?: TaggedMouseEvent | null;
@@ -84,7 +72,6 @@ export interface AgentWorkspaceProps {
   onSubmitPrompt?: (prompt: string) => void;
   onSteerRun?: (message: string, mode: "inject" | "interrupt") => void;
   onPopQueued?: () => QueuedRunView | string | void;
-  onClearQueue?: () => void;
   onCyclePolicyProfile?: () => void;
   onCancelRun?: () => void;
   onDecideApproval?: (approvalId: string, decision: "approve_once" | "approve_session" | "deny") => void;
@@ -124,6 +111,8 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
   { cmd: "/autocompact", desc: "Auto-compact (on | off | 75%)", complete: "/autocompact " },
   { cmd: "/params", desc: "Model & context settings", complete: "/params" },
   { cmd: "/set", desc: "Set param (/set temp 0.3 | default)", complete: "/set " },
+  { cmd: "/mcp", desc: "Manage MCP servers (/mcp add|test|rm)", complete: "/mcp" },
+  { cmd: "/jetbrains", desc: "Discover/connect JetBrains IDE", complete: "/jetbrains" },
   { cmd: "/detach", desc: "Detach (daemon keeps running)", complete: "/detach" },
   { cmd: "/exit", desc: "Detach TUI", complete: "/exit" },
   { cmd: "/quit", desc: "Detach TUI", complete: "/quit" },
@@ -281,25 +270,15 @@ function lineEndIndex(text: string, cursor: number): number {
 }
 
 export function AgentWorkspace({
-  sessionTitle = "",
-  sessionId,
-  sessions,
   turns,
   activeThinking,
   activeText,
   activeStatus,
   activeStartedAtMs = 0,
-  activeModel = "",
-  policyProfile = "default-strict",
   steps = [],
   steers = [],
   queuedRuns = [],
-  models = [],
-  workspaceRoot = "",
-  proxyListen = "127.0.0.1:4000",
   pendingApproval,
-  budgetSummary = "",
-  compactedCount = 0,
   viewportRows = 22,
   innerWidth = 92,
   mouseEvent = null,
@@ -311,7 +290,6 @@ export function AgentWorkspace({
   onSubmitPrompt,
   onSteerRun,
   onPopQueued,
-  onClearQueue,
   onCyclePolicyProfile,
   onCancelRun,
   onDecideApproval,
@@ -1120,7 +1098,7 @@ export function AgentWorkspace({
                 borderColor={th.border}
                 paddingX={1}
               >
-                {shownDiffLines.map(renderDiffLine)}
+                {shownDiffLines.map((line, idx) => renderDiffLine(line, idx))}
                 {!showFullDiff && diffLines.length > shownDiffLines.length && (
                   <Text color={th.readOnly}>… {diffLines.length - shownDiffLines.length} more lines (i expand)</Text>
                 )}

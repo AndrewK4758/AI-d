@@ -45,7 +45,7 @@ func TestReplaySuiteToolRepairV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	sc, _ := guard.NewScanner(guard.ModeRedact, nil)
 	eng := eval.NewEngine(nil, db, sc, nil, filepath.Join(base, "suites"), filepath.Join(base, "cassettes"))
 
@@ -80,7 +80,7 @@ func TestAllSixGradersAndLiveMatrix(t *testing.T) {
 	defer mockSrv.Close()
 
 	db, _ := sqlite.Open(ctx, filepath.Join(t.TempDir(), "live.db"))
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	cfg := config.DefaultConfig()
 	cfg.Lanes = map[string]config.LaneConfig{
 		"lane-a": {Driver: "llamacpp", BaseURL: mockSrv.URL, MaxConcurrent: 2, QueueTimeout: 2 * time.Second, CircuitBreaker: config.CircuitBreakerConfig{FailureThreshold: 3, OpenDuration: time.Second, HalfOpenMaxProbes: 1}, Retries: config.RetryConfig{MaxAttempts: 1}},
