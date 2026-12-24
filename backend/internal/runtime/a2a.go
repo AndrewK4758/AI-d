@@ -65,7 +65,7 @@ func (m *Manager) A2AHandler(baseURL, workspaceRoot, modelAlias string) (http.Ha
 	card := &a2a.AgentCard{
 		Name:        ag.Name(),
 		Description: ag.Description(),
-		Version:     "0.1.0",
+		Version:     "0.1.1",
 		SupportedInterfaces: []*a2a.AgentInterface{{
 			URL:             strings.TrimRight(baseURL, "/") + agentPath,
 			ProtocolBinding: a2a.TransportProtocolJSONRPC,

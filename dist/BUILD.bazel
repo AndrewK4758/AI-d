@@ -17,30 +17,89 @@ genrule(
         "//evals:suites",
         "//tui:pkg_json",
         "//tui:tui_lib",
+        "//tui:node_modules/ink",
+        "//tui:node_modules/react",
+        "@rules_nodejs//nodejs:current_node_runtime",
     ],
-    outs = ["aid-0.1.0-linux-amd64.tar.gz"],
+    outs = ["aid-0.1.1-linux-amd64.tar.gz"],
     cmd = """
         set -euo pipefail
         STAGE=$$(mktemp -d)
         trap 'rm -rf "$$STAGE"' EXIT
-        mkdir -p "$$STAGE/bin" "$$STAGE/share/aid/tui" "$$STAGE/share/aid/systemd" "$$STAGE/share/aid/evals/cassettes" "$$STAGE/share/aid/evals/suites"
+        mkdir -p \
+            "$$STAGE/bin" \
+            "$$STAGE/share/aid/node/bin" \
+            "$$STAGE/share/aid/tui" \
+            "$$STAGE/share/aid/systemd" \
+            "$$STAGE/share/aid/evals/cassettes" \
+            "$$STAGE/share/aid/evals/suites"
+
         cp $(location //backend/cmd/aidd) "$$STAGE/bin/aidd"
         cp $(location aid) "$$STAGE/bin/aid"
         chmod 0755 "$$STAGE/bin/aidd" "$$STAGE/bin/aid"
+
+        NODE_SRC=""
+        for f in $(locations @rules_nodejs//nodejs:current_node_runtime); do
+            case "$$f" in
+                */bin/node) NODE_SRC="$$f" ;;
+            esac
+        done
+        if [[ -z "$$NODE_SRC" || ! -e "$$NODE_SRC" ]]; then
+            echo "missing node binary in @rules_nodejs//nodejs:current_node_runtime" >&2
+            exit 1
+        fi
+        cp -L "$$NODE_SRC" "$$STAGE/share/aid/node/bin/node"
+        chmod 0755 "$$STAGE/share/aid/node/bin/node"
+
         cp $(location aid.service) "$$STAGE/share/aid/systemd/aid.service"
         cp $(location config.sample.yaml) "$$STAGE/share/aid/config.sample.yaml"
         cp $(location //tui:pkg_json) "$$STAGE/share/aid/tui/package.json"
+
         for f in $(locations //tui:tui_lib); do
+            case "$$f" in
+                *.test.js|*.test.d.ts|*.test.js.map) continue ;;
+            esac
             rel="$${f#*tui/}"
             mkdir -p "$$STAGE/share/aid/tui/$$(dirname "$$rel")"
-            cp "$$f" "$$STAGE/share/aid/tui/$$rel"
+            cp -L "$$f" "$$STAGE/share/aid/tui/$$rel"
         done
+
+        for f in $(locations //tui:node_modules/ink) $(locations //tui:node_modules/react); do
+            case "$$f" in
+                */bin/*) rel="$${f#*/bin/}" ;;
+                *)
+                    echo "unexpected npm artifact path: $$f" >&2
+                    exit 1
+                    ;;
+            esac
+            if [[ -z "$$rel" || "$$rel" == /* || "$$rel" == ../* || "$$rel" == *"/../"* ]]; then
+                echo "unsafe relative path derived from $$f: $$rel" >&2
+                exit 1
+            fi
+            dest="$$STAGE/share/aid/$$rel"
+            mkdir -p "$$(dirname "$$dest")"
+            if [[ -L "$$f" ]]; then
+                target="$$(readlink "$$f")"
+                if [[ "$$target" == /* ]]; then
+                    echo "absolute symlink not allowed in package: $$f -> $$target" >&2
+                    exit 1
+                fi
+                if [[ ! -L "$$dest" && ! -e "$$dest" ]]; then
+                    cp -P "$$f" "$$dest"
+                fi
+            elif [[ ! -e "$$dest" ]]; then
+                cp -RL "$$f" "$$dest"
+                chmod -R u+w "$$dest"
+            fi
+        done
+
         for f in $(locations //evals:cassettes); do
             cp "$$f" "$$STAGE/share/aid/evals/cassettes/"
         done
         for f in $(locations //evals:suites); do
             cp "$$f" "$$STAGE/share/aid/evals/suites/"
         done
+
         tar -czf $@ -C "$$STAGE" .
     """,
     visibility = ["//visibility:public"],
@@ -50,4 +109,13 @@ sh_test(
     name = "package_test",
     srcs = ["package_test.sh"],
     data = [":package"],
+)
+
+sh_test(
+    name = "install_test",
+    srcs = ["install_test.sh"],
+    data = [
+        ":package",
+        "//:install.sh",
+    ],
 )
