@@ -1,22 +1,72 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-AIDD_BIN="${AID_DAEMON_BIN:-${SCRIPT_DIR}/aidd}"
-TUI_BIN="${AID_TUI_BIN:-${SCRIPT_DIR}/aid_tui}"
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+BIN_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+INSTALL_ROOT="$(cd -P "${BIN_DIR}/.." && pwd)"
+
+AIDD_BIN="${AID_DAEMON_BIN:-${BIN_DIR}/aidd}"
+TUI_ENTRY="${AID_TUI_ENTRY:-${INSTALL_ROOT}/share/aid/tui/dist/index.js}"
+NODE_BIN="${AID_NODE_BIN:-}"
+if [[ -z "$NODE_BIN" ]]; then
+  if [[ -x "${INSTALL_ROOT}/share/aid/node/bin/node" ]]; then
+    NODE_BIN="${INSTALL_ROOT}/share/aid/node/bin/node"
+  else
+    NODE_BIN="$(command -v node || true)"
+  fi
+fi
+
+print_usage() {
+  cat <<'EOF'
+usage: aid [command|flags]
+
+TUI commands:
+  aid [flags]        Launch interactive terminal UI (auto-spawns aidd)
+  aid chat [flags]   Launch interactive terminal UI
+  aid inspect        Open Proxy inspector page
+  aid eval           Open Evals page
+
+Daemon & CLI commands:
+  aid serve [flags]  Run aidd daemon
+  aid status         Check daemon health
+  aid doctor         Inspect environment and SQLite status
+  aid run [flags]    Run headless one-shot agent prompt
+  aid version        Print version
+EOF
+}
 
 cmd="${1:-}"
 case "$cmd" in
   serve|doctor|status|version|run|eval|proxy|daemon)
     exec "$AIDD_BIN" "$@"
     ;;
-  ""|chat|inspect|ui)
+  -h|--help|help)
+    print_usage
+    exit 0
+    ;;
+  ""|chat|ui|inspect|-*)
+    if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
+      echo "aid: Node.js runtime not found (expected ${INSTALL_ROOT}/share/aid/node/bin/node)" >&2
+      exit 1
+    fi
+    if [[ ! -f "$TUI_ENTRY" ]]; then
+      echo "aid: TUI entrypoint not found at ${TUI_ENTRY}" >&2
+      exit 1
+    fi
+    if [[ "$cmd" == "chat" || "$cmd" == "ui" ]]; then
+      shift
+    fi
     export AID_DAEMON_BIN="$AIDD_BIN"
-    exec "$TUI_BIN" "$@"
+    exec "$NODE_BIN" "$TUI_ENTRY" "$@"
     ;;
   *)
     echo "aid: unknown command '$cmd'" >&2
-    echo "usage: aid [chat|inspect|ui|serve|status|doctor|version]" >&2
+    print_usage >&2
     exit 2
     ;;
 esac

@@ -69,7 +69,7 @@ const nowNs = nowMs * 1_000_000;
 
 const sampleHealth: HealthResponse = {
   status: "ok",
-  version: "0.1.0",
+  version: "0.1.1",
   pid: 4242,
   uptime_ms: 120,
   db_schema_version: 1,

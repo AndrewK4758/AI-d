@@ -24,7 +24,7 @@ import (
 	"github.com/ak/aid/backend/internal/store"
 )
 
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 type ServerConfig struct {
 	ProxyListen   string
