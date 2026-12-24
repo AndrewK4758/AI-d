@@ -15,10 +15,19 @@ import (
 	"github.com/ak/aid/backend/internal/runtime/tools"
 	"github.com/ak/aid/backend/internal/store/sqlite"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/mcptoolset"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
+
+type stubToolCtx struct {
+	agent.Context
+}
+
+func (stubToolCtx) ToolConfirmation() *toolconfirmation.ToolConfirmation { return nil }
 
 func TestResolveWorkspacePathConfinement(t *testing.T) {
 	ws := t.TempDir()
@@ -171,5 +180,145 @@ func TestBuildMCPToolsetsResilientAndProbeHTTP(t *testing.T) {
 	}
 	if _, err := tools.JetBrainsMCPServerConfig("unknown_ide", "", "", ""); err == nil {
 		t.Fatalf("expected error for unknown IDE slug")
+	}
+}
+
+func TestResolveAllowedPathAndMultiRootTools(t *testing.T) {
+	ws := t.TempDir()
+	rwDir := t.TempDir()
+	roDir := t.TempDir()
+	unlisted := t.TempDir()
+
+	// Nested roots inside rwDir (ro sub) and inside roDir (rw sub).
+	roSub := filepath.Join(rwDir, "readonly-sub")
+	rwSub := filepath.Join(roDir, "writable-sub")
+	if err := os.MkdirAll(roSub, 0o755); err != nil {
+		t.Fatalf("mkdir roSub: %v", err)
+	}
+	if err := os.MkdirAll(rwSub, 0o755); err != nil {
+		t.Fatalf("mkdir rwSub: %v", err)
+	}
+
+	wsFile := filepath.Join(ws, "ws.txt")
+	rwFile := filepath.Join(rwDir, "extra.txt")
+	roFile := filepath.Join(roDir, "doc.txt")
+	unlistedFile := filepath.Join(unlisted, "nope.txt")
+	_ = os.WriteFile(wsFile, []byte("NEEDLE ws"), 0o644)
+	_ = os.WriteFile(rwFile, []byte("NEEDLE rw"), 0o644)
+	_ = os.WriteFile(roFile, []byte("NEEDLE ro"), 0o644)
+	_ = os.WriteFile(unlistedFile, []byte("NEEDLE unlisted"), 0o644)
+
+	extra := []tools.ContextDir{
+		{Path: rwDir, ReadOnly: false},
+		{Path: roDir, ReadOnly: true},
+		{Path: roSub, ReadOnly: true},
+		{Path: rwSub, ReadOnly: false},
+	}
+
+	if _, err := tools.ResolveAllowedPath(ws, extra, rwFile, true); err != nil {
+		t.Fatalf("expected RW extra dir writable: %v", err)
+	}
+	if _, err := tools.ResolveAllowedPath(ws, extra, roFile, false); err != nil {
+		t.Fatalf("expected RO extra dir readable: %v", err)
+	}
+	if _, err := tools.ResolveAllowedPath(ws, extra, roFile, true); err == nil {
+		t.Fatalf("expected RO extra dir write rejected")
+	}
+	if _, err := tools.ResolveAllowedPath(ws, extra, unlistedFile, false); err == nil {
+		t.Fatalf("expected unlisted path rejected")
+	}
+	// Nested precedence: longest matching root wins.
+	if _, err := tools.ResolveAllowedPath(ws, extra, filepath.Join(roSub, "x.txt"), true); err == nil {
+		t.Fatalf("expected RO subdir inside RW extra dir to reject writes")
+	}
+	if _, err := tools.ResolveAllowedPath(ws, extra, filepath.Join(rwSub, "x.txt"), true); err != nil {
+		t.Fatalf("expected RW subdir inside RO extra dir to allow writes: %v", err)
+	}
+	// Symlink escape from extra dir pointing outside must fail.
+	escLink := filepath.Join(rwDir, "escape")
+	if err := os.Symlink(unlistedFile, escLink); err == nil {
+		if _, err := tools.ResolveAllowedPath(ws, extra, escLink, false); err == nil {
+			t.Fatalf("expected symlink escape from extra dir rejected")
+		}
+	}
+
+	// Verify fs_glob and fs_search cover primary workspace + extra context dirs (and honor optional path scope).
+	pack, err := tools.BuildWorkspaceTools(tools.PackOptions{
+		WorkspaceRoot: ws,
+		ContextDirs: []tools.ContextDir{
+			{Path: rwDir, ReadOnly: false},
+			{Path: roDir, ReadOnly: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildWorkspaceTools: %v", err)
+	}
+	findTool := func(name string) tool.Tool {
+		for _, tl := range pack {
+			if tl.Name() == name {
+				return tl
+			}
+		}
+		t.Fatalf("tool %q not found", name)
+		return nil
+	}
+	type runnableTool interface {
+		Run(ctx agent.Context, args any) (map[string]any, error)
+	}
+	globTool := findTool("fs_glob").(runnableTool)
+	globAll, err := globTool.Run(stubToolCtx{}, map[string]any{"pattern": "*.txt"})
+	if err != nil {
+		t.Fatalf("fs_glob all: %v", err)
+	}
+	globMatches, _ := globAll["matches"].([]any)
+	var sawWS, sawRW, sawRO bool
+	for _, m := range globMatches {
+		s, _ := m.(string)
+		switch {
+		case s == "ws.txt":
+			sawWS = true
+		case strings.Contains(s, "extra.txt"):
+			sawRW = true
+		case strings.Contains(s, "doc.txt"):
+			sawRO = true
+		}
+	}
+	if !sawWS || !sawRW || !sawRO {
+		t.Fatalf("fs_glob missing roots: ws=%v rw=%v ro=%v matches=%v", sawWS, sawRW, sawRO, globMatches)
+	}
+	// Optional path scope restricts fs_glob to roDir.
+	globScoped, err := globTool.Run(stubToolCtx{}, map[string]any{"pattern": "*.txt", "path": roDir})
+	if err != nil {
+		t.Fatalf("fs_glob scoped: %v", err)
+	}
+	scopedMatches, _ := globScoped["matches"].([]any)
+	if len(scopedMatches) != 1 || !strings.Contains(scopedMatches[0].(string), "doc.txt") {
+		t.Fatalf("fs_glob scoped unexpected matches: %v", scopedMatches)
+	}
+
+	searchTool := findTool("fs_search").(runnableTool)
+	searchAll, err := searchTool.Run(stubToolCtx{}, map[string]any{"query": "NEEDLE"})
+	if err != nil {
+		t.Fatalf("fs_search all: %v", err)
+	}
+	searchMatches, _ := searchAll["matches"].([]any)
+	var sWS, sRW, sRO bool
+	for _, m := range searchMatches {
+		s, _ := m.(string)
+		switch {
+		case strings.Contains(s, "ws.txt"):
+			sWS = true
+		case strings.Contains(s, "extra.txt"):
+			sRW = true
+		case strings.Contains(s, "doc.txt"):
+			sRO = true
+		}
+	}
+	if !sWS || !sRW || !sRO {
+		t.Fatalf("fs_search missing roots: ws=%v rw=%v ro=%v matches=%v", sWS, sRW, sRO, searchMatches)
+	}
+	// Scoped search rejects unlisted directory outside workspace and extra dirs.
+	if _, err := searchTool.Run(stubToolCtx{}, map[string]any{"query": "NEEDLE", "path": unlisted}); err == nil {
+		t.Fatalf("expected fs_search scoped to unlisted dir rejected")
 	}
 }

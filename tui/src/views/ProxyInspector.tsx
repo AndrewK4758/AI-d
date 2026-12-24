@@ -3,11 +3,19 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ProxyTrace, ProxyTraceDetail } from "../client/uds-client.js";
 import { layoutColumns, type ColumnDef } from "./columns.js";
 import { filterAndRank } from "./listFilter.js";
-import { isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
+import { drainMouseEvents, isMouseSequence, stripMouseSequences, type TaggedMouseEvent } from "./mouse.js";
 import { formatJsonPreview } from "./textFormat.js";
 import { deriveAppSchemes, iconGlyph, useIcons, useTheme } from "./theme.js";
 import { formatAge } from "./times.js";
-import { LoadStateBox, PaintedInput, ScrollRail } from "./ui.js";
+import {
+  IDLE_SCROLLBAR_DRAG,
+  LoadStateBox,
+  PaintedInput,
+  ScrollRail,
+  handleScrollbarMouseEvent,
+  scrollTopToSelectedIndex,
+  type ScrollbarDragState,
+} from "./ui.js";
 
 export interface ProxyInspectorProps {
   proxyListen: string;
@@ -17,6 +25,7 @@ export interface ProxyInspectorProps {
   innerWidth?: number;
   viewportRows?: number;
   bodyTopRow?: number;
+  railCol?: number;
   mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   onFilterFocusChange?: (filtering: boolean) => void;
@@ -43,6 +52,7 @@ export function ProxyInspector({
   innerWidth = 92,
   viewportRows = 20,
   bodyTopRow = 3,
+  railCol = innerWidth,
   mouseEvent = null,
   isActive,
   onFilterFocusChange,
@@ -60,7 +70,9 @@ export function ProxyInspector({
   const [filterQuery, setFilterQuery] = useState("");
   const [filterCursor, setFilterCursor] = useState(0);
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const lastMouseSeqRef = useRef(-1);
+  const lastMouseSeqRef = useRef(mouseEvent?.seq ?? -1);
+  const scrollbarDragRef = useRef<ScrollbarDragState>(IDLE_SCROLLBAR_DRAG);
+  const [draggingScrollbar, setDraggingScrollbar] = useState(false);
 
   useEffect(() => {
     onFilterFocusChange?.(filterOpen && filterFocused);
@@ -102,21 +114,70 @@ export function ProxyInspector({
   const tableDataStartRow = bodyTopRow + 1 + (filterOpen ? 2 : 0) + 3;
 
   useEffect(() => {
-    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
-    lastMouseSeqRef.current = mouseEvent.seq;
-    const ev = mouseEvent.event;
-    if (ev.kind === "wheel_up" && visibleTraces.length > 0) {
-      setSelectedIdx((i) => Math.max(0, i - 1));
-    } else if (ev.kind === "wheel_down" && visibleTraces.length > 0) {
-      setSelectedIdx((i) => Math.min(visibleTraces.length - 1, i + 1));
-    } else if (ev.kind === "press" && ev.button === "left") {
-      const idx = scrollTop + (ev.row - tableDataStartRow);
-      if (idx >= scrollTop && idx < scrollTop + page.length && visibleTraces[idx]) {
-        setSelectedIdx(idx);
-        setFilterFocused(false);
+    if (!isActive) {
+      if (mouseEvent && mouseEvent.seq > lastMouseSeqRef.current) {
+        lastMouseSeqRef.current = mouseEvent.seq;
+      }
+      if (scrollbarDragRef.current.active) {
+        scrollbarDragRef.current = IDLE_SCROLLBAR_DRAG;
+        setDraggingScrollbar(false);
+      }
+      return;
+    }
+    const events = drainMouseEvents(mouseEvent, lastMouseSeqRef);
+    if (events.length === 0) return;
+
+    let curIdx = clampedIdx;
+    let curScrollTop = scrollTop;
+    let nextIdxToApply: number | null = null;
+    let clearFilterFocus = false;
+
+    for (const ev of events) {
+      const sb = handleScrollbarMouseEvent(ev, scrollbarDragRef.current, {
+        railCol,
+        railTopRow: tableDataStartRow,
+        totalRows: visibleTraces.length,
+        viewportRows: maxRows,
+        scrollTop: curScrollTop,
+      });
+      if (sb.nextDrag.active !== scrollbarDragRef.current.active) {
+        setDraggingScrollbar(sb.nextDrag.active);
+      }
+      scrollbarDragRef.current = sb.nextDrag;
+      if (sb.handled) {
+        if (sb.nextScrollTop !== undefined) {
+          curScrollTop = sb.nextScrollTop;
+          curIdx = scrollTopToSelectedIndex(curScrollTop, visibleTraces.length, maxRows);
+          nextIdxToApply = curIdx;
+          clearFilterFocus = true;
+        }
+        continue;
+      }
+      if (ev.kind === "wheel_up" && visibleTraces.length > 0) {
+        curIdx = Math.max(0, curIdx - 1);
+        curScrollTop = Math.max(0, Math.min(visibleTraces.length - maxRows, curIdx - Math.floor(maxRows / 2)));
+        nextIdxToApply = curIdx;
+      } else if (ev.kind === "wheel_down" && visibleTraces.length > 0) {
+        curIdx = Math.min(visibleTraces.length - 1, curIdx + 1);
+        curScrollTop = Math.max(0, Math.min(visibleTraces.length - maxRows, curIdx - Math.floor(maxRows / 2)));
+        nextIdxToApply = curIdx;
+      } else if (ev.kind === "press" && ev.button === "left") {
+        const idx = curScrollTop + (ev.row - tableDataStartRow);
+        if (idx >= curScrollTop && idx < curScrollTop + maxRows && visibleTraces[idx]) {
+          curIdx = idx;
+          nextIdxToApply = idx;
+          clearFilterFocus = true;
+        }
       }
     }
-  }, [isActive, mouseEvent, visibleTraces, scrollTop, tableDataStartRow, page.length]);
+
+    if (nextIdxToApply !== null) {
+      setSelectedIdx(nextIdxToApply);
+    }
+    if (clearFilterFocus) {
+      setFilterFocused(false);
+    }
+  }, [isActive, mouseEvent, visibleTraces, clampedIdx, scrollTop, tableDataStartRow, maxRows, railCol]);
 
   const nowMs = Date.now();
   const columns: ColumnDef<ProxyTrace>[] = useMemo(
@@ -319,7 +380,14 @@ export function ProxyInspector({
                   );
                 })}
               </Box>
-              <ScrollRail totalRows={visibleTraces.length} viewportRows={maxRows} scrollTop={scrollTop} />
+              <Box marginTop={2} flexShrink={0}>
+                <ScrollRail
+                  totalRows={visibleTraces.length}
+                  viewportRows={maxRows}
+                  scrollTop={scrollTop}
+                  dragging={draggingScrollbar}
+                />
+              </Box>
             </Box>
           )}
         </LoadStateBox>

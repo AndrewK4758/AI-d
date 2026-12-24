@@ -40,13 +40,19 @@ func NewHTTPClient(baseURL string) *Client {
 	}
 }
 
+type ContextDir struct {
+	Path string `json:"path"`
+	Mode string `json:"mode,omitempty"`
+}
+
 type StartRunRequest struct {
-	SessionID     string `json:"session_id,omitempty"`
-	AgentName     string `json:"agent_name,omitempty"`
-	Prompt        string `json:"prompt"`
-	WorkspaceRoot string `json:"workspace_root,omitempty"`
-	Model         string `json:"model,omitempty"`
-	PolicyProfile string `json:"policy_profile,omitempty"`
+	SessionID     string       `json:"session_id,omitempty"`
+	AgentName     string       `json:"agent_name,omitempty"`
+	Prompt        string       `json:"prompt"`
+	WorkspaceRoot string       `json:"workspace_root,omitempty"`
+	ContextDirs   []ContextDir `json:"context_dirs,omitempty"`
+	Model         string       `json:"model,omitempty"`
+	PolicyProfile string       `json:"policy_profile,omitempty"`
 }
 
 type RunSummary struct {

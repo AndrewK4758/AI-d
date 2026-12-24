@@ -12,14 +12,26 @@ import { normalizePastedText, readClipboard } from "./clipboard.js";
 import { usePasteListener } from "./keys.js";
 import { KittyImage } from "./KittyImage.js";
 import { filterAndRank } from "./listFilter.js";
-import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
+import { drainMouseEvents, isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import { wrapText } from "./textFormat.js";
 import { Divider, iconGlyph, truncateText, useIcons, useTheme, type IconKind } from "./theme.js";
 import { formatAge, formatLocalAt, formatRunning } from "./times.js";
-import { AppButton, InlineSpinner, LoadStateBox, PaintedInput, ScrollRail } from "./ui.js";
+import {
+  AppButton,
+  IDLE_SCROLLBAR_DRAG,
+  InlineSpinner,
+  LoadStateBox,
+  PaintedInput,
+  ScrollRail,
+  handleScrollbarMouseEvent,
+  scrollTopToSelectedIndex,
+  type ScrollbarDragState,
+} from "./ui.js";
 
 export interface InstancesHomeProps {
   sessions: Session[];
+  defaultWorkspace?: string;
+  defaultContextDirCount?: number;
   graphicsEnabled?: boolean;
   loading?: boolean;
   reloading?: boolean;
@@ -27,11 +39,14 @@ export interface InstancesHomeProps {
   innerWidth: number;
   viewportRows: number;
   bodyTopRow?: number;
+  railCol?: number;
   mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   onFilterFocusChange?: (filtering: boolean) => void;
   onOpenSession: (sessionId: string) => void;
   onNewInstance: () => void;
+  onOpenWorkspace?: () => void;
+  onEditSessionWorkspace?: (session: Session) => void;
   onForkSession: (sessionId: string) => void;
   onStopSession: (session: Session) => void;
   onRenameSession?: (session: Session) => void;
@@ -123,6 +138,8 @@ function parseSearchQuery(raw: string): {
 
 export function InstancesHome({
   sessions,
+  defaultWorkspace = "",
+  defaultContextDirCount = 0,
   graphicsEnabled = false,
   loading = false,
   reloading = false,
@@ -130,11 +147,14 @@ export function InstancesHome({
   innerWidth,
   viewportRows,
   bodyTopRow = 3,
+  railCol = innerWidth,
   mouseEvent = null,
   isActive,
   onFilterFocusChange,
   onOpenSession,
   onNewInstance,
+  onOpenWorkspace,
+  onEditSessionWorkspace,
   onForkSession,
   onStopSession,
   onRenameSession,
@@ -156,7 +176,9 @@ export function InstancesHome({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const lastMouseSeqRef = useRef(-1);
+  const lastMouseSeqRef = useRef(mouseEvent?.seq ?? -1);
+  const scrollbarDragRef = useRef<ScrollbarDragState>(IDLE_SCROLLBAR_DRAG);
+  const [draggingScrollbar, setDraggingScrollbar] = useState(false);
   const lastClickRef = useRef<{ id: string; at: number } | null>(null);
 
   const hasLiveClock = useMemo(
@@ -238,7 +260,7 @@ export function InstancesHome({
 
   const showHero = innerWidth >= 58;
   const heroOverhead = showHero ? 4 : 3;
-  const digestOverhead = digestOpen && selected ? 6 : 0;
+  const digestOverhead = digestOpen && selected ? 6 + ((selected.context_dirs?.length ?? 0) > 0 ? 1 : 0) : 0;
   const listRows = Math.max(3, viewportRows - heroOverhead - (filterOpen ? 2 : 0) - digestOverhead - 3);
   const scrollTop = Math.max(0, Math.min(visibleSessions.length - listRows, clampedIdx - Math.floor(listRows / 2)));
   const pageItems = visibleSessions.slice(scrollTop, scrollTop + listRows);
@@ -306,40 +328,89 @@ export function InstancesHome({
   );
   const brandImageId = th.id === "ollie" ? 42 : 41;
 
-  // Handle mouse wheel and row click/double-click.
+  // Handle mouse scrollbar click/drag, wheel, and row click/double-click.
   useEffect(() => {
-    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
-    lastMouseSeqRef.current = mouseEvent.seq;
-    const ev = mouseEvent.event;
-    if (ev.kind === "wheel_up" && visibleSessions.length > 0) {
-      const next = Math.max(0, clampedIdx - 1);
-      setSelectedIdx(next);
-      setSelectedId(visibleSessions[next]?.session_id ?? null);
+    if (!isActive) {
+      if (mouseEvent && mouseEvent.seq > lastMouseSeqRef.current) {
+        lastMouseSeqRef.current = mouseEvent.seq;
+      }
+      if (scrollbarDragRef.current.active) {
+        scrollbarDragRef.current = IDLE_SCROLLBAR_DRAG;
+        setDraggingScrollbar(false);
+      }
       return;
     }
-    if (ev.kind === "wheel_down" && visibleSessions.length > 0) {
-      const next = Math.min(visibleSessions.length - 1, clampedIdx + 1);
-      setSelectedIdx(next);
-      setSelectedId(visibleSessions[next]?.session_id ?? null);
-      return;
-    }
-    if (ev.kind === "press" && ev.button === "left") {
-      const idx = scrollTop + (ev.row - tableDataStartRow);
-      if (idx >= scrollTop && idx < scrollTop + pageItems.length && visibleSessions[idx]) {
-        const hit = visibleSessions[idx]!;
-        setSelectedIdx(idx);
-        setSelectedId(hit.session_id);
-        setFilterFocused(false);
-        const now = Date.now();
-        if (lastClickRef.current && lastClickRef.current.id === hit.session_id && now - lastClickRef.current.at <= 400) {
-          lastClickRef.current = null;
-          onOpenSession(hit.session_id);
-        } else {
-          lastClickRef.current = { id: hit.session_id, at: now };
+    const events = drainMouseEvents(mouseEvent, lastMouseSeqRef);
+    if (events.length === 0) return;
+
+    let curIdx = clampedIdx;
+    let curScrollTop = scrollTop;
+    let nextIdxToApply: number | null = null;
+    let clearFilterFocus = false;
+    let openId: string | null = null;
+
+    for (const ev of events) {
+      const sb = handleScrollbarMouseEvent(ev, scrollbarDragRef.current, {
+        railCol,
+        railTopRow: tableDataStartRow,
+        totalRows: visibleSessions.length,
+        viewportRows: listRows,
+        scrollTop: curScrollTop,
+      });
+      if (sb.nextDrag.active !== scrollbarDragRef.current.active) {
+        setDraggingScrollbar(sb.nextDrag.active);
+      }
+      scrollbarDragRef.current = sb.nextDrag;
+      if (sb.handled) {
+        if (sb.nextScrollTop !== undefined) {
+          curScrollTop = sb.nextScrollTop;
+          curIdx = scrollTopToSelectedIndex(curScrollTop, visibleSessions.length, listRows);
+          nextIdxToApply = curIdx;
+          clearFilterFocus = true;
+        }
+        continue;
+      }
+      if (ev.kind === "wheel_up" && visibleSessions.length > 0) {
+        curIdx = Math.max(0, curIdx - 1);
+        curScrollTop = Math.max(0, Math.min(visibleSessions.length - listRows, curIdx - Math.floor(listRows / 2)));
+        nextIdxToApply = curIdx;
+        continue;
+      }
+      if (ev.kind === "wheel_down" && visibleSessions.length > 0) {
+        curIdx = Math.min(visibleSessions.length - 1, curIdx + 1);
+        curScrollTop = Math.max(0, Math.min(visibleSessions.length - listRows, curIdx - Math.floor(listRows / 2)));
+        nextIdxToApply = curIdx;
+        continue;
+      }
+      if (ev.kind === "press" && ev.button === "left") {
+        const idx = curScrollTop + (ev.row - tableDataStartRow);
+        if (idx >= curScrollTop && idx < curScrollTop + listRows && visibleSessions[idx]) {
+          const hit = visibleSessions[idx]!;
+          curIdx = idx;
+          nextIdxToApply = idx;
+          clearFilterFocus = true;
+          const now = Date.now();
+          if (lastClickRef.current && lastClickRef.current.id === hit.session_id && now - lastClickRef.current.at <= 400) {
+            lastClickRef.current = null;
+            openId = hit.session_id;
+          } else {
+            lastClickRef.current = { id: hit.session_id, at: now };
+          }
         }
       }
     }
-  }, [isActive, mouseEvent, visibleSessions, clampedIdx, scrollTop, tableDataStartRow, pageItems.length, onOpenSession]);
+
+    if (nextIdxToApply !== null) {
+      setSelectedIdx(nextIdxToApply);
+      setSelectedId(visibleSessions[nextIdxToApply]?.session_id ?? null);
+    }
+    if (clearFilterFocus) {
+      setFilterFocused(false);
+    }
+    if (openId) {
+      onOpenSession(openId);
+    }
+  }, [isActive, mouseEvent, visibleSessions, clampedIdx, scrollTop, tableDataStartRow, listRows, railCol, onOpenSession]);
 
   const runningCount = sessions.filter((s) => s.status === "running").length;
   const approvalCount = sessions.filter((s) => s.status === "waiting_approval").length;
@@ -506,6 +577,10 @@ export function InstancesHome({
       }
       if (input === "n" || input === "N") {
         onNewInstance();
+      } else if (input === "w" && onOpenWorkspace) {
+        onOpenWorkspace();
+      } else if (input === "W" && selected && onEditSessionWorkspace) {
+        onEditSessionWorkspace(selected);
       } else if (input === "p" && selected) {
         setPinnedIds((prev) => {
           const next = new Set(prev);
@@ -584,6 +659,14 @@ export function InstancesHome({
               </Text>
               {reloading ? <InlineSpinner label="Refreshing…" color={th.readOnly} /> : null}
             </Box>
+            {defaultWorkspace ? (
+              <Text color={th.muted}>
+                {truncateText(
+                  `Workspace: ${shortenHome(defaultWorkspace)}${defaultContextDirCount > 0 ? ` (+${defaultContextDirCount} dir${defaultContextDirCount === 1 ? "" : "s"})` : ""}`,
+                  Math.max(18, innerWidth - BRAND_COLS - 4),
+                )}
+              </Text>
+            ) : null}
           </Box>
         </Box>
       ) : (
@@ -594,6 +677,14 @@ export function InstancesHome({
             {approvalCount > 0 ? ` · ${approvalCount} need you` : ""}
             {` · ${sessions.length} total`}
           </Text>
+          {defaultWorkspace ? (
+            <Text color={th.muted}>
+              {truncateText(
+                `${shortenHome(defaultWorkspace)}${defaultContextDirCount > 0 ? ` (+${defaultContextDirCount} dir${defaultContextDirCount === 1 ? "" : "s"})` : ""}`,
+                Math.max(16, innerWidth - 2),
+              )}
+            </Text>
+          ) : null}
         </Box>
       )}
 
@@ -676,11 +767,14 @@ export function InstancesHome({
                   );
                 })}
               </Box>
-              <ScrollRail
-                totalRows={visibleSessions.length}
-                viewportRows={listRows}
-                scrollTop={scrollTop}
-              />
+              <Box marginTop={2} flexShrink={0}>
+                <ScrollRail
+                  totalRows={visibleSessions.length}
+                  viewportRows={listRows}
+                  scrollTop={scrollTop}
+                  dragging={draggingScrollbar}
+                />
+              </Box>
             </Box>
           )}
         </LoadStateBox>
@@ -716,6 +810,14 @@ export function InstancesHome({
               {truncateText(shortenHome(selected.workspace_root), Math.max(14, innerWidth - 16))}
             </Text>
           </Text>
+          {(selected.context_dirs?.length ?? 0) > 0 ? (
+            <Text>
+              <Text color={th.readOnly}>Context   </Text>
+              <Text color={th.info}>
+                {`${selected.context_dirs!.length} extra dir${selected.context_dirs!.length === 1 ? "" : "s"}`}
+              </Text>
+            </Text>
+          ) : null}
           {selected.last_prompt ? (
             <Box flexDirection="row">
               <Box width={10} flexShrink={0}>

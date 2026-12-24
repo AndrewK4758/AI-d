@@ -154,6 +154,24 @@ func (e ConnectJetBrainsRequestToolPolicy) Valid() bool {
 	}
 }
 
+// Defines values for ContextDirMode.
+const (
+	Ro ContextDirMode = "ro"
+	Rw ContextDirMode = "rw"
+)
+
+// Valid indicates whether the value is a known member of the ContextDirMode enum.
+func (e ContextDirMode) Valid() bool {
+	switch e {
+	case Ro:
+		return true
+	case Rw:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GuardrailsSettingsSecretMode.
 const (
 	GuardrailsSettingsSecretModeBlock  GuardrailsSettingsSecretMode = "block"
@@ -733,13 +751,23 @@ type ConnectJetBrainsResponse struct {
 	Server MCPServerSpec  `json:"server"`
 }
 
+// ContextDir defines model for ContextDir.
+type ContextDir struct {
+	Mode *ContextDirMode `json:"mode,omitempty"`
+	Path string          `json:"path"`
+}
+
+// ContextDirMode defines model for ContextDir.Mode.
+type ContextDirMode string
+
 // CreateSessionRequest defines model for CreateSessionRequest.
 type CreateSessionRequest struct {
-	AgentName     string  `json:"agent_name"`
-	ParentId      *string `json:"parent_id,omitempty"`
-	PolicyProfile *string `json:"policy_profile,omitempty"`
-	Title         *string `json:"title,omitempty"`
-	WorkspaceRoot string  `json:"workspace_root"`
+	AgentName     string        `json:"agent_name"`
+	ContextDirs   *[]ContextDir `json:"context_dirs,omitempty"`
+	ParentId      *string       `json:"parent_id,omitempty"`
+	PolicyProfile *string       `json:"policy_profile,omitempty"`
+	Title         *string       `json:"title,omitempty"`
+	WorkspaceRoot string        `json:"workspace_root"`
 }
 
 // DeleteMCPServerResponse defines model for DeleteMCPServerResponse.
@@ -1071,6 +1099,7 @@ type RunSummaryStatus string
 type SandboxSettings struct {
 	AllowNetwork bool                `json:"allow_network"`
 	BwrapPath    string              `json:"bwrap_path"`
+	ExtraDirs    *[]ContextDir       `json:"extra_dirs,omitempty"`
 	Mode         SandboxSettingsMode `json:"mode"`
 }
 
@@ -1088,6 +1117,7 @@ type Session struct {
 	ActiveRunId       *string        `json:"active_run_id,omitempty"`
 	ActiveStartedAtNs *int64         `json:"active_started_at_ns,omitempty"`
 	AgentName         string         `json:"agent_name"`
+	ContextDirs       *[]ContextDir  `json:"context_dirs,omitempty"`
 	ContextTokens     *int64         `json:"context_tokens,omitempty"`
 	ContextWindow     *int64         `json:"context_window,omitempty"`
 	CreatedAtNs       int64          `json:"created_at_ns"`
@@ -1146,6 +1176,7 @@ type SessionTurnRole string
 // StartRunRequest defines model for StartRunRequest.
 type StartRunRequest struct {
 	AgentName     *string             `json:"agent_name,omitempty"`
+	ContextDirs   *[]ContextDir       `json:"context_dirs,omitempty"`
 	Generation    *GenerationSettings `json:"generation,omitempty"`
 	Model         *string             `json:"model,omitempty"`
 	PolicyProfile *string             `json:"policy_profile,omitempty"`
@@ -1209,8 +1240,10 @@ type UpdateConfigRequest struct {
 
 // UpdateSessionRequest defines model for UpdateSessionRequest.
 type UpdateSessionRequest struct {
-	AutoGenerate *bool   `json:"auto_generate,omitempty"`
-	Title        *string `json:"title,omitempty"`
+	AutoGenerate  *bool         `json:"auto_generate,omitempty"`
+	ContextDirs   *[]ContextDir `json:"context_dirs,omitempty"`
+	Title         *string       `json:"title,omitempty"`
+	WorkspaceRoot *string       `json:"workspace_root,omitempty"`
 }
 
 // ListApprovalAuditParams defines parameters for ListApprovalAudit.

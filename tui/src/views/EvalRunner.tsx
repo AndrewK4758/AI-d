@@ -2,10 +2,17 @@ import { Box, Text, useInput } from "ink";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { EvalModelSummary, EvalRunDetail, EvalRunSummary } from "../client/uds-client.js";
 import { layoutColumns, type ColumnDef } from "./columns.js";
-import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
+import { drainMouseEvents, isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import { wrapText } from "./textFormat.js";
 import { iconGlyph, progressBar, useIcons, useTheme } from "./theme.js";
-import { LoadStateBox, ScrollRail } from "./ui.js";
+import {
+  IDLE_SCROLLBAR_DRAG,
+  LoadStateBox,
+  ScrollRail,
+  handleScrollbarMouseEvent,
+  scrollTopToSelectedIndex,
+  type ScrollbarDragState,
+} from "./ui.js";
 
 export interface EvalRunnerProps {
   runs: EvalRunSummary[];
@@ -13,6 +20,7 @@ export interface EvalRunnerProps {
   innerWidth?: number;
   viewportRows?: number;
   bodyTopRow?: number;
+  railCol?: number;
   mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   onRunEval?: (suiteName: string, mode: "replay" | "live") => void;
@@ -27,6 +35,7 @@ export function EvalRunner({
   innerWidth = 92,
   viewportRows = 20,
   bodyTopRow = 3,
+  railCol = innerWidth,
   mouseEvent = null,
   isActive,
   onRunEval,
@@ -39,7 +48,9 @@ export function EvalRunner({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [showDiffs, setShowDiffs] = useState(false);
   const [failingOnly, setFailingOnly] = useState(false);
-  const lastMouseSeqRef = useRef(-1);
+  const lastMouseSeqRef = useRef(mouseEvent?.seq ?? -1);
+  const scrollbarDragRef = useRef<ScrollbarDragState>(IDLE_SCROLLBAR_DRAG);
+  const [draggingScrollbar, setDraggingScrollbar] = useState(false);
 
   const summaryRows = activeDetail?.summary_rows ?? runs[0]?.summary_rows ?? [];
   const suiteName = activeDetail?.suite_name ?? runs[0]?.suite_name ?? "tool-repair-v1";
@@ -54,20 +65,64 @@ export function EvalRunner({
   const tableDataStartRow = bodyTopRow + 4;
 
   useEffect(() => {
-    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
-    lastMouseSeqRef.current = mouseEvent.seq;
-    const ev = mouseEvent.event;
-    if (ev.kind === "wheel_up" && visibleRows.length > 0) {
-      setSelectedIdx((i) => Math.max(0, i - 1));
-    } else if (ev.kind === "wheel_down" && visibleRows.length > 0) {
-      setSelectedIdx((i) => Math.min(visibleRows.length - 1, i + 1));
-    } else if (ev.kind === "press" && ev.button === "left") {
-      const idx = scrollTop + (ev.row - tableDataStartRow);
-      if (idx >= scrollTop && idx < scrollTop + page.length && visibleRows[idx]) {
-        setSelectedIdx(idx);
+    if (!isActive) {
+      if (mouseEvent && mouseEvent.seq > lastMouseSeqRef.current) {
+        lastMouseSeqRef.current = mouseEvent.seq;
+      }
+      if (scrollbarDragRef.current.active) {
+        scrollbarDragRef.current = IDLE_SCROLLBAR_DRAG;
+        setDraggingScrollbar(false);
+      }
+      return;
+    }
+    const events = drainMouseEvents(mouseEvent, lastMouseSeqRef);
+    if (events.length === 0) return;
+
+    let curIdx = clampedIdx;
+    let curScrollTop = scrollTop;
+    let nextIdxToApply: number | null = null;
+
+    for (const ev of events) {
+      const sb = handleScrollbarMouseEvent(ev, scrollbarDragRef.current, {
+        railCol,
+        railTopRow: tableDataStartRow,
+        totalRows: visibleRows.length,
+        viewportRows: maxRows,
+        scrollTop: curScrollTop,
+      });
+      if (sb.nextDrag.active !== scrollbarDragRef.current.active) {
+        setDraggingScrollbar(sb.nextDrag.active);
+      }
+      scrollbarDragRef.current = sb.nextDrag;
+      if (sb.handled) {
+        if (sb.nextScrollTop !== undefined) {
+          curScrollTop = sb.nextScrollTop;
+          curIdx = scrollTopToSelectedIndex(curScrollTop, visibleRows.length, maxRows);
+          nextIdxToApply = curIdx;
+        }
+        continue;
+      }
+      if (ev.kind === "wheel_up" && visibleRows.length > 0) {
+        curIdx = Math.max(0, curIdx - 1);
+        curScrollTop = Math.max(0, Math.min(visibleRows.length - maxRows, curIdx - Math.floor(maxRows / 2)));
+        nextIdxToApply = curIdx;
+      } else if (ev.kind === "wheel_down" && visibleRows.length > 0) {
+        curIdx = Math.min(visibleRows.length - 1, curIdx + 1);
+        curScrollTop = Math.max(0, Math.min(visibleRows.length - maxRows, curIdx - Math.floor(maxRows / 2)));
+        nextIdxToApply = curIdx;
+      } else if (ev.kind === "press" && ev.button === "left") {
+        const idx = curScrollTop + (ev.row - tableDataStartRow);
+        if (idx >= curScrollTop && idx < curScrollTop + maxRows && visibleRows[idx]) {
+          curIdx = idx;
+          nextIdxToApply = idx;
+        }
       }
     }
-  }, [isActive, mouseEvent, visibleRows, scrollTop, tableDataStartRow, page.length]);
+
+    if (nextIdxToApply !== null) {
+      setSelectedIdx(nextIdxToApply);
+    }
+  }, [isActive, mouseEvent, visibleRows, clampedIdx, scrollTop, tableDataStartRow, maxRows, railCol]);
 
   const columns: ColumnDef<EvalModelSummary>[] = useMemo(
     () => [
@@ -177,7 +232,14 @@ export function EvalRunner({
                 );
               })}
             </Box>
-            <ScrollRail totalRows={visibleRows.length} viewportRows={maxRows} scrollTop={scrollTop} />
+            <Box marginTop={2} flexShrink={0}>
+              <ScrollRail
+                totalRows={visibleRows.length}
+                viewportRows={maxRows}
+                scrollTop={scrollTop}
+                dragging={draggingScrollbar}
+              />
+            </Box>
           </Box>
         </LoadStateBox>
       </Box>

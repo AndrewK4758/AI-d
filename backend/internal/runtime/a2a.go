@@ -27,8 +27,11 @@ func (m *Manager) A2AHandler(baseURL, workspaceRoot, modelAlias string) (http.Ha
 		}
 	}
 
+	cfg := m.Config()
+	contextDirs := mergeContextDirs(workspaceRoot, cfg.Sandbox.ExtraDirs, nil)
 	builtInTools, err := tools.BuildWorkspaceTools(tools.PackOptions{
 		WorkspaceRoot:   workspaceRoot,
+		ContextDirs:     contextDirs,
 		Sandbox:         m.sandbox,
 		ArtifactService: m.artifacts,
 		MemoryService:   m.memory,
@@ -40,7 +43,7 @@ func (m *Manager) A2AHandler(baseURL, workspaceRoot, modelAlias string) (http.Ha
 	if err != nil {
 		return nil, nil, err
 	}
-	mcpSets, err := tools.BuildMCPToolsets(m.cfg.MCPServers)
+	mcpSets, err := tools.BuildMCPToolsets(cfg.MCPServers)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -49,7 +52,7 @@ func (m *Manager) A2AHandler(baseURL, workspaceRoot, modelAlias string) (http.Ha
 	ag, err := llmagent.New(llmagent.Config{
 		Name:        defaultAppName,
 		Description: "aid dual-mode AI daemon workspace engineering agent",
-		Instruction: "You are aid, a concise engineering assistant working strictly inside the configured workspace.",
+		Instruction: buildAgentInstruction(workspaceRoot, contextDirs),
 		Model:       m.modelFactory(modelAlias, "a2a"),
 		Tools:       builtInTools,
 		Toolsets:    allToolsets,

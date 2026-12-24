@@ -424,11 +424,42 @@ func cmdDoctor(args []string) error {
 	return enc.Encode(rep)
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func parseContextDirFlag(raw string) (aidclient.ContextDir, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return aidclient.ContextDir{}, errors.New("--add-dir value cannot be empty")
+	}
+	mode := "rw"
+	pathPart := trimmed
+	if strings.HasSuffix(trimmed, ":ro") {
+		mode = "ro"
+		pathPart = strings.TrimSuffix(trimmed, ":ro")
+	} else if strings.HasSuffix(trimmed, ":rw") {
+		mode = "rw"
+		pathPart = strings.TrimSuffix(trimmed, ":rw")
+	}
+	norm, err := config.NormalizeDirPath(pathPart)
+	if err != nil {
+		return aidclient.ContextDir{}, err
+	}
+	return aidclient.ContextDir{Path: norm, Mode: mode}, nil
+}
+
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	socketPath := fs.String("socket", defaultSocketPath(), "Unix domain socket path")
 	model := fs.String("model", "", "Model alias override")
 	workspace := fs.String("workspace", "", "Workspace root (defaults to cwd)")
+	var addDirs stringSliceFlag
+	fs.Var(&addDirs, "add-dir", "Add extra directory to context and bwrap sandbox (<path>[:ro|rw]); repeatable")
 	sessionID := fs.String("session", "", "Existing session ID to continue")
 	jsonOut := fs.Bool("json", false, "Emit JSON result")
 	if err := fs.Parse(args); err != nil {
@@ -442,6 +473,14 @@ func cmdRun(args []string) error {
 	if ws == "" {
 		ws, _ = os.Getwd()
 	}
+	var ctxDirs []aidclient.ContextDir
+	for _, raw := range addDirs {
+		d, err := parseContextDirFlag(raw)
+		if err != nil {
+			return err
+		}
+		ctxDirs = append(ctxDirs, d)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	client := aidclient.NewUnixClient(*socketPath)
@@ -449,6 +488,7 @@ func cmdRun(args []string) error {
 		SessionID:     *sessionID,
 		Prompt:        prompt,
 		WorkspaceRoot: ws,
+		ContextDirs:   ctxDirs,
 		Model:         *model,
 	})
 	if err != nil {

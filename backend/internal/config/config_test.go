@@ -1,7 +1,9 @@
 package config_test
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,6 +160,78 @@ func TestSaveLoadAndMCPValidation(t *testing.T) {
 		{"http missing scheme", "mcp_servers:\n  - name: srv\n    transport: streamable_http\n    url: 127.0.0.1:64342/stream\n"},
 	}
 	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestSandboxExtraDirsValidationAndNormalization(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	cfg, err := config.Parse([]byte(`
+sandbox:
+  mode: strict
+  extra_dirs:
+    - path: "~/notes"
+    - path: "/tmp/shared/"
+      mode: ro
+`))
+	if err != nil {
+		t.Fatalf("Parse valid extra_dirs: %v", err)
+	}
+	if len(cfg.Sandbox.ExtraDirs) != 2 {
+		t.Fatalf("expected 2 extra_dirs, got %+v", cfg.Sandbox.ExtraDirs)
+	}
+	wantNotes := filepath.Join(home, "notes")
+	if cfg.Sandbox.ExtraDirs[0].Path != wantNotes || cfg.Sandbox.ExtraDirs[0].Mode != "rw" {
+		t.Fatalf("extra_dirs[0] = %+v, want path=%q mode=rw", cfg.Sandbox.ExtraDirs[0], wantNotes)
+	}
+	if cfg.Sandbox.ExtraDirs[1].Path != "/tmp/shared" || cfg.Sandbox.ExtraDirs[1].Mode != "ro" {
+		t.Fatalf("extra_dirs[1] = %+v, want path=/tmp/shared mode=ro", cfg.Sandbox.ExtraDirs[1])
+	}
+
+	// Save + Load round-trip
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(reloaded.Sandbox.ExtraDirs) != 2 || reloaded.Sandbox.ExtraDirs[1].Mode != "ro" {
+		t.Fatalf("reloaded extra_dirs mismatch: %+v", reloaded.Sandbox.ExtraDirs)
+	}
+
+	if _, err := config.NormalizeDirPath("/"); err == nil {
+		t.Fatalf("expected '/' rejected by NormalizeDirPath")
+	}
+	if _, err := config.NormalizeDirPath("   "); err == nil {
+		t.Fatalf("expected empty path rejected by NormalizeDirPath")
+	}
+	if got, err := config.NormalizeDirPath("~"); err != nil || got != home {
+		t.Fatalf("NormalizeDirPath('~') = (%q, %v), want (%q, nil)", got, err, home)
+	}
+	if !strings.HasPrefix(cfg.Sandbox.ExtraDirs[0].Path, home) {
+		t.Fatalf("expected home prefix in normalized path")
+	}
+
+	badCases := []struct {
+		name string
+		yaml string
+	}{
+		{"root path", "sandbox:\n  extra_dirs:\n    - path: /\n"},
+		{"empty path", "sandbox:\n  extra_dirs:\n    - path: ''\n"},
+		{"invalid mode", "sandbox:\n  extra_dirs:\n    - path: /tmp/a\n      mode: admin\n"},
+		{"duplicate path", "sandbox:\n  extra_dirs:\n    - path: /tmp/dup\n    - path: /tmp/dup/\n      mode: ro\n"},
+		{"duplicate tilde and abs", "sandbox:\n  extra_dirs:\n    - path: ~/dup\n    - path: " + filepath.Join(home, "dup") + "\n"},
+	}
+	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := config.Parse([]byte(tc.yaml)); err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)

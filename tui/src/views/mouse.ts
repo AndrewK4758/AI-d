@@ -2,7 +2,7 @@ import { useStdin, useStdout } from "ink";
 import { useEffect, useRef } from "react";
 
 export interface MouseEvent {
-  kind: "press" | "release" | "wheel_up" | "wheel_down";
+  kind: "press" | "drag" | "release" | "wheel_up" | "wheel_down";
   button: "left" | "middle" | "right" | "none";
   col: number; // 1-based terminal column
   row: number; // 1-based terminal row
@@ -14,6 +14,27 @@ export interface MouseEvent {
 export interface TaggedMouseEvent {
   seq: number;
   event: MouseEvent;
+  batch?: Array<{ seq: number; event: MouseEvent }>;
+}
+
+/**
+ * Drains unseen mouse events in chronological order so React state batching never
+ * drops press, drag, or release events arriving in the same stdin chunk.
+ */
+export function drainMouseEvents(
+  tagged: TaggedMouseEvent | null,
+  lastSeqRef: { current: number },
+): MouseEvent[] {
+  if (!tagged || tagged.seq <= lastSeqRef.current) return [];
+  const items = tagged.batch?.length ? tagged.batch : [{ seq: tagged.seq, event: tagged.event }];
+  const out: MouseEvent[] = [];
+  for (const item of items) {
+    if (item.seq > lastSeqRef.current) {
+      out.push(item.event);
+    }
+  }
+  lastSeqRef.current = tagged.seq;
+  return out;
 }
 
 const WHOLE_MOUSE_RE = /^(?:\x1b?\[<\d+;\d+;\d+[Mm])+$/;
@@ -52,6 +73,7 @@ export function parseMouseEvents(chunk: string): MouseEvent[] {
 
     if ((rawBtn & 64) !== 0) {
       const wheelDir = rawBtn & 3;
+      if (wheelDir !== 0 && wheelDir !== 1) continue;
       out.push({
         kind: wheelDir === 0 ? "wheel_up" : "wheel_down",
         button: "none",
@@ -67,8 +89,13 @@ export function parseMouseEvents(chunk: string): MouseEvent[] {
     const code = rawBtn & 3;
     const button: MouseEvent["button"] =
       code === 0 ? "left" : code === 1 ? "middle" : code === 2 ? "right" : "none";
+    const kind: MouseEvent["kind"] = isRelease
+      ? "release"
+      : (rawBtn & 32) !== 0
+        ? "drag"
+        : "press";
     out.push({
-      kind: isRelease ? "release" : "press",
+      kind,
       button,
       col,
       row,
@@ -81,9 +108,9 @@ export function parseMouseEvents(chunk: string): MouseEvent[] {
 }
 
 /**
- * Enables SGR 1006 mouse button + wheel tracking (no hover 1003 spam; users hold Shift
- * in Ghostty for native text selection) strictly on interactive TTYs, and parses incoming
- * SGR events from stdin (including synthetic events in tests).
+ * Enables SGR 1006 mouse button, drag (1002), and wheel tracking (no hover 1003 spam;
+ * users hold Shift in Ghostty for native text selection) strictly on interactive TTYs,
+ * and parses incoming SGR events from stdin (including synthetic events in tests).
  */
 export function useMouseTracking({
   enabled,
@@ -102,7 +129,7 @@ export function useMouseTracking({
     const tty = stdout as { isTTY?: boolean; write?: (s: string) => unknown } | undefined;
     const shouldEmitEscapes = Boolean(tty?.isTTY && typeof tty?.write === "function");
     if (shouldEmitEscapes) {
-      tty!.write!("\x1b[?1000h\x1b[?1006h");
+      tty!.write!("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
     }
 
     const onData = (chunk: Buffer | string) => {
@@ -126,7 +153,7 @@ export function useMouseTracking({
       }
       if (shouldEmitEscapes) {
         try {
-          tty!.write!("\x1b[?1006l\x1b[?1000l");
+          tty!.write!("\x1b[?1006l\x1b[?1002l\x1b[?1000l");
         } catch {
           // Ignore teardown write error during exit.
         }

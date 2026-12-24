@@ -8,14 +8,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"syscall"
 	"time"
 )
 
 const DefaultMaxOutputBytes = 64 * 1024
 
+type Mount struct {
+	Path     string
+	ReadOnly bool
+}
+
 type ExecRequest struct {
 	WorkspaceRoot  string
+	ExtraMounts    []Mount
 	Command        string
 	Timeout        time.Duration
 	MaxOutputBytes int
@@ -75,20 +82,65 @@ func (d *BwrapDriver) Profile() string {
 
 // BuildArgs returns the exact argv passed to bwrap for deterministic testing.
 func (d *BwrapDriver) BuildArgs(req ExecRequest) ([]string, error) {
-	ws := filepath.Clean(req.WorkspaceRoot)
-	if ws == "" || !filepath.IsAbs(ws) {
+	if req.WorkspaceRoot == "" {
 		return nil, fmt.Errorf("workspace root must be an absolute path, got %q", req.WorkspaceRoot)
 	}
+	ws := filepath.Clean(req.WorkspaceRoot)
+	if !filepath.IsAbs(ws) {
+		return nil, fmt.Errorf("workspace root must be an absolute path, got %q", req.WorkspaceRoot)
+	}
+	if ws == string(filepath.Separator) {
+		return nil, errors.New("filesystem root '/' is not allowed as sandbox workspace root")
+	}
+
+	extraByPath := make(map[string]Mount, len(req.ExtraMounts))
+	for _, m := range req.ExtraMounts {
+		if m.Path == "" {
+			return nil, errors.New("extra mount path cannot be empty")
+		}
+		p := filepath.Clean(m.Path)
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("extra mount path must be absolute, got %q", m.Path)
+		}
+		if p == string(filepath.Separator) {
+			return nil, errors.New("filesystem root '/' is not allowed as sandbox extra mount")
+		}
+		if p == ws {
+			continue
+		}
+		extraByPath[p] = Mount{Path: p, ReadOnly: m.ReadOnly}
+	}
+
+	mounts := make([]Mount, 0, 1+len(extraByPath))
+	mounts = append(mounts, Mount{Path: ws, ReadOnly: false})
+	for _, m := range extraByPath {
+		mounts = append(mounts, m)
+	}
+	sort.Slice(mounts, func(i, j int) bool {
+		if len(mounts[i].Path) != len(mounts[j].Path) {
+			return len(mounts[i].Path) < len(mounts[j].Path)
+		}
+		return mounts[i].Path < mounts[j].Path
+	})
+
 	args := []string{
 		"--ro-bind", "/", "/",
 		"--tmpfs", "/tmp",
-		"--bind", ws, ws,
+	}
+	for _, m := range mounts {
+		if m.ReadOnly {
+			args = append(args, "--ro-bind", m.Path, m.Path)
+		} else {
+			args = append(args, "--bind", m.Path, m.Path)
+		}
+	}
+	args = append(args,
 		"--proc", "/proc",
 		"--dev", "/dev",
 		"--unshare-pid",
 		"--unshare-ipc",
 		"--unshare-uts",
-	}
+	)
 	if !d.AllowNetwork && !req.AllowNetwork {
 		args = append(args, "--unshare-net")
 	}
@@ -105,6 +157,30 @@ func (d *BwrapDriver) BuildArgs(req ExecRequest) ([]string, error) {
 	return args, nil
 }
 
+func validateAndCanonicalizeMountDir(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("mount directory path cannot be empty")
+	}
+	clean := filepath.Clean(raw)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("mount directory must be absolute, got %q", raw)
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		return "", fmt.Errorf("mount directory %q unavailable (fail closed): %w", raw, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("mount path %q is not a directory (fail closed)", raw)
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = resolved
+	}
+	if clean == string(filepath.Separator) {
+		return "", errors.New("filesystem root '/' is not allowed as sandbox mount directory")
+	}
+	return clean, nil
+}
+
 func (d *BwrapDriver) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
 	if d.Strict {
 		info, err := os.Stat(d.BwrapPath)
@@ -112,6 +188,20 @@ func (d *BwrapDriver) Exec(ctx context.Context, req ExecRequest) (ExecResult, er
 			return ExecResult{}, fmt.Errorf("bwrap missing at %s (fail closed)", d.BwrapPath)
 		}
 	}
+	ws, err := validateAndCanonicalizeMountDir(req.WorkspaceRoot)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	canonMounts := make([]Mount, 0, len(req.ExtraMounts))
+	for _, m := range req.ExtraMounts {
+		p, merr := validateAndCanonicalizeMountDir(m.Path)
+		if merr != nil {
+			return ExecResult{}, merr
+		}
+		canonMounts = append(canonMounts, Mount{Path: p, ReadOnly: m.ReadOnly})
+	}
+	req.WorkspaceRoot = ws
+	req.ExtraMounts = canonMounts
 	args, err := d.BuildArgs(req)
 	if err != nil {
 		return ExecResult{}, err

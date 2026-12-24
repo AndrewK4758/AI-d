@@ -23,10 +23,16 @@ type Config struct {
 	Budgets    BudgetsConfig         `yaml:"budgets"`
 }
 
+type ContextDir struct {
+	Path string `yaml:"path" json:"path"`
+	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"` // rw | ro (default rw)
+}
+
 type SandboxConfig struct {
-	Mode         string `yaml:"mode"` // strict | policy-only
-	BwrapPath    string `yaml:"bwrap_path"`
-	AllowNetwork bool   `yaml:"allow_network"`
+	Mode         string       `yaml:"mode"` // strict | policy-only
+	BwrapPath    string       `yaml:"bwrap_path"`
+	AllowNetwork bool         `yaml:"allow_network"`
+	ExtraDirs    []ContextDir `yaml:"extra_dirs,omitempty"`
 }
 
 type PolicyRuleConfig struct {
@@ -162,6 +168,47 @@ var validMCPPolicies = map[string]bool{
 
 var mcpNameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
+// NormalizeDirPath trims whitespace, expands a leading "~" or "~/", resolves
+// to a clean absolute path, and rejects the filesystem root ("/").
+func NormalizeDirPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("directory path cannot be empty")
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		if trimmed == "~" {
+			trimmed = home
+		} else {
+			trimmed = filepath.Join(home, trimmed[2:])
+		}
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("resolve directory %q: %w", raw, err)
+	}
+	clean := filepath.Clean(abs)
+	if clean == string(filepath.Separator) {
+		return "", errors.New("filesystem root '/' is not allowed as a workspace or context directory")
+	}
+	return clean, nil
+}
+
+// NormalizeContextMode normalizes a context directory access mode to "rw" or "ro".
+func NormalizeContextMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "rw":
+		return "rw", nil
+	case "ro":
+		return "ro", nil
+	default:
+		return "", fmt.Errorf("invalid context dir mode %q (expected rw or ro)", raw)
+	}
+}
+
 func DefaultConfigPath() string {
 	if v := strings.TrimSpace(os.Getenv("AID_CONFIG")); v != "" {
 		return v
@@ -291,6 +338,14 @@ func applyDefaults(cfg *Config) {
 	if cfg.Sandbox.BwrapPath == "" {
 		cfg.Sandbox.BwrapPath = "/usr/bin/bwrap"
 	}
+	for i := range cfg.Sandbox.ExtraDirs {
+		if strings.TrimSpace(cfg.Sandbox.ExtraDirs[i].Mode) == "" {
+			cfg.Sandbox.ExtraDirs[i].Mode = "rw"
+		}
+		if p, err := NormalizeDirPath(cfg.Sandbox.ExtraDirs[i].Path); err == nil {
+			cfg.Sandbox.ExtraDirs[i].Path = p
+		}
+	}
 	for name, lane := range cfg.Lanes {
 		if lane.MaxConcurrent == 0 {
 			lane.MaxConcurrent = 1
@@ -326,6 +381,20 @@ func Validate(cfg Config) error {
 	}
 	if cfg.Sandbox.Mode != "strict" && cfg.Sandbox.Mode != "policy-only" {
 		return fmt.Errorf("invalid sandbox.mode %q (expected strict or policy-only)", cfg.Sandbox.Mode)
+	}
+	seenExtraDirs := make(map[string]bool, len(cfg.Sandbox.ExtraDirs))
+	for i, d := range cfg.Sandbox.ExtraDirs {
+		normPath, err := NormalizeDirPath(d.Path)
+		if err != nil {
+			return fmt.Errorf("sandbox.extra_dirs[%d]: %w", i, err)
+		}
+		if _, err := NormalizeContextMode(d.Mode); err != nil {
+			return fmt.Errorf("sandbox.extra_dirs[%d] %q: %w", i, d.Path, err)
+		}
+		if seenExtraDirs[normPath] {
+			return fmt.Errorf("sandbox.extra_dirs[%d]: duplicate directory %q", i, normPath)
+		}
+		seenExtraDirs[normPath] = true
 	}
 	validActions := map[string]bool{"allow": true, "ask_user": true, "deny": true}
 	validTiers := map[string]bool{

@@ -13,6 +13,7 @@ sandbox:
   mode: "strict"
   bwrap_path: "/usr/bin/bwrap"
   allow_network: false
+  extra_dirs: []
 
 policy:
   rules:

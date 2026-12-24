@@ -121,8 +121,8 @@ func TestControlServerOverUnixSocket(t *testing.T) {
 	if health.Status != controlapi.Ok {
 		t.Fatalf("health.Status = %q, want ok", health.Status)
 	}
-	if health.DbSchemaVersion != 1 {
-		t.Fatalf("health.DbSchemaVersion = %d, want 1", health.DbSchemaVersion)
+	if health.DbSchemaVersion != 2 {
+		t.Fatalf("health.DbSchemaVersion = %d, want 2", health.DbSchemaVersion)
 	}
 
 	// 2. POST /v1/sessions (persisted in SQLite WAL and emits session.created event)
@@ -624,4 +624,143 @@ func TestControlServerConfigMCPAndJetBrains(t *testing.T) {
 		t.Fatalf("expected 404 deleting missing server, got resp=%v err=%v", delAgainResp, err)
 	}
 	_ = delAgainResp.Body.Close()
+}
+
+func TestControlServerWorkspaceAndContextDirs(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := shortTempDir(t)
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+	extraRW := t.TempDir()
+	extraRO := t.TempDir()
+	sockPath := filepath.Join(dir, "daemon.sock")
+	dbPath := filepath.Join(dir, "state.db")
+	cfgPath := filepath.Join(dir, "config.yaml")
+
+	db, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: filepath.Join(dir, "artifacts"),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	srv := control.NewServer(control.ServerConfig{
+		ControlSocket: sockPath,
+		Config:        cfg,
+		ConfigPath:    cfgPath,
+		Store:         db,
+		Runtime:       mgr,
+	})
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Shutdown(context.Background()) }()
+
+	client := unixHTTPClient(sockPath)
+
+	// 1. POST /v1/sessions with context_dirs persists them.
+	createBody, _ := json.Marshal(map[string]any{
+		"agent_name":     "coder",
+		"workspace_root": ws1,
+		"context_dirs": []map[string]string{
+			{"path": extraRW, "mode": "rw"},
+			{"path": extraRO, "mode": "ro"},
+		},
+	})
+	cResp, err := client.Post("http://unix/v1/sessions", "application/json", bytes.NewReader(createBody))
+	if err != nil || cResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/sessions: resp=%v err=%v", cResp, err)
+	}
+	var created controlapi.Session
+	_ = json.NewDecoder(cResp.Body).Decode(&created)
+	_ = cResp.Body.Close()
+	if created.ContextDirs == nil || len(*created.ContextDirs) != 2 {
+		t.Fatalf("expected 2 context_dirs on created session, got %+v", created.ContextDirs)
+	}
+
+	// 2. PATCH /v1/sessions/{id} updates workspace_root & context_dirs and rejects '/' or missing dir.
+	patchBadRoot, _ := http.NewRequest(http.MethodPatch, "http://unix/v1/sessions/"+created.SessionId, strings.NewReader(`{"workspace_root":"/"}`))
+	patchBadRoot.Header.Set("Content-Type", "application/json")
+	brResp, err := client.Do(patchBadRoot)
+	if err != nil || brResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for workspace_root '/', got resp=%v err=%v", brResp, err)
+	}
+	_ = brResp.Body.Close()
+
+	patchMiss, _ := http.NewRequest(http.MethodPatch, "http://unix/v1/sessions/"+created.SessionId, strings.NewReader(`{"context_dirs":[{"path":"/definitely/missing/aid-dir-xyz","mode":"ro"}]}`))
+	patchMiss.Header.Set("Content-Type", "application/json")
+	msResp, err := client.Do(patchMiss)
+	if err != nil || msResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing context dir, got resp=%v err=%v", msResp, err)
+	}
+	_ = msResp.Body.Close()
+
+	patchOKBody, _ := json.Marshal(map[string]any{
+		"workspace_root": ws2,
+		"context_dirs":   []map[string]string{{"path": extraRO, "mode": "ro"}},
+	})
+	patchOK, _ := http.NewRequest(http.MethodPatch, "http://unix/v1/sessions/"+created.SessionId, bytes.NewReader(patchOKBody))
+	patchOK.Header.Set("Content-Type", "application/json")
+	okResp, err := client.Do(patchOK)
+	if err != nil || okResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH workspace/context_dirs: resp=%v err=%v", okResp, err)
+	}
+	var updated controlapi.Session
+	_ = json.NewDecoder(okResp.Body).Decode(&updated)
+	_ = okResp.Body.Close()
+	if updated.WorkspaceRoot != ws2 || updated.ContextDirs == nil || len(*updated.ContextDirs) != 1 || (*updated.ContextDirs)[0].Path != extraRO {
+		t.Fatalf("unexpected updated session: %+v", updated)
+	}
+
+	// 3. PUT /v1/config sets sandbox.extra_dirs, and preserves them when omitted in subsequent PUT.
+	putDirsBody, _ := json.Marshal(map[string]any{
+		"sandbox": map[string]any{
+			"mode":          "policy-only",
+			"bwrap_path":    "/usr/bin/bwrap",
+			"allow_network": false,
+			"extra_dirs":    []map[string]string{{"path": extraRW, "mode": "rw"}},
+		},
+	})
+	putDirs, _ := http.NewRequest(http.MethodPut, "http://unix/v1/config", bytes.NewReader(putDirsBody))
+	putDirs.Header.Set("Content-Type", "application/json")
+	pdResp, err := client.Do(putDirs)
+	if err != nil || pdResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /v1/config extra_dirs: resp=%v err=%v", pdResp, err)
+	}
+	var cfg1 controlapi.ConfigResponse
+	_ = json.NewDecoder(pdResp.Body).Decode(&cfg1)
+	_ = pdResp.Body.Close()
+	if cfg1.Sandbox.ExtraDirs == nil || len(*cfg1.Sandbox.ExtraDirs) != 1 || (*cfg1.Sandbox.ExtraDirs)[0].Path != extraRW {
+		t.Fatalf("expected extra_dirs saved, got %+v", cfg1.Sandbox.ExtraDirs)
+	}
+
+	putOmit, _ := http.NewRequest(http.MethodPut, "http://unix/v1/config", strings.NewReader(`{"sandbox":{"mode":"policy-only","bwrap_path":"/usr/bin/bwrap","allow_network":true}}`))
+	putOmit.Header.Set("Content-Type", "application/json")
+	poResp, err := client.Do(putOmit)
+	if err != nil || poResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /v1/config omit extra_dirs: resp=%v err=%v", poResp, err)
+	}
+	var cfg2 controlapi.ConfigResponse
+	_ = json.NewDecoder(poResp.Body).Decode(&cfg2)
+	_ = poResp.Body.Close()
+	if cfg2.Sandbox.ExtraDirs == nil || len(*cfg2.Sandbox.ExtraDirs) != 1 || !cfg2.Sandbox.AllowNetwork {
+		t.Fatalf("expected extra_dirs preserved when omitted, got %+v", cfg2.Sandbox)
+	}
 }

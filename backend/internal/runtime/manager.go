@@ -86,6 +86,7 @@ type StartRunParams struct {
 	Title            string
 	Prompt           string
 	WorkspaceRoot    string
+	ContextDirs      []store.ContextDir
 	Model            string
 	PolicyProfile    string
 	Generation       GenerationOptions
@@ -148,17 +149,19 @@ func (e *runEntry) hasPendingSteers() bool {
 }
 
 type queuedRun struct {
-	entry            *runEntry
-	agentName        string
-	workspace        string
-	prompt           string
-	modelAlias       string
-	policyProfile    string
-	generation       GenerationOptions
-	autoCompact      *bool
-	compactThreshold *float64
-	runCtx           context.Context
-	cancel           context.CancelFunc
+	entry             *runEntry
+	agentName         string
+	workspace         string
+	workspaceExplicit bool
+	contextDirs       []store.ContextDir
+	prompt            string
+	modelAlias        string
+	policyProfile     string
+	generation        GenerationOptions
+	autoCompact       *bool
+	compactThreshold  *float64
+	runCtx            context.Context
+	cancel            context.CancelFunc
 }
 
 type sessionQueue struct {
@@ -484,6 +487,153 @@ func (m *Manager) DeleteSession(ctx context.Context, sessionID string) error {
 	return nil
 }
 
+// ValidateAndNormalizeDir expands "~", cleans the path, rejects "/", and checks
+// that the path exists and is a directory on disk.
+func ValidateAndNormalizeDir(raw string) (string, error) {
+	p, err := config.NormalizeDirPath(raw)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return "", fmt.Errorf("directory %q not accessible: %w", p, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("path %q is not a directory", p)
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	if p == string(filepath.Separator) {
+		return "", errors.New("filesystem root '/' is not allowed")
+	}
+	return p, nil
+}
+
+// ValidateAndNormalizeContextDirs validates, normalizes, and deduplicates context directories.
+func ValidateAndNormalizeContextDirs(dirs []store.ContextDir) ([]store.ContextDir, error) {
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	out := make([]store.ContextDir, 0, len(dirs))
+	idxByPath := make(map[string]int, len(dirs))
+	for _, d := range dirs {
+		p, err := ValidateAndNormalizeDir(d.Path)
+		if err != nil {
+			return nil, err
+		}
+		mode, err := config.NormalizeContextMode(d.Mode)
+		if err != nil {
+			return nil, err
+		}
+		if idx, ok := idxByPath[p]; ok {
+			out[idx].Mode = mode
+			continue
+		}
+		idxByPath[p] = len(out)
+		out = append(out, store.ContextDir{Path: p, Mode: mode})
+	}
+	return out, nil
+}
+
+func mergeContextDirs(workspaceRoot string, global []config.ContextDir, session []store.ContextDir) []tools.ContextDir {
+	wsCanon := filepath.Clean(workspaceRoot)
+	if resolved, err := filepath.EvalSymlinks(wsCanon); err == nil {
+		wsCanon = resolved
+	}
+	merged := make([]tools.ContextDir, 0, len(global)+len(session))
+	idxByPath := make(map[string]int, len(global)+len(session))
+	add := func(rawPath, rawMode string) {
+		p, err := config.NormalizeDirPath(rawPath)
+		if err != nil {
+			return
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			p = resolved
+		}
+		if p == wsCanon || p == string(filepath.Separator) {
+			return
+		}
+		mode, err := config.NormalizeContextMode(rawMode)
+		if err != nil {
+			return
+		}
+		ro := mode == "ro"
+		if idx, ok := idxByPath[p]; ok {
+			merged[idx].ReadOnly = ro
+			return
+		}
+		idxByPath[p] = len(merged)
+		merged = append(merged, tools.ContextDir{Path: p, ReadOnly: ro})
+	}
+	for _, g := range global {
+		add(g.Path, g.Mode)
+	}
+	for _, s := range session {
+		add(s.Path, s.Mode)
+	}
+	return merged
+}
+
+func buildAgentInstruction(workspaceRoot string, contextDirs []tools.ContextDir) string {
+	var sb strings.Builder
+	sb.WriteString("You are aid, a concise engineering assistant.\n")
+	sb.WriteString("Primary workspace: ")
+	sb.WriteString(workspaceRoot)
+	sb.WriteString(" (read-write; relative paths resolve here).\n")
+	if len(contextDirs) > 0 {
+		sb.WriteString("Additional context directories:\n")
+		for _, d := range contextDirs {
+			mode := "read-write"
+			if d.ReadOnly {
+				mode = "read-only"
+			}
+			sb.WriteString("- ")
+			sb.WriteString(d.Path)
+			sb.WriteString(" (")
+			sb.WriteString(mode)
+			sb.WriteString(")\n")
+		}
+		sb.WriteString("Access additional directories via absolute paths in fs_read, fs_glob, fs_search, fs_edit (read-write only), and shell_exec (mounted in the bwrap sandbox).\n")
+	}
+	sb.WriteString("On multi-step tasks (3+ steps), call update_steps to maintain a live checklist and mark steps in_progress and done as you go.")
+	return sb.String()
+}
+
+// UpdateSessionWorkspace validates and persists a session's primary workspace_root
+// and/or extra context_dirs, broadcasting session.updated.
+func (m *Manager) UpdateSessionWorkspace(ctx context.Context, sessionID string, workspaceRoot *string, contextDirs *[]store.ContextDir) (store.SessionRecord, error) {
+	var normWS *string
+	if workspaceRoot != nil {
+		p, err := ValidateAndNormalizeDir(*workspaceRoot)
+		if err != nil {
+			return store.SessionRecord{}, err
+		}
+		normWS = &p
+	}
+	var normDirs *[]store.ContextDir
+	if contextDirs != nil {
+		cleaned, err := ValidateAndNormalizeContextDirs(*contextDirs)
+		if err != nil {
+			return store.SessionRecord{}, err
+		}
+		normDirs = &cleaned
+	}
+	updated, err := m.store.UpdateSessionWorkspace(ctx, sessionID, normWS, normDirs)
+	if err != nil {
+		return store.SessionRecord{}, err
+	}
+	if m.pub != nil {
+		m.pub.PublishEvent("session.updated", "", updated.SessionID, "", map[string]any{
+			"session_id":     updated.SessionID,
+			"title":          updated.Title,
+			"workspace_root": updated.WorkspaceRoot,
+			"context_dirs":   updated.ContextDirs,
+		})
+	}
+	return updated, nil
+}
+
 // RenameSession sets an explicit title or auto-generates a smart title from the
 // first user prompt (falling back to workspace basename + " session").
 func (m *Manager) RenameSession(ctx context.Context, sessionID, title string, autoGenerate bool) (store.SessionRecord, error) {
@@ -718,9 +868,18 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 	if agentName == "" {
 		agentName = defaultAppName
 	}
+	wsExplicit := strings.TrimSpace(params.WorkspaceRoot) != ""
 	ws := strings.TrimSpace(params.WorkspaceRoot)
 	if ws == "" {
 		ws, _ = os.Getwd()
+	}
+	var normDirs []store.ContextDir
+	if params.ContextDirs != nil {
+		var err error
+		normDirs, err = ValidateAndNormalizeContextDirs(params.ContextDirs)
+		if err != nil {
+			return RunRecord{}, err
+		}
 	}
 	modelAlias := strings.TrimSpace(params.Model)
 	if modelAlias == "" {
@@ -755,10 +914,25 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 			return RunRecord{}, err
 		}
 		sessionID = cr.Session.ID()
+		if len(normDirs) > 0 {
+			_, _ = m.store.UpdateSessionWorkspace(ctx, sessionID, nil, &normDirs)
+		}
 	} else {
 		if rec, err := m.store.GetSession(ctx, sessionID); err == nil {
-			if params.WorkspaceRoot == "" && rec.WorkspaceRoot != "" {
+			if !wsExplicit && rec.WorkspaceRoot != "" {
 				ws = rec.WorkspaceRoot
+			}
+			if params.ContextDirs != nil {
+				if updated, uerr := m.store.UpdateSessionWorkspace(ctx, sessionID, nil, &normDirs); uerr == nil && m.pub != nil {
+					m.pub.PublishEvent("session.updated", "", sessionID, "", map[string]any{
+						"session_id":     updated.SessionID,
+						"title":          updated.Title,
+						"workspace_root": updated.WorkspaceRoot,
+						"context_dirs":   updated.ContextDirs,
+					})
+				}
+			} else {
+				normDirs = rec.ContextDirs
 			}
 			if explicitTitle := strings.TrimSpace(params.Title); explicitTitle != "" {
 				if updated, uerr := m.store.UpdateSessionTitle(ctx, sessionID, explicitTitle); uerr == nil && m.pub != nil {
@@ -788,6 +962,9 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 			}); cerr != nil {
 				return RunRecord{}, cerr
 			}
+			if len(normDirs) > 0 {
+				_, _ = m.store.UpdateSessionWorkspace(ctx, sessionID, nil, &normDirs)
+			}
 		} else {
 			return RunRecord{}, err
 		}
@@ -808,17 +985,19 @@ func (m *Manager) StartRun(ctx context.Context, params StartRunParams) (RunRecor
 		cancel: cancel,
 	}
 	qr := &queuedRun{
-		entry:            entry,
-		agentName:        agentName,
-		workspace:        ws,
-		prompt:           params.Prompt,
-		modelAlias:       modelAlias,
-		policyProfile:    policyProfile,
-		generation:       params.Generation,
-		autoCompact:      params.AutoCompact,
-		compactThreshold: params.CompactThreshold,
-		runCtx:           runCtx,
-		cancel:           cancel,
+		entry:             entry,
+		agentName:         agentName,
+		workspace:         ws,
+		workspaceExplicit: wsExplicit,
+		contextDirs:       normDirs,
+		prompt:            params.Prompt,
+		modelAlias:        modelAlias,
+		policyProfile:     policyProfile,
+		generation:        params.Generation,
+		autoCompact:       params.AutoCompact,
+		compactThreshold:  params.CompactThreshold,
+		runCtx:            runCtx,
+		cancel:            cancel,
 	}
 
 	var startLoop bool
@@ -957,8 +1136,18 @@ func (m *Manager) executeRun(qr *queuedRun) {
 	m.mu.RLock()
 	activeSandbox := m.sandbox
 	m.mu.RUnlock()
+	effectiveWS := qr.workspace
+	effectiveSessionDirs := qr.contextDirs
+	if sesRec, serr := m.store.GetSession(ctx, entry.rec.SessionID); serr == nil {
+		if !qr.workspaceExplicit && sesRec.WorkspaceRoot != "" {
+			effectiveWS = sesRec.WorkspaceRoot
+		}
+		effectiveSessionDirs = sesRec.ContextDirs
+	}
+	effectiveContextDirs := mergeContextDirs(effectiveWS, cfg.Sandbox.ExtraDirs, effectiveSessionDirs)
 	builtInTools, err := tools.BuildWorkspaceTools(tools.PackOptions{
-		WorkspaceRoot:   qr.workspace,
+		WorkspaceRoot:   effectiveWS,
+		ContextDirs:     effectiveContextDirs,
 		Sandbox:         activeSandbox,
 		ArtifactService: m.artifacts,
 		MemoryService:   m.memory,
@@ -1047,7 +1236,7 @@ func (m *Manager) executeRun(qr *queuedRun) {
 	ag, err := llmagent.New(llmagent.Config{
 		Name:        qr.agentName,
 		Description: "aid workspace engineering agent",
-		Instruction: "You are aid, a concise engineering assistant working strictly inside the configured workspace. On multi-step tasks (3+ steps), call update_steps to maintain a live checklist and mark steps in_progress and done as you go.",
+		Instruction: buildAgentInstruction(effectiveWS, effectiveContextDirs),
 		Model:       modelLLM,
 		Tools:       builtInTools,
 		Toolsets:    allToolsets,
@@ -1316,6 +1505,7 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 		}
 
 		var textParts, thoughtParts []string
+		var toolTurns []SessionTurn
 		for idx, p := range ev.Content.Parts {
 			if p == nil {
 				continue
@@ -1323,7 +1513,7 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 			if p.FunctionCall != nil {
 				argsJSON, _ := json.Marshal(p.FunctionCall.Args)
 				argsStr := string(argsJSON)
-				turns = append(turns, SessionTurn{
+				toolTurns = append(toolTurns, SessionTurn{
 					ID:          fmt.Sprintf("ev_%d_fc_%d", row.EventID, idx),
 					Role:        "tool",
 					Text:        fmt.Sprintf("%s %s", p.FunctionCall.Name, argsStr),
@@ -1347,7 +1537,7 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 						summary = string(b)
 					}
 				}
-				turns = append(turns, SessionTurn{
+				toolTurns = append(toolTurns, SessionTurn{
 					ID:          fmt.Sprintf("ev_%d_fr_%d", row.EventID, idx),
 					Role:        "tool",
 					Text:        fmt.Sprintf("%s -> %s: %s", p.FunctionResponse.Name, status, summary),
@@ -1371,6 +1561,9 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 				Thinking:    strings.Join(thoughtParts, ""),
 				CreatedAtNS: row.CreatedAtNS,
 			})
+		}
+		if len(toolTurns) > 0 {
+			turns = append(turns, toolTurns...)
 		}
 	}
 	return turns, nil

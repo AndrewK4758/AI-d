@@ -1,8 +1,11 @@
+import os from "node:os";
+import path from "node:path";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRequest,
   ConfigResponse,
+  ContextDir,
   EvalRunDetail,
   EvalRunSummary,
   HealthResponse,
@@ -20,6 +23,7 @@ import type {
 import {
   DEFAULT_SAMPLING_PREFS,
   type ModelSamplingPrefs,
+  type TranscriptViewMode,
 } from "../client/ui-store.js";
 import {
   AgentWorkspace,
@@ -52,6 +56,7 @@ import {
 import { ProxyInspector } from "./ProxyInspector.js";
 import { RenameDialog } from "./RenameDialog.js";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.js";
+import { WorkspaceDialog } from "./WorkspaceDialog.js";
 import {
   activeStatusEntry,
   createStatusLog,
@@ -84,6 +89,7 @@ type ModalKind =
   | "palette"
   | "models"
   | "settings"
+  | "workspace"
   | "messages"
   | "rename"
   | "stop_confirm"
@@ -96,6 +102,8 @@ const PAGE_CYCLE: Array<"home" | "proxy" | "eval"> = ["home", "proxy", "eval"];
 export interface SessionAgentState {
   sessionId?: string;
   title?: string;
+  workspaceRoot?: string;
+  contextDirs?: ContextDir[];
   activeRunId?: string | null;
   activeStartedAtMs?: number;
   turns: TurnItem[];
@@ -127,6 +135,7 @@ export interface AppProps {
   queuedRuns?: QueuedRunView[];
   models?: ProxyModelInfo[];
   workspaceRoot?: string;
+  defaultContextDirs?: ContextDir[];
   pendingApproval?: ApprovalRequest | null;
   pendingApprovals?: ApprovalRequest[];
   budgetSummary?: string;
@@ -145,6 +154,7 @@ export interface AppProps {
   initialTheme?: ThemeId;
   initialIconStyle?: IconStyle;
   initialGraphicsMode?: GraphicsMode;
+  initialTranscriptMode?: TranscriptViewMode;
   initialSampling?: ModelSamplingPrefs;
   daemonConfig?: ConfigResponse | null;
   mcpProbes?: Record<string, MCPProbeResult>;
@@ -171,7 +181,9 @@ export interface AppProps {
     iconStyle: IconStyle,
     graphicsMode: GraphicsMode,
     sampling?: ModelSamplingPrefs,
+    transcriptMode?: TranscriptViewMode,
   ) => void;
+  onChangeTranscriptMode?: (mode: TranscriptViewMode) => void;
   onCompactSession?: (sessionId: string | undefined, instructions: string) => void;
   onUpdateSampling?: (next: ModelSamplingPrefs) => void;
   onRefreshConfig?: () => void;
@@ -181,6 +193,9 @@ export interface AppProps {
   onTestMCPServer?: (name: string) => void;
   onDiscoverJetBrains?: () => void;
   onConnectJetBrains?: (candidate?: JetBrainsCandidate) => void;
+  onUpdateWorkspace?: (sessionId: string | undefined, nextPath: string) => void;
+  onUpdateContextDirs?: (sessionId: string | undefined, nextDirs: ContextDir[]) => void;
+  onUpdateGlobalDirs?: (nextDirs: ContextDir[]) => void;
   onSubmitPrompt?: (prompt: string, sessionId?: string) => void;
   onSteerRun?: (message: string, mode: "inject" | "interrupt", sessionId?: string) => void;
   onPopQueued?: (sessionId?: string) => QueuedRunView | string | void;
@@ -217,11 +232,66 @@ const GLOBAL_HELP: Array<[string, string]> = [
   ["Alt+H / ? / /help", "Help shortcuts & mouse"],
   ["Alt+C / Ctrl+Y", "Copy last reply"],
   ["Ctrl+V / Shift+Drag", "Paste / select text"],
-  ["Click / Wheel", "Nav, select, open, scroll"],
+  ["Click / Drag / Wheel", "Nav, scrollbar, scroll"],
 ];
 
 function routeKey(r: Route): string {
   return r.page === "agent" ? r.sessionId ?? "__draft__" : "";
+}
+
+function dedupContextDirsCount(sessionDirs: ContextDir[], globalDirs: ContextDir[]): number {
+  const seen = new Set<string>();
+  for (const d of globalDirs) {
+    if (d.path) seen.add(d.path);
+  }
+  for (const d of sessionDirs) {
+    if (d.path) seen.add(d.path);
+  }
+  return seen.size;
+}
+
+function resolveCliDirPath(raw: string, baseDir: string): { path?: string; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { error: "Directory path cannot be empty" };
+  const expanded =
+    trimmed === "~"
+      ? os.homedir()
+      : trimmed.startsWith("~/")
+        ? path.join(os.homedir(), trimmed.slice(2))
+        : trimmed;
+  const resolved = path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(baseDir || process.cwd(), expanded);
+  const clean = resolved.length > 1 ? resolved.replace(/\/+$/, "") : resolved;
+  if (clean === "/") return { error: "Filesystem root '/' is not allowed" };
+  return { path: clean };
+}
+
+function parseDirAndMode(
+  raw: string,
+  baseDir: string,
+): { path?: string; mode?: "rw" | "ro"; error?: string } {
+  const parts = raw.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { error: "Directory path cannot be empty" };
+  let mode: "rw" | "ro" = "rw";
+  let rawPath = parts.join(" ");
+  if (parts.length >= 2) {
+    const tail = parts[parts.length - 1]!.toLowerCase();
+    if (tail === "ro" || tail === "rw") {
+      mode = tail;
+      rawPath = parts.slice(0, -1).join(" ");
+    }
+  }
+  if (rawPath.endsWith(":ro")) {
+    mode = "ro";
+    rawPath = rawPath.slice(0, -3);
+  } else if (rawPath.endsWith(":rw")) {
+    mode = "rw";
+    rawPath = rawPath.slice(0, -3);
+  }
+  const resolved = resolveCliDirPath(rawPath, baseDir);
+  if (resolved.error || !resolved.path) return { error: resolved.error };
+  return { path: resolved.path, mode };
 }
 
 export function App({
@@ -238,6 +308,7 @@ export function App({
   queuedRuns = [],
   models = [],
   workspaceRoot = "",
+  defaultContextDirs = [],
   pendingApproval = null,
   pendingApprovals = [],
   budgetSummary = "",
@@ -255,6 +326,7 @@ export function App({
   initialTheme = "solar-forge",
   initialIconStyle = "plain",
   initialGraphicsMode = "auto",
+  initialTranscriptMode = "compact",
   initialSampling,
   daemonConfig = null,
   mcpProbes = {},
@@ -277,6 +349,7 @@ export function App({
   onReadClipboard,
   onRefreshSessions,
   onSavePreferences,
+  onChangeTranscriptMode,
   onCompactSession,
   onUpdateSampling,
   onRefreshConfig,
@@ -286,6 +359,9 @@ export function App({
   onTestMCPServer,
   onDiscoverJetBrains,
   onConnectJetBrains,
+  onUpdateWorkspace,
+  onUpdateContextDirs,
+  onUpdateGlobalDirs,
   onSubmitPrompt,
   onSteerRun,
   onPopQueued,
@@ -311,6 +387,12 @@ export function App({
   const [themeId, setThemeId] = useState<ThemeId>(initialTheme);
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
   const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
+  const [transcriptMode, setTranscriptMode] = useState<TranscriptViewMode>(initialTranscriptMode);
+  const [displayFlags, setDisplayFlags] = useState<{ showThinking: boolean; toolVerbose: boolean }>(() => ({
+    showThinking: initialTranscriptMode === "expanded",
+    toolVerbose: initialTranscriptMode === "expanded",
+  }));
+  const [thoughtsToggleSignal, setThoughtsToggleSignal] = useState(0);
   const [sampling, setSampling] = useState<ModelSamplingPrefs>(() => ({
     ...DEFAULT_SAMPLING_PREFS,
     ...(initialSampling ?? {}),
@@ -324,12 +406,14 @@ export function App({
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ sessionId?: string; currentTitle: string } | null>(null);
+  const [workspaceTarget, setWorkspaceTarget] = useState<{ sessionId?: string } | null>(null);
   const [clearDraftSignal, setClearDraftSignal] = useState(0);
   const [statusLog, setStatusLog] = useState<StatusLogState>(createStatusLog);
   const [homeFiltering, setHomeFiltering] = useState(false);
   const [proxyFiltering, setProxyFiltering] = useState(false);
   const [mouseEvent, setMouseEvent] = useState<TaggedMouseEvent | null>(null);
   const mouseSeqRef = useRef(1);
+  const mouseQueueRef = useRef<Array<{ seq: number; event: MouseEvent }>>([]);
   const lastCtrlCRef = useRef(0);
   const lastExtMsgRef = useRef<{ seq: number; text: string }>({ seq: -1, text: "" });
 
@@ -344,6 +428,7 @@ export function App({
   const { exit } = useApp();
   const { stdout } = useStdout();
   const { termWidth, termHeight, contentWidth, bodyHeight } = useTerminalSize();
+  const railCol = Math.floor((termWidth - contentWidth) / 2) + contentWidth;
   const th = getTheme(themeId);
 
   const addMessage = useCallback(
@@ -538,7 +623,16 @@ export function App({
           }
         }
       }
-      setMouseEvent({ seq: mouseSeqRef.current++, event: ev });
+      const item = { seq: mouseSeqRef.current++, event: ev };
+      mouseQueueRef.current.push(item);
+      if (mouseQueueRef.current.length > 64) {
+        mouseQueueRef.current.splice(0, mouseQueueRef.current.length - 64);
+      }
+      setMouseEvent({
+        seq: item.seq,
+        event: item.event,
+        batch: mouseQueueRef.current.slice(),
+      });
     },
     [modal, helpOpen, navZones, route.page, navigate, termHeight, statusZones, openMessages],
   );
@@ -555,6 +649,7 @@ export function App({
       { id: "select_model", label: "Select model", keys: "Ctrl+M" },
       { id: "open_messages", label: "Messages", keys: "/messages" },
       { id: "open_settings", label: "Settings", keys: "/config" },
+      { id: "workspace_dirs", label: "Workspace & context dirs", keys: "/dirs" },
       { id: "manage_mcp", label: "MCP servers & JetBrains", keys: "/mcp" },
       { id: "connect_jetbrains", label: "Connect JetBrains IDE", keys: "/jetbrains" },
       { id: "daemon_config", label: "Daemon config", keys: "/config daemon" },
@@ -563,6 +658,11 @@ export function App({
       cmds.push({ id: "refresh_sessions", label: "Refresh instances", keys: "r" });
     }
     if (route.page === "agent") {
+      cmds.push({
+        id: "toggle_view_mode",
+        label: transcriptMode === "expanded" ? "Condense thoughts & turns" : "Expand thoughts & turns",
+        keys: "Ctrl+O / /view",
+      });
       cmds.push({ id: "compact_context", label: "Compact context", keys: "/compact" });
       cmds.push({ id: "tune_params", label: "Model & context settings", keys: "/params" });
       cmds.push({ id: "rename_instance", label: "Rename instance", keys: "/rename" });
@@ -581,7 +681,7 @@ export function App({
     cmds.push({ id: "open_help", label: "Help shortcuts & mouse", keys: "Alt+H / /help" });
     cmds.push({ id: "quit", label: "Detach AI-d", keys: "Ctrl+C x2" });
     return cmds;
-  }, [route.page, effectiveStatus, currentAgentState?.queuedRuns, queuedRuns, sessions.length]);
+  }, [route.page, effectiveStatus, currentAgentState?.queuedRuns, queuedRuns, sessions.length, transcriptMode]);
 
   const handleCopy = useCallback(
     (target: "last" | "code" | "all" | "draft", draftText = "") => {
@@ -684,6 +784,10 @@ export function App({
           setSettingsTab("appearance");
           setModal("settings");
           break;
+        case "workspace_dirs":
+          setWorkspaceTarget({ sessionId: route.page === "agent" ? route.sessionId : undefined });
+          setModal("workspace");
+          break;
         case "manage_mcp":
           onRefreshConfig?.();
           onDiscoverJetBrains?.();
@@ -705,6 +809,14 @@ export function App({
           setSettingsTab("model");
           setModal("settings");
           break;
+        case "toggle_view_mode": {
+          const nextMode: TranscriptViewMode = transcriptMode === "expanded" ? "compact" : "expanded";
+          setTranscriptMode(nextMode);
+          setDisplayFlags({ showThinking: nextMode === "expanded", toolVerbose: nextMode === "expanded" });
+          onChangeTranscriptMode?.(nextMode);
+          addMessage("reply", "info", nextMode === "expanded" ? "View: expanded (full thoughts & turns)" : "View: compact (folded thoughts & turns)");
+          break;
+        }
         case "compact_context":
           if (onCompactSession) onCompactSession(route.page === "agent" ? route.sessionId : undefined, "");
           else addMessage("reply", "info", "Compacting context");
@@ -747,6 +859,7 @@ export function App({
       lastAgentSessionId,
       navigate,
       onCancelRun,
+      onChangeTranscriptMode,
       onClearQueue,
       onClearTurns,
       onCompactSession,
@@ -761,6 +874,7 @@ export function App({
       sessions,
       activeTitle,
       handleCopy,
+      transcriptMode,
     ],
   );
 
@@ -836,6 +950,157 @@ export function App({
       if (lower === "/params" || lower === "/sampling") {
         setSettingsTab("model");
         setModal("settings");
+        return;
+      }
+      if (lower === "/expand") {
+        setTranscriptMode("expanded");
+        setDisplayFlags({ showThinking: true, toolVerbose: true });
+        onChangeTranscriptMode?.("expanded");
+        addMessage("reply", "info", "View: expanded (full thoughts & turns)");
+        return;
+      }
+      if (lower === "/collapse") {
+        setTranscriptMode("compact");
+        setDisplayFlags({ showThinking: false, toolVerbose: false });
+        onChangeTranscriptMode?.("compact");
+        addMessage("reply", "info", "View: compact (folded thoughts & turns)");
+        return;
+      }
+      if (lower === "/view" || lower.startsWith("/view ")) {
+        const arg = lower.slice(5).trim();
+        let nextMode: TranscriptViewMode | null = null;
+        if (!arg) nextMode = transcriptMode === "expanded" ? "compact" : "expanded";
+        else if (arg === "expanded" || arg === "full") nextMode = "expanded";
+        else if (arg === "compact" || arg === "collapsed") nextMode = "compact";
+        if (!nextMode) {
+          addMessage("reply", "error", "Usage: /view [compact | expanded]");
+          return;
+        }
+        setTranscriptMode(nextMode);
+        setDisplayFlags({ showThinking: nextMode === "expanded", toolVerbose: nextMode === "expanded" });
+        onChangeTranscriptMode?.(nextMode);
+        addMessage(
+          "reply",
+          "info",
+          nextMode === "expanded"
+            ? "View: expanded (full thoughts & turns)"
+            : "View: compact (folded thoughts & turns)",
+        );
+        return;
+      }
+      if (lower === "/thoughts") {
+        setThoughtsToggleSignal((n) => n + 1);
+        addMessage("reply", "info", "Toggled model thoughts");
+        return;
+      }
+      const getTargetWS = (): string => {
+        if (sessionId) {
+          return (
+            sessionStates?.[sessionId]?.workspaceRoot ??
+            sessions.find((s) => s.session_id === sessionId)?.workspace_root ??
+            workspaceRoot
+          );
+        }
+        return sessionStates?.["__draft__"]?.workspaceRoot ?? workspaceRoot;
+      };
+      const getTargetDirs = (): ContextDir[] => {
+        if (sessionId) {
+          return (
+            sessionStates?.[sessionId]?.contextDirs ??
+            sessions.find((s) => s.session_id === sessionId)?.context_dirs ??
+            []
+          );
+        }
+        return sessionStates?.["__draft__"]?.contextDirs ?? defaultContextDirs;
+      };
+      const applyAddDir = (arg: string) => {
+        const parsed = parseDirAndMode(arg, getTargetWS());
+        if (parsed.error || !parsed.path || !parsed.mode) {
+          addMessage("reply", "error", parsed.error ?? "Usage: /add-dir <path> [ro|rw]");
+          return;
+        }
+        const cur = getTargetDirs();
+        const next = [...cur];
+        const idx = next.findIndex((d) => d.path === parsed.path);
+        const entry: ContextDir = { path: parsed.path, mode: parsed.mode };
+        if (idx >= 0) next[idx] = entry;
+        else next.push(entry);
+        if (onUpdateContextDirs) onUpdateContextDirs(sessionId, next);
+        else addMessage("reply", "info", `Added ${shortenHome(parsed.path)} [${parsed.mode}]`);
+      };
+      const applyRemoveDir = (arg: string) => {
+        const rawArg = arg.trim();
+        if (!rawArg) {
+          addMessage("reply", "error", "Usage: /rm-dir <path>");
+          return;
+        }
+        const resolved = resolveCliDirPath(rawArg, getTargetWS()).path ?? rawArg;
+        const cur = getTargetDirs();
+        const next = cur.filter(
+          (d) => d.path !== rawArg && d.path !== resolved && shortenHome(d.path) !== rawArg,
+        );
+        if (next.length === cur.length) {
+          addMessage("reply", "error", `Directory not in session context: ${rawArg}`);
+          return;
+        }
+        if (onUpdateContextDirs) onUpdateContextDirs(sessionId, next);
+        else addMessage("reply", "info", `Removed ${rawArg}`);
+      };
+      if (lower === "/dirs") {
+        setWorkspaceTarget({ sessionId });
+        setModal("workspace");
+        return;
+      }
+      if (lower === "/context" || lower.startsWith("/context ")) {
+        const rest = trimmed.slice(8).trim();
+        if (!rest) {
+          setWorkspaceTarget({ sessionId });
+          setModal("workspace");
+          return;
+        }
+        const sp = rest.indexOf(" ");
+        const sub = (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
+        const arg = sp >= 0 ? rest.slice(sp + 1).trim() : "";
+        if (sub === "add") {
+          applyAddDir(arg);
+          return;
+        }
+        if (sub === "rm" || sub === "remove" || sub === "del" || sub === "delete") {
+          applyRemoveDir(arg);
+          return;
+        }
+        addMessage("reply", "error", "Usage: /context [add <path> [ro|rw] | rm <path>]");
+        return;
+      }
+      if (lower === "/add-dir" || lower.startsWith("/add-dir ")) {
+        const arg = trimmed.slice(8).trim();
+        if (!arg) {
+          setWorkspaceTarget({ sessionId });
+          setModal("workspace");
+          return;
+        }
+        applyAddDir(arg);
+        return;
+      }
+      if (lower === "/rm-dir" || lower.startsWith("/rm-dir ")) {
+        applyRemoveDir(trimmed.slice(7));
+        return;
+      }
+      if (lower === "/workspace" || lower === "/cd" || lower.startsWith("/workspace ") || lower.startsWith("/cd ")) {
+        const prefixLen = lower.startsWith("/workspace") ? 10 : 3;
+        const arg = trimmed.slice(prefixLen).trim();
+        if (!arg) {
+          setWorkspaceTarget({ sessionId });
+          setModal("workspace");
+          return;
+        }
+        const res = resolveCliDirPath(arg, getTargetWS());
+        if (res.error || !res.path) {
+          addMessage("reply", "error", res.error ?? "Invalid workspace path");
+          return;
+        }
+        if (onUpdateWorkspace) onUpdateWorkspace(sessionId, res.path);
+        else addMessage("reply", "info", `Workspace set to ${shortenHome(res.path)}`);
         return;
       }
       if (lower === "/mcp" || lower.startsWith("/mcp ")) {
@@ -1098,6 +1363,7 @@ export function App({
       navigate,
       onClearQueue,
       onClearTurns,
+      onChangeTranscriptMode,
       onCompactSession,
       onConnectJetBrains,
       onDeleteMCPServer,
@@ -1110,12 +1376,19 @@ export function App({
       onSteerRun,
       onSubmitPrompt,
       onTestMCPServer,
+      onUpdateContextDirs,
+      onUpdateWorkspace,
       onUpsertMCPServer,
       openMessages,
       openNewInstance,
       activeTitle,
       handleCopy,
       sampling,
+      defaultContextDirs,
+      sessionStates,
+      sessions,
+      transcriptMode,
+      workspaceRoot,
     ],
   );
 
@@ -1262,6 +1535,19 @@ export function App({
         ] as Array<[string, string]>,
       };
     }
+    if (modal === "workspace") {
+      return {
+        dialogMode: true,
+        areaTitle: "Workspace & Dirs",
+        areaEntries: [
+          ["p", "Edit primary workspace"],
+          ["a", "Add context/sandbox dir"],
+          ["m / Space", "Toggle rw / ro"],
+          ["x / Del", "Remove selected dir"],
+          ["Esc", "Close"],
+        ] as Array<[string, string]>,
+      };
+    }
     if (modal === "messages") {
       return {
         dialogMode: true,
@@ -1300,6 +1586,7 @@ export function App({
           ["1 / 2 (in dock)", "Allow once / deny"],
           ["Enter", "Open instance"],
           ["n / p / s / F", "New / pin / stop / fork"],
+          ["w / W", "Default / session dirs"],
           ["R / d / Del", "Rename / delete instance"],
           ["/  s:needs w:dir", "Search & filter"],
           ["Left / Right", "Switch page"],
@@ -1318,8 +1605,10 @@ export function App({
           ["Alt+C / /copy", "Copy reply (code | all)"],
           ["Ctrl+V / /paste", "Paste clipboard"],
           ["/rename [auto]", "Rename session"],
-          ["Ctrl+O / Ctrl+T", "Tools / thinking"],
-          ["PgUp/PgDn / Wheel", "Scroll transcript"],
+          ["/dirs /add-dir /cd", "Workspace & sandbox dirs"],
+          ["Ctrl+O / /view", "Expand / condense context"],
+          ["Ctrl+T / /thoughts", "Toggle thoughts only"],
+          ["Drag rail / Wheel", "Scroll transcript"],
           ["y/1 s n/2 Esc", "Allow / session / deny"],
         ] as Array<[string, string]>,
       };
@@ -1353,6 +1642,7 @@ export function App({
     if (modal === "palette") return "Commands";
     if (modal === "models") return "Models";
     if (modal === "settings") return "Settings";
+    if (modal === "workspace") return "Workspace";
     if (modal === "messages") return "Messages";
     if (modal === "rename") return "Rename";
     if (modal === "stop_confirm") return "Stop instance";
@@ -1366,13 +1656,26 @@ export function App({
   })();
 
   const activeEntry = activeStatusEntry(statusLog);
-  const agentWs = shortenHome(effectiveSession?.workspace_root ?? workspaceRoot);
+  const globalExtraDirs = daemonConfig?.sandbox.extra_dirs ?? [];
+  const effectiveAgentWS =
+    currentAgentState?.workspaceRoot ?? effectiveSession?.workspace_root ?? workspaceRoot;
+  const effectiveSessionDirs =
+    currentAgentState?.contextDirs ??
+    effectiveSession?.context_dirs ??
+    (route.page === "agent" && route.sessionId ? [] : defaultContextDirs);
+  const effectiveExtraDirCount = dedupContextDirsCount(effectiveSessionDirs, globalExtraDirs);
+  const defaultExtraDirCount = dedupContextDirsCount(defaultContextDirs, globalExtraDirs);
+  const agentWs = shortenHome(effectiveAgentWS);
+  const extraDirSuffix =
+    effectiveExtraDirCount > 0
+      ? ` (+${effectiveExtraDirCount} dir${effectiveExtraDirCount === 1 ? "" : "s"})`
+      : "";
   const restingText =
     route.page === "home"
-      ? "Enter open · n new · R rename · d delete · F fork · s stop · Space info"
+      ? "Enter open · n new · w dirs · R rename · d delete · F fork · s stop · Space info"
       : route.page === "agent"
         // noinspection HttpUrlsUsage
-        ? `${agentWs}${termWidth >= 92 ? ` • http://${health.proxy_listen}` : ""}${termWidth >= 118 ? " • Shift+Tab mode · Alt+C copy · /mcp" : ""}`
+        ? `${agentWs}${extraDirSuffix}${termWidth >= 92 ? ` • http://${health.proxy_listen}` : ""}${termWidth >= 118 ? " • Shift+Tab mode · Alt+C copy · /dirs" : ""}`
         : route.page === "proxy"
           ? `${traces.length} trace${traces.length === 1 ? "" : "s"} · / filter · c cassette · r replay`
           : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"} · Enter diffs · f failing · R run`;
@@ -1412,12 +1715,28 @@ export function App({
       : effectiveProfile === "auto-edit"
         ? th.warning
         : th.success;
+  const viewBadgeLabel =
+    displayFlags.showThinking && displayFlags.toolVerbose
+      ? "⊞ expanded"
+      : !displayFlags.showThinking && !displayFlags.toolVerbose
+        ? termWidth >= 104
+          ? "⊟ compact"
+          : ""
+        : displayFlags.showThinking
+          ? "⊞ thoughts"
+          : "⊞ turns";
+  const viewBadgeColor =
+    displayFlags.showThinking
+      ? th.violet
+      : displayFlags.toolVerbose
+        ? th.info
+        : th.readOnly;
   const agentCompacted = currentAgentState ? currentAgentState.compactedCount : compactedCount;
   const agentBudget = currentAgentState ? currentAgentState.budgetSummary : budgetSummary;
   const showAgentExtras = route.page === "agent" && termWidth >= 108;
   const rightHeaderPlain =
     route.page === "agent"
-      ? `${agentModelText}${tempTag ? `  •  ${tempTag}` : ""}  •  ${agentPolicyLabel}${showAgentExtras && agentCompacted > 0 ? `  •  c:${agentCompacted}` : ""}${showAgentExtras && agentBudget ? `  •  ${agentBudget}` : ""}  •  ● ${health.status}`
+      ? `${agentModelText}${tempTag ? `  •  ${tempTag}` : ""}  •  ${agentPolicyLabel}${viewBadgeLabel ? `  •  ${viewBadgeLabel}` : ""}${showAgentExtras && agentCompacted > 0 ? `  •  c:${agentCompacted}` : ""}${showAgentExtras && agentBudget ? `  •  ${agentBudget}` : ""}  •  ● ${health.status}`
       // noinspection HttpUrlsUsage
       : `${termWidth >= 78 ? `http://${health.proxy_listen}  •  ` : ""}● ${health.status}${termWidth >= 64 ? `  •  v${health.version}` : ""}`;
   const leftHeaderMax = Math.max(12, termWidth - rightHeaderPlain.length - 7);
@@ -1485,6 +1804,12 @@ export function App({
                   ) : null}
                   <Text color={th.muted}>{"  •  "}</Text>
                   <Text color={agentPolicyColor}>{agentPolicyLabel}</Text>
+                  {viewBadgeLabel ? (
+                    <>
+                      <Text color={th.muted}>{"  •  "}</Text>
+                      <Text color={viewBadgeColor}>{viewBadgeLabel}</Text>
+                    </>
+                  ) : null}
                   {showAgentExtras && agentCompacted > 0 ? (
                     <Text color={th.violet}>{`  •  c:${agentCompacted}`}</Text>
                   ) : null}
@@ -1555,6 +1880,7 @@ export function App({
                 initialTheme={themeId}
                 initialIconStyle={iconStyle}
                 initialGraphicsMode={graphicsMode}
+                initialTranscriptMode={transcriptMode}
                 initialSampling={sampling}
                 initialTab={settingsTab}
                 daemonConfig={daemonConfig}
@@ -1564,24 +1890,32 @@ export function App({
                 graphicsReason={graphicsReason}
                 maxWidth={termWidth}
                 isActive={modal === "settings"}
-                onPreview={(t, ic, gm) => {
+                onPreview={(t, ic, gm, _s, tm) => {
                   setThemeId(t);
                   setIconStyle(ic);
                   setGraphicsMode(gm);
+                  if (tm) setTranscriptMode(tm);
                 }}
-                onKeep={(t, ic, gm, nextSampling) => {
+                onKeep={(t, ic, gm, nextSampling, tm) => {
+                  const nextTM = tm ?? transcriptMode;
                   setThemeId(t);
                   setIconStyle(ic);
                   setGraphicsMode(gm);
+                  setTranscriptMode(nextTM);
+                  setDisplayFlags({
+                    showThinking: nextTM === "expanded",
+                    toolVerbose: nextTM === "expanded",
+                  });
                   setSampling(nextSampling);
-                  onSavePreferences?.(t, ic, gm, nextSampling);
+                  onSavePreferences?.(t, ic, gm, nextSampling, nextTM);
                   addMessage("reply", "info", "Settings kept");
                   setModal(null);
                 }}
-                onCancel={(t, ic, gm) => {
+                onCancel={(t, ic, gm, _s, tm) => {
                   setThemeId(t);
                   setIconStyle(ic);
                   setGraphicsMode(gm);
+                  if (tm) setTranscriptMode(tm);
                   setModal(null);
                 }}
                 onSaveDaemonConfig={onSaveDaemonConfig}
@@ -1591,6 +1925,44 @@ export function App({
                 onDiscoverJetBrains={onDiscoverJetBrains}
                 onConnectJetBrains={onConnectJetBrains}
               />
+            ) : modal === "workspace" && workspaceTarget ? (
+              (() => {
+                const tSid = workspaceTarget.sessionId;
+                const tSession = tSid ? sessions.find((s) => s.session_id === tSid) : undefined;
+                const tState = tSid ? sessionStates?.[tSid] : sessionStates?.["__draft__"];
+                const tWS = tState?.workspaceRoot ?? tSession?.workspace_root ?? workspaceRoot;
+                const tDirs =
+                  tState?.contextDirs ?? tSession?.context_dirs ?? (tSid ? [] : defaultContextDirs);
+                return (
+                  <WorkspaceDialog
+                    title={
+                      tSid
+                        ? `Workspace · ${truncateText(tSession?.title || tSid, 32)}`
+                        : "Default Workspace & Context Dirs"
+                    }
+                    primaryWorkspace={tWS}
+                    sessionDirs={tDirs}
+                    globalDirs={globalExtraDirs}
+                    canEditGlobal={Boolean(onUpdateGlobalDirs)}
+                    maxWidth={termWidth}
+                    isActive={modal === "workspace"}
+                    onReadClipboard={onReadClipboard}
+                    onUpdateWorkspace={(nextPath) => {
+                      if (onUpdateWorkspace) onUpdateWorkspace(tSid, nextPath);
+                      else addMessage("reply", "info", `Workspace set to ${shortenHome(nextPath)}`);
+                    }}
+                    onUpdateSessionDirs={(nextDirs) => {
+                      if (onUpdateContextDirs) onUpdateContextDirs(tSid, nextDirs);
+                      else addMessage("reply", "info", `Updated context dirs (${nextDirs.length})`);
+                    }}
+                    onUpdateGlobalDirs={onUpdateGlobalDirs}
+                    onClose={() => {
+                      setWorkspaceTarget(null);
+                      setModal(null);
+                    }}
+                  />
+                );
+              })()
             ) : modal === "messages" ? (
               <MessagesDialog
                 entries={statusLog.entries}
@@ -1698,6 +2070,8 @@ export function App({
             ) : route.page === "home" ? (
               <InstancesHome
                 sessions={sessions}
+                defaultWorkspace={workspaceRoot}
+                defaultContextDirCount={defaultExtraDirCount}
                 graphicsEnabled={graphicsEnabled}
                 loading={homeLoading}
                 reloading={homeReloading}
@@ -1705,11 +2079,20 @@ export function App({
                 innerWidth={contentWidth}
                 viewportRows={bodyHeight}
                 bodyTopRow={3}
+                railCol={railCol}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onFilterFocusChange={setHomeFiltering}
                 onOpenSession={openSession}
                 onNewInstance={openNewInstance}
+                onOpenWorkspace={() => {
+                  setWorkspaceTarget({ sessionId: undefined });
+                  setModal("workspace");
+                }}
+                onEditSessionWorkspace={(ses) => {
+                  setWorkspaceTarget({ sessionId: ses.session_id });
+                  setModal("workspace");
+                }}
                 onForkSession={(sid) => onForkSession?.(sid)}
                 onStopSession={(ses) => {
                   if (ses.status === "running" || ses.status === "waiting_approval" || ses.status === "queued") {
@@ -1745,6 +2128,7 @@ export function App({
                 innerWidth={contentWidth}
                 viewportRows={bodyHeight}
                 bodyTopRow={3}
+                railCol={railCol}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onFilterFocusChange={setProxyFiltering}
@@ -1761,6 +2145,7 @@ export function App({
                 innerWidth={contentWidth}
                 viewportRows={bodyHeight}
                 bodyTopRow={3}
+                railCol={railCol}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onRunEval={onRunEval}
@@ -1781,10 +2166,30 @@ export function App({
                 pendingApproval={effectiveApproval}
                 viewportRows={bodyHeight}
                 innerWidth={contentWidth}
+                bodyTopRow={3}
+                railCol={railCol}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
+                transcriptMode={transcriptMode}
+                thoughtsToggleSignal={thoughtsToggleSignal}
                 clearDraftSignal={clearDraftSignal}
                 injectedDraft={currentAgentState?.injectedDraft ?? null}
+                onChangeTranscriptMode={(nextMode) => {
+                  setTranscriptMode(nextMode);
+                  setDisplayFlags({
+                    showThinking: nextMode === "expanded",
+                    toolVerbose: nextMode === "expanded",
+                  });
+                  onChangeTranscriptMode?.(nextMode);
+                  addMessage(
+                    "reply",
+                    "info",
+                    nextMode === "expanded"
+                      ? "View: expanded (full thoughts & turns)"
+                      : "View: compact (folded thoughts & turns)",
+                  );
+                }}
+                onDisplayFlagsChange={setDisplayFlags}
                 onComposerStateChange={handleComposerStateChange}
                 onSlashTabConsumed={() => {
                   slashTabConsumedRef.current = true;

@@ -13,6 +13,7 @@ import type {
 import {
   DEFAULT_SAMPLING_PREFS,
   type ModelSamplingPrefs,
+  type TranscriptViewMode,
 } from "../client/ui-store.js";
 import { isCtrlEnterKey, useRawSpecialKeys } from "./keys.js";
 import type { GraphicsMode } from "./kittyGraphics.js";
@@ -40,6 +41,11 @@ const GRAPHICS_OPTIONS: Array<{ id: GraphicsMode; label: string }> = [
   { id: "auto", label: "Auto" },
   { id: "on", label: "On" },
   { id: "off", label: "Off" },
+];
+
+const TRANSCRIPT_OPTIONS: Array<{ id: TranscriptViewMode; label: string }> = [
+  { id: "compact", label: "Compact" },
+  { id: "expanded", label: "Expanded" },
 ];
 
 const SECRET_MODES: Array<GuardrailsSettings["secret_mode"]> = ["redact", "block", "warn"];
@@ -177,6 +183,7 @@ export interface SettingsDialogProps {
   initialTheme: ThemeId;
   initialIconStyle: IconStyle;
   initialGraphicsMode?: GraphicsMode;
+  initialTranscriptMode?: TranscriptViewMode;
   initialSampling?: ModelSamplingPrefs;
   initialTab?: SettingsTab;
   daemonConfig?: ConfigResponse | null;
@@ -191,18 +198,21 @@ export interface SettingsDialogProps {
     iconStyle: IconStyle,
     graphicsMode: GraphicsMode,
     sampling: ModelSamplingPrefs,
+    transcriptMode?: TranscriptViewMode,
   ) => void;
   onKeep: (
     theme: ThemeId,
     iconStyle: IconStyle,
     graphicsMode: GraphicsMode,
     sampling: ModelSamplingPrefs,
+    transcriptMode?: TranscriptViewMode,
   ) => void;
   onCancel: (
     theme: ThemeId,
     iconStyle: IconStyle,
     graphicsMode: GraphicsMode,
     sampling: ModelSamplingPrefs,
+    transcriptMode?: TranscriptViewMode,
   ) => void;
   onSaveDaemonConfig?: (patch: UpdateConfigRequest) => void;
   onUpsertMCPServer?: (spec: MCPServerSpec) => void;
@@ -236,6 +246,7 @@ export function SettingsDialog({
   initialTheme,
   initialIconStyle,
   initialGraphicsMode = DEFAULT_GRAPHICS_MODE,
+  initialTranscriptMode = "compact",
   initialSampling = DEFAULT_SAMPLING_PREFS,
   initialTab = "appearance",
   daemonConfig = null,
@@ -263,6 +274,7 @@ export function SettingsDialog({
   const [baselineTheme] = useState<ThemeId>(initialTheme);
   const [baselineIcons] = useState<IconStyle>(initialIconStyle);
   const [baselineGraphics] = useState<GraphicsMode>(initialGraphicsMode);
+  const [baselineTranscriptMode] = useState<TranscriptViewMode>(initialTranscriptMode);
   const [baselineSampling] = useState<ModelSamplingPrefs>({ ...initialSampling });
   const [baselineDaemon, setBaselineDaemon] = useState<DaemonDraft>(() =>
     defaultDaemonDraft(daemonConfig),
@@ -271,6 +283,7 @@ export function SettingsDialog({
   const [draftTheme, setDraftTheme] = useState<ThemeId>(initialTheme);
   const [draftIcons, setDraftIcons] = useState<IconStyle>(initialIconStyle);
   const [draftGraphics, setDraftGraphics] = useState<GraphicsMode>(initialGraphicsMode);
+  const [draftTranscriptMode, setDraftTranscriptMode] = useState<TranscriptViewMode>(initialTranscriptMode);
   const [draftSampling, setDraftSampling] = useState<ModelSamplingPrefs>({ ...initialSampling });
   const [draftDaemon, setDraftDaemon] = useState<DaemonDraft>(() =>
     defaultDaemonDraft(daemonConfig),
@@ -285,7 +298,8 @@ export function SettingsDialog({
   const appearanceDirty =
     draftTheme !== baselineTheme ||
     draftIcons !== baselineIcons ||
-    draftGraphics !== baselineGraphics;
+    draftGraphics !== baselineGraphics ||
+    draftTranscriptMode !== baselineTranscriptMode;
   const modelDirty = !samplingEqual(draftSampling, baselineSampling);
 
   useEffect(() => {
@@ -301,17 +315,22 @@ export function SettingsDialog({
 
   const setThemeWithPreview = (next: ThemeId) => {
     setDraftTheme(next);
-    onPreview(next, draftIcons, draftGraphics, draftSampling);
+    onPreview(next, draftIcons, draftGraphics, draftSampling, draftTranscriptMode);
   };
 
   const setIconsWithPreview = (next: IconStyle) => {
     setDraftIcons(next);
-    onPreview(draftTheme, next, draftGraphics, draftSampling);
+    onPreview(draftTheme, next, draftGraphics, draftSampling, draftTranscriptMode);
   };
 
   const setGraphicsWithPreview = (next: GraphicsMode) => {
     setDraftGraphics(next);
-    onPreview(draftTheme, draftIcons, next, draftSampling);
+    onPreview(draftTheme, draftIcons, next, draftSampling, draftTranscriptMode);
+  };
+
+  const setTranscriptModeWithPreview = (next: TranscriptViewMode) => {
+    setDraftTranscriptMode(next);
+    onPreview(draftTheme, draftIcons, draftGraphics, draftSampling, next);
   };
 
   const switchTab = (next: SettingsTab) => {
@@ -328,7 +347,7 @@ export function SettingsDialog({
         budgets: draftDaemon.budgets,
       });
     }
-    onKeep(draftTheme, draftIcons, draftGraphics, draftSampling);
+    onKeep(draftTheme, draftIcons, draftGraphics, draftSampling, draftTranscriptMode);
   };
 
   const submitAddForm = (form: AddMCPFormState) => {
@@ -446,7 +465,7 @@ export function SettingsDialog({
       }
 
       if (key.escape) {
-        onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling);
+        onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling, baselineTranscriptMode);
         return;
       }
       if (isCtrlEnterKey(input, key)) {
@@ -475,11 +494,11 @@ export function SettingsDialog({
 
       if (tab === "appearance") {
         if (key.tab && key.shift) {
-          setFocusIdx((f) => (f + 4) % 5);
+          setFocusIdx((f) => (f + 5) % 6);
           return;
         }
         if (key.tab) {
-          setFocusIdx((f) => (f + 1) % 5);
+          setFocusIdx((f) => (f + 1) % 6);
           return;
         }
         if (focusIdx === 0) {
@@ -509,14 +528,23 @@ export function SettingsDialog({
           }
           return;
         }
-        if (focusIdx === 3 && (input === " " || key.rightArrow)) {
-          if (input === " ") commitAll();
-          else setFocusIdx(4);
+        if (focusIdx === 3) {
+          const cur = TRANSCRIPT_OPTIONS.findIndex((o) => o.id === draftTranscriptMode);
+          if (key.rightArrow || key.downArrow || input === "l" || input === " ") {
+            setTranscriptModeWithPreview(TRANSCRIPT_OPTIONS[(cur + 1) % TRANSCRIPT_OPTIONS.length]!.id);
+          } else if (key.leftArrow || key.upArrow || input === "h") {
+            setTranscriptModeWithPreview(TRANSCRIPT_OPTIONS[(cur - 1 + TRANSCRIPT_OPTIONS.length) % TRANSCRIPT_OPTIONS.length]!.id);
+          }
           return;
         }
-        if (focusIdx === 4 && (input === " " || key.leftArrow)) {
-          if (input === " ") onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling);
-          else setFocusIdx(3);
+        if (focusIdx === 4 && (input === " " || key.rightArrow)) {
+          if (input === " ") commitAll();
+          else setFocusIdx(5);
+          return;
+        }
+        if (focusIdx === 5 && (input === " " || key.leftArrow)) {
+          if (input === " ") onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling, baselineTranscriptMode);
+          else setFocusIdx(4);
         }
         return;
       }
@@ -573,7 +601,7 @@ export function SettingsDialog({
           return;
         }
         if (focusIdx === MODEL_CANCEL_IDX && (input === " " || key.leftArrow)) {
-          if (input === " ") onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling);
+          if (input === " ") onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling, baselineTranscriptMode);
           else setFocusIdx(MODEL_KEEP_IDX);
         }
         return;
@@ -703,7 +731,7 @@ export function SettingsDialog({
         if (input === " ") commitAll();
         else setFocusIdx(DAEMON_CANCEL_IDX);
       } else if (focusIdx === DAEMON_CANCEL_IDX && (input === " " || key.leftArrow)) {
-        if (input === " ") onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling);
+        if (input === " ") onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling, baselineTranscriptMode);
         else setFocusIdx(DAEMON_KEEP_IDX);
       }
     },
@@ -841,6 +869,31 @@ export function SettingsDialog({
                   : graphicsReason
                     ? `Auto: ${graphicsReason}`
                     : "Kitty graphics (Ghostty / Kitty / WezTerm)"}
+              </Text>
+            </Box>
+
+            <Box marginTop={1} flexDirection="column">
+              <Text bold={focusIdx === 3} color={focusIdx === 3 ? th.gold : th.subtext}>
+                Transcript
+              </Text>
+              <Box gap={2} flexWrap="wrap">
+                {TRANSCRIPT_OPTIONS.map((opt) => {
+                  const chosen = draftTranscriptMode === opt.id;
+                  return (
+                    <Text
+                      key={opt.id}
+                      color={chosen ? th.text : th.subtext}
+                      bold={chosen && focusIdx === 3}
+                    >
+                      {chosen ? "(•)" : "( )"} {opt.label}
+                    </Text>
+                  );
+                })}
+              </Box>
+              <Text color={th.readOnly}>
+                {draftTranscriptMode !== "compact"
+                  ? "(default: Compact · Ctrl+O toggles)"
+                  : "Thoughts & tool turns (Ctrl+O / /view)"}
               </Text>
             </Box>
           </Box>
@@ -1014,6 +1067,9 @@ export function SettingsDialog({
             })}
             <Box marginTop={1} flexDirection="column">
               <Text color={th.readOnly}>
+                {`  Global extra dirs: ${daemonConfig?.sandbox.extra_dirs?.length ?? 0} (manage via /dirs)`}
+              </Text>
+              <Text color={th.readOnly}>
                 {truncateText(
                   `  ${daemonConfig?.config_path || "(in-memory)"} · ${daemonConfig?.lane_count ?? 0} lanes · ${daemonConfig?.route_count ?? 0} routes`,
                   Math.max(20, contentWidth - 2),
@@ -1033,7 +1089,7 @@ export function SettingsDialog({
             addForm
               ? false
               : tab === "appearance"
-                ? focusIdx === 3
+                ? focusIdx === 4
                 : tab === "model"
                   ? focusIdx === MODEL_KEEP_IDX
                   : tab === "daemon"
@@ -1048,7 +1104,7 @@ export function SettingsDialog({
             addForm
               ? false
               : tab === "appearance"
-                ? focusIdx === 4
+                ? focusIdx === 5
                 : tab === "model"
                   ? focusIdx === MODEL_CANCEL_IDX
                   : tab === "daemon"

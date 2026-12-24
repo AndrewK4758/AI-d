@@ -644,16 +644,27 @@ func TestManagerSessionLiveSnapshotAndTurns(t *testing.T) {
 		t.Fatalf("expected non-empty persisted turns")
 	}
 	var sawUser, sawTool bool
-	for _, tr := range turns {
+	thoughtIdx := -1
+	toolCallIdx := -1
+	for idx, tr := range turns {
 		if tr.Role == "user" && strings.Contains(tr.Text, "Inspect hello.txt") {
 			sawUser = true
 		}
+		if tr.Role == "assistant" && strings.Contains(tr.Thinking, "Checking workspace") && thoughtIdx < 0 {
+			thoughtIdx = idx
+		}
 		if tr.Role == "tool" {
 			sawTool = true
+			if tr.ToolName == "fs_read" && tr.ToolStatus == "" && toolCallIdx < 0 {
+				toolCallIdx = idx
+			}
 		}
 	}
 	if !sawUser || !sawTool {
 		t.Fatalf("expected user and tool turns in snapshot, got %+v", turns)
+	}
+	if thoughtIdx < 0 || toolCallIdx < 0 || thoughtIdx >= toolCallIdx {
+		t.Fatalf("expected assistant thought before fs_read tool call, got thoughtIdx=%d toolCallIdx=%d turns=%+v", thoughtIdx, toolCallIdx, turns)
 	}
 }
 
@@ -910,4 +921,192 @@ func TestManagerCompactSessionAndAutoCompactConfig(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("run with autoCompact=false did not complete")
+}
+
+type contextDirTestModel struct {
+	step         atomic.Int32
+	instructions []string
+	roEditErr    string
+	globSawRW    bool
+	globSawRO    bool
+	searchSawRW  bool
+	searchSawRO  bool
+	lastSearch   string
+	rwPath       string
+	roPath       string
+	wsPath       string
+}
+
+func (m *contextDirTestModel) Name() string                  { return "ctx-dir-model" }
+func (m *contextDirTestModel) Capabilities() model.Capabilities { return model.Capabilities{AcceptsOutputSchemaAndTools: true} }
+
+func (m *contextDirTestModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		if req.Config != nil && req.Config.SystemInstruction != nil {
+			var sb strings.Builder
+			for _, p := range req.Config.SystemInstruction.Parts {
+				if p != nil {
+					sb.WriteString(p.Text)
+				}
+			}
+			m.instructions = append(m.instructions, sb.String())
+		}
+		for _, c := range req.Contents {
+			if c == nil {
+				continue
+			}
+			for _, p := range c.Parts {
+				if p == nil || p.FunctionResponse == nil {
+					continue
+				}
+				raw, _ := json.Marshal(p.FunctionResponse.Response)
+				s := string(raw)
+				switch p.FunctionResponse.Name {
+				case "fs_glob":
+					if strings.Contains(s, "extra_rw.txt") {
+						m.globSawRW = true
+					}
+					if strings.Contains(s, "extra_ro.txt") {
+						m.globSawRO = true
+					}
+				case "fs_search":
+					m.lastSearch = s
+					if strings.Contains(s, "extra_rw.txt") {
+						m.searchSawRW = true
+					}
+					if strings.Contains(s, "extra_ro.txt") {
+						m.searchSawRO = true
+					}
+				case "fs_edit":
+					if strings.Contains(s, "read-only") || strings.Contains(s, "error") {
+						m.roEditErr = s
+					}
+				}
+			}
+		}
+
+		switch m.step.Add(1) {
+		case 1:
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "fs_glob", Args: map[string]any{"pattern": "*.txt"}}},
+						{FunctionCall: &genai.FunctionCall{ID: "c2", Name: "fs_search", Args: map[string]any{"query": "EXTRA_MARKER"}}},
+						{FunctionCall: &genai.FunctionCall{ID: "c3", Name: "fs_read", Args: map[string]any{"path": filepath.Join(m.roPath, "extra_ro.txt")}}},
+						{FunctionCall: &genai.FunctionCall{ID: "c4", Name: "fs_edit", Args: map[string]any{"path": filepath.Join(m.rwPath, "extra_rw.txt"), "old_text": "before", "new_text": "after"}}},
+						{FunctionCall: &genai.FunctionCall{ID: "c5", Name: "fs_edit", Args: map[string]any{"path": filepath.Join(m.roPath, "extra_ro.txt"), "old_text": "locked", "new_text": "hacked"}}},
+					},
+				},
+				TurnComplete: true,
+			}, nil)
+		default:
+			yield(&model.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ctx-done"}}},
+				TurnComplete: true,
+			}, nil)
+		}
+	}
+}
+
+func TestManagerContextDirsInstructionAndTools(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	ws2 := t.TempDir()
+	rwDir := t.TempDir()
+	roDir := t.TempDir()
+
+	_ = os.WriteFile(filepath.Join(ws, "ws.txt"), []byte("EXTRA_MARKER ws"), 0o644)
+	_ = os.WriteFile(filepath.Join(rwDir, "extra_rw.txt"), []byte("EXTRA_MARKER before"), 0o644)
+	_ = os.WriteFile(filepath.Join(roDir, "extra_ro.txt"), []byte("EXTRA_MARKER locked"), 0o644)
+
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "ctxmgr.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	mdl := &contextDirTestModel{wsPath: ws, rwPath: rwDir, roPath: roDir}
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return mdl },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	r1, err := mgr.StartRun(ctx, runtime.StartRunParams{
+		Prompt:        "Inspect context dirs",
+		WorkspaceRoot: ws,
+		ContextDirs: []store.ContextDir{
+			{Path: rwDir, Mode: "rw"},
+			{Path: roDir, Mode: "ro"},
+		},
+		PolicyProfile: "auto-edit",
+	})
+	if err != nil {
+		t.Fatalf("StartRun r1: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := mgr.GetRun(r1.RunID)
+		if got.Status == runtime.RunStatusCompleted {
+			break
+		}
+		if got.Status == runtime.RunStatusFailed {
+			t.Fatalf("r1 failed: %+v", got)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if len(mdl.instructions) == 0 {
+		t.Fatalf("expected system instruction captured")
+	}
+	inst := mdl.instructions[0]
+	if !strings.Contains(inst, ws) || !strings.Contains(inst, rwDir+" (read-write)") || !strings.Contains(inst, roDir+" (read-only)") {
+		t.Fatalf("system instruction missing workspace/context dirs: %s", inst)
+	}
+	if !mdl.globSawRW || !mdl.globSawRO || !mdl.searchSawRW || !mdl.searchSawRO {
+		t.Fatalf("multi-root glob/search missing files: globRW=%v globRO=%v searchRW=%v searchRO=%v lastSearch=%s", mdl.globSawRW, mdl.globSawRO, mdl.searchSawRW, mdl.searchSawRO, mdl.lastSearch)
+	}
+	rwBytes, _ := os.ReadFile(filepath.Join(rwDir, "extra_rw.txt"))
+	if !strings.Contains(string(rwBytes), "after") {
+		t.Fatalf("expected RW extra dir edited, got %q", string(rwBytes))
+	}
+	roBytes, _ := os.ReadFile(filepath.Join(roDir, "extra_ro.txt"))
+	if !strings.Contains(string(roBytes), "locked") {
+		t.Fatalf("expected RO extra dir unchanged, got %q", string(roBytes))
+	}
+	if mdl.roEditErr == "" {
+		t.Fatalf("expected RO edit error captured in function response")
+	}
+
+	// UpdateSessionWorkspace switches workspace and clears extra dirs for subsequent runs.
+	empty := []store.ContextDir{}
+	if _, err := mgr.UpdateSessionWorkspace(ctx, r1.SessionID, &ws2, &empty); err != nil {
+		t.Fatalf("UpdateSessionWorkspace: %v", err)
+	}
+	mdl.instructions = nil
+	r2, err := mgr.StartRun(ctx, runtime.StartRunParams{
+		SessionID: r1.SessionID,
+		Prompt:    "Follow up",
+	})
+	if err != nil {
+		t.Fatalf("StartRun r2: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := mgr.GetRun(r2.RunID)
+		if got.Status == runtime.RunStatusCompleted {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(mdl.instructions) == 0 || !strings.Contains(mdl.instructions[0], ws2) || strings.Contains(mdl.instructions[0], rwDir) {
+		t.Fatalf("expected updated workspace %q without %q in instruction, got %v", ws2, rwDir, mdl.instructions)
+	}
 }

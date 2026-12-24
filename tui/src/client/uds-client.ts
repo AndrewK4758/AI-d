@@ -6,6 +6,7 @@ import path from "node:path";
 import type { components } from "./api.gen.js";
 
 export type HealthResponse = components["schemas"]["HealthResponse"];
+export type ContextDir = components["schemas"]["ContextDir"];
 export type Session = components["schemas"]["Session"];
 export type CreateSessionRequest = components["schemas"]["CreateSessionRequest"];
 export type SessionListResponse = components["schemas"]["SessionListResponse"];

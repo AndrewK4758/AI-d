@@ -9,6 +9,7 @@ import { EventCoalescer } from "./client/coalescer.js";
 import type {
   ApprovalRequest,
   ConfigResponse,
+  ContextDir,
   EvalRunDetail,
   HealthResponse,
   JetBrainsCandidate,
@@ -24,6 +25,7 @@ import {
   loadUIState,
   saveUIState,
   type ModelSamplingPrefs,
+  type TranscriptViewMode,
 } from "./client/ui-store.js";
 import { App } from "./views/App.js";
 import { layoutColumns, truncatePathStart } from "./views/columns.js";
@@ -56,6 +58,11 @@ import {
 } from "./views/textFormat.js";
 import { getTheme } from "./views/theme.js";
 import { formatAge, formatAgo, formatLocalAt, formatRunning, formatTook } from "./views/times.js";
+import {
+  IDLE_SCROLLBAR_DRAG,
+  computeScrollRailMetrics,
+  handleScrollbarMouseEvent,
+} from "./views/ui.js";
 
 const nowMs = new Date(2026, 11, 22, 10, 30, 0).getTime();
 const nowNs = nowMs * 1_000_000;
@@ -215,17 +222,86 @@ describe("MentalDesk utilities & SGR 1006 mouse parsing", () => {
     if (countIdx >= 0) assert.equal(cells[countIdx]!.trim(), "42");
   });
 
-  it("parses and strips SGR 1006 mouse sequences cleanly", () => {
+  it("parses and strips SGR 1006 mouse sequences including drag and ignores horizontal wheel", () => {
     assert.equal(isMouseSequence("\x1b[<0;22;1M"), true);
+    assert.equal(isMouseSequence("\x1b[<32;95;12M"), true);
     assert.equal(isMouseSequence("[<64;10;5M"), true);
     assert.equal(isMouseSequence("hello"), false);
-    assert.equal(stripMouseSequences("ab\x1b[<0;2;3Mcd"), "abcd");
-    const evs = parseMouseEvents("\x1b[<0;22;1M\x1b[<0;22;1m\x1b[<64;10;5M\x1b[<65;10;5M");
-    assert.equal(evs.length, 4);
+    assert.equal(stripMouseSequences("ab\x1b[<0;2;3M\x1b[<32;9;4Mcd"), "abcd");
+    const evs = parseMouseEvents(
+      "\x1b[<0;22;1M\x1b[<32;95;12M\x1b[<36;95;14M\x1b[<0;95;14m\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<66;10;5M\x1b[<67;10;5M",
+    );
+    assert.equal(evs.length, 6);
     assert.deepEqual(evs[0], { kind: "press", button: "left", col: 22, row: 1, shift: false, alt: false, ctrl: false });
-    assert.equal(evs[1]?.kind, "release");
-    assert.equal(evs[2]?.kind, "wheel_up");
-    assert.equal(evs[3]?.kind, "wheel_down");
+    assert.deepEqual(evs[1], { kind: "drag", button: "left", col: 95, row: 12, shift: false, alt: false, ctrl: false });
+    assert.deepEqual(evs[2], { kind: "drag", button: "left", col: 95, row: 14, shift: true, alt: false, ctrl: false });
+    assert.equal(evs[3]?.kind, "release");
+    assert.equal(evs[4]?.kind, "wheel_up");
+    assert.equal(evs[5]?.kind, "wheel_down");
+
+    // Unit test scrollbar hit-testing & drag state machine
+    const metrics = computeScrollRailMetrics(50, 12, 38);
+    assert.ok(metrics);
+    assert.equal(metrics.hasArrows, true);
+    assert.equal(metrics.trackRows, 10);
+    assert.equal(metrics.maxScroll, 38);
+    const geom = { railCol: 95, railTopRow: 4, totalRows: 50, viewportRows: 12, scrollTop: 38 };
+    // Click ▲ arrow (row 4)
+    const upArrow = handleScrollbarMouseEvent(
+      { kind: "press", button: "left", col: 95, row: 4, shift: false, alt: false, ctrl: false },
+      IDLE_SCROLLBAR_DRAG,
+      geom,
+    );
+    assert.equal(upArrow.handled, true);
+    assert.equal(upArrow.nextScrollTop, 37);
+    assert.equal(upArrow.nextDrag.active, false);
+    // Click ▼ arrow (row 15) when near top
+    const downArrow = handleScrollbarMouseEvent(
+      { kind: "press", button: "left", col: 95, row: 15, shift: false, alt: false, ctrl: false },
+      IDLE_SCROLLBAR_DRAG,
+      { ...geom, scrollTop: 0 },
+    );
+    assert.equal(downArrow.handled, true);
+    assert.equal(downArrow.nextScrollTop, 1);
+    // Grab thumb without jumping, drag with horizontal drift, then release
+    const thumbRow = 5 + metrics.thumbStart;
+    const grab = handleScrollbarMouseEvent(
+      { kind: "press", button: "left", col: 94, row: thumbRow, shift: false, alt: false, ctrl: false },
+      IDLE_SCROLLBAR_DRAG,
+      geom,
+    );
+    assert.equal(grab.handled, true);
+    assert.equal(grab.nextDrag.active, true);
+    assert.equal(grab.nextScrollTop, undefined);
+    const dragged = handleScrollbarMouseEvent(
+      { kind: "drag", button: "left", col: 20, row: 5, shift: false, alt: false, ctrl: false },
+      grab.nextDrag,
+      geom,
+    );
+    assert.equal(dragged.handled, true);
+    assert.equal(dragged.nextScrollTop, 0);
+    const released = handleScrollbarMouseEvent(
+      { kind: "release", button: "left", col: 20, row: 5, shift: false, alt: false, ctrl: false },
+      dragged.nextDrag,
+      geom,
+    );
+    assert.equal(released.handled, true);
+    assert.equal(released.nextDrag.active, false);
+    const afterRelease = handleScrollbarMouseEvent(
+      { kind: "drag", button: "left", col: 95, row: 14, shift: false, alt: false, ctrl: false },
+      released.nextDrag,
+      geom,
+    );
+    assert.equal(afterRelease.handled, false);
+    // Track click above thumb jumps immediately and arms drag
+    const trackJump = handleScrollbarMouseEvent(
+      { kind: "press", button: "left", col: 95, row: 6, shift: false, alt: false, ctrl: false },
+      IDLE_SCROLLBAR_DRAG,
+      geom,
+    );
+    assert.equal(trackJump.handled, true);
+    assert.equal(trackJump.nextDrag.active, true);
+    assert.ok(trackJump.nextScrollTop !== undefined && trackJump.nextScrollTop < 38);
   });
 });
 
@@ -873,22 +949,22 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     );
     try {
       await sleep(20);
-      // Open full / menu -> starts at 1/32 (/agents)
+      // Open full / menu -> starts at 1/42 (/agents)
       inst.stdin.write("/");
       await sleep(20);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/32/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/42/);
 
-      // Down arrow 5 times -> 6/32 (/steer, expects argument -> Enter fills "/steer ")
+      // Down arrow 5 times -> 6/42 (/steer, expects argument -> Enter fills "/steer ")
       for (let i = 0; i < 5; i++) {
         inst.stdin.write("\x1b[B");
         await sleep(10);
       }
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/32/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/42/);
       inst.stdin.write("\r");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/steer /);
 
-      // Clear and scroll past 6 items down to /models (index 11 -> 12/32), Tab completes highlighted item
+      // Clear and scroll past 6 items down to /models (index 11 -> 12/42), Tab completes highlighted item
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
@@ -898,20 +974,20 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
         await sleep(10);
       }
       const midFrame = stripAnsi(inst.lastFrame() ?? "");
-      assert.match(midFrame, /12\/32/);
+      assert.match(midFrame, /12\/42/);
       assert.match(midFrame, /▸ \/models/);
       inst.stdin.write("\t");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/models/);
 
-      // Up arrow wraps around from 1/32 -> 32/32 (/quit) and navigate /c -> /config to execute on Enter
+      // Up arrow wraps around from 1/42 -> 42/42 (/quit) and navigate /c -> /config to execute on Enter
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
       await sleep(15);
       inst.stdin.write("\x1b[A");
       await sleep(15);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /32\/32/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /42\/42/);
 
       inst.stdin.write("\x15");
       await sleep(15);
@@ -1519,6 +1595,453 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       assert.equal(connectedJB[1]?.ide, "goland");
     } finally {
       inst.unmount();
+    }
+  });
+
+  it("supports workspace & context dir slash commands, WorkspaceDialog, Home w/W keys, and resting bar count", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const sendKey = async (inst: ReturnType<typeof render>, seq: string) => {
+      inst.stdin.write(seq);
+      await sleep(12);
+    };
+    const wsUpdates: Array<[string | undefined, string]> = [];
+    const dirUpdates: Array<[string | undefined, ContextDir[]]> = [];
+    const globalUpdates: ContextDir[][] = [];
+
+    const cfgWithGlobal: ConfigResponse = {
+      config_path: "/tmp/aid-cfg.yaml",
+      writable: true,
+      proxy_listen: "127.0.0.1:4000",
+      guardrails: {
+        secret_mode: "redact",
+        reversible_memory_map: true,
+        max_repair_buffer_bytes: 262144,
+        tag_lookahead_bytes: 32,
+        retry_on_malformed_tool: true,
+      },
+      sandbox: {
+        mode: "strict",
+        bwrap_path: "/usr/bin/bwrap",
+        allow_network: false,
+        extra_dirs: [{ path: "/tmp/global-shared", mode: "ro" }],
+      },
+      budgets: {
+        per_session_usd: 2,
+        daily_usd: 15,
+        monthly_usd: 120,
+        per_session_max_tokens: 500000,
+        on_exceed: "deny_cloud_allow_local",
+      },
+      mcp_servers: [],
+      lane_count: 1,
+      route_count: 1,
+      policy_rule_count: 0,
+    };
+
+    const sessionsWithDirs: Session[] = [
+      {
+        ...sampleSessions[1]!,
+        session_id: "ses_dirs",
+        workspace_root: "/tmp/project-a",
+        context_dirs: [
+          { path: "/tmp/initial-rw", mode: "rw" },
+          { path: "/tmp/global-shared", mode: "ro" }, // overlaps global -> deduped to 2 total
+        ],
+      },
+    ];
+
+    const submitCmd = async (inst: ReturnType<typeof render>, cmd: string) => {
+      inst.stdin.write(cmd);
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(20);
+    };
+
+    const Harness = (): React.ReactElement => {
+      const [sesList, setSesList] = React.useState<Session[]>(sessionsWithDirs);
+      const [defWS, setDefWS] = React.useState("/tmp/default-proj");
+      const [defDirs, setDefDirs] = React.useState<ContextDir[]>([{ path: "/tmp/def-extra", mode: "rw" }]);
+      const [cfg, setCfg] = React.useState<ConfigResponse>(cfgWithGlobal);
+      return React.createElement(App, {
+        health: sampleHealth,
+        sessions: sesList,
+        workspaceRoot: defWS,
+        defaultContextDirs: defDirs,
+        daemonConfig: cfg,
+        initialRoute: { page: "agent", sessionId: "ses_dirs" },
+        socketPath: sampleHealth.control_socket,
+        onUpdateWorkspace: (sid, p) => {
+          wsUpdates.push([sid, p]);
+          if (sid) setSesList((prev) => prev.map((s) => (s.session_id === sid ? { ...s, workspace_root: p } : s)));
+          else setDefWS(p);
+        },
+        onUpdateContextDirs: (sid, dirs) => {
+          dirUpdates.push([sid, dirs]);
+          if (sid) setSesList((prev) => prev.map((s) => (s.session_id === sid ? { ...s, context_dirs: dirs } : s)));
+          else setDefDirs(dirs);
+        },
+        onUpdateGlobalDirs: (dirs) => {
+          globalUpdates.push(dirs);
+          setCfg((prev) => ({ ...prev, sandbox: { ...prev.sandbox, extra_dirs: dirs } }));
+        },
+      });
+    };
+
+    const inst = render(React.createElement(Harness));
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 120, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 28, configurable: true });
+      tty.emit("resize");
+      await sleep(25);
+
+      const bottomLine = stripAnsi(inst.lastFrame() ?? "").split("\n").pop() ?? "";
+      assert.match(bottomLine, /\+2 dirs/);
+
+      // /add-dir /tmp/extra, /add-dir /tmp/docs:ro, /rm-dir /tmp/initial-rw, /cd /tmp/other
+      await submitCmd(inst, "/add-dir /tmp/extra");
+      assert.deepEqual(dirUpdates[0], [
+        "ses_dirs",
+        [
+          { path: "/tmp/initial-rw", mode: "rw" },
+          { path: "/tmp/global-shared", mode: "ro" },
+          { path: "/tmp/extra", mode: "rw" },
+        ],
+      ]);
+
+      await submitCmd(inst, "/add-dir /tmp/docs:ro");
+      assert.equal(dirUpdates[1]?.[1]?.[3]?.path, "/tmp/docs");
+      assert.equal(dirUpdates[1]?.[1]?.[3]?.mode, "ro");
+
+      await submitCmd(inst, "/rm-dir /tmp/initial-rw");
+      assert.deepEqual(dirUpdates[2], [
+        "ses_dirs",
+        [
+          { path: "/tmp/global-shared", mode: "ro" },
+          { path: "/tmp/extra", mode: "rw" },
+          { path: "/tmp/docs", mode: "ro" },
+        ],
+      ]);
+
+      await submitCmd(inst, "/cd /tmp/other");
+      assert.deepEqual(wsUpdates[0], ["ses_dirs", "/tmp/other"]);
+
+      // /dirs opens WorkspaceDialog (3 session + 1 global = 4)
+      await submitCmd(inst, "/dirs");
+      const modalFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(modalFrame, /Primary Workspace \(rw\)/);
+      assert.match(modalFrame, /Context & Bubblewrap Sandbox Dirs \(4\)/);
+
+      // Toggle selected session dir (/tmp/global-shared) ro -> rw via 'm'
+      await sendKey(inst, "m");
+      assert.equal(dirUpdates[3]?.[1]?.[0]?.mode, "rw");
+
+      // Remove selected session dir via 'x'
+      await sendKey(inst, "x");
+      assert.equal(dirUpdates[4]?.[1]?.length, 2);
+
+      // Edit primary workspace inline via 'p'
+      await sendKey(inst, "p");
+      await sendKey(inst, "\x15"); // Ctrl+U clear
+      await submitCmd(inst, "/tmp/edited-ws");
+      assert.deepEqual(wsUpdates[1], ["ses_dirs", "/tmp/edited-ws"]);
+
+      // Add a global dir via inline 'a' form (path, Tab, toggle mode -> ro, Tab, toggle scope -> global, Ctrl+Enter)
+      await sendKey(inst, "a");
+      await sendKey(inst, "/tmp/added-global");
+      await sendKey(inst, "\t"); // -> Access
+      await sendKey(inst, "l"); // -> ro
+      await sendKey(inst, "\t"); // -> Scope
+      await sendKey(inst, "l"); // -> global
+      await sendKey(inst, "\x1b[13;5u"); // Ctrl+Enter submit
+      assert.deepEqual(globalUpdates[0], [
+        { path: "/tmp/global-shared", mode: "ro" },
+        { path: "/tmp/added-global", mode: "ro" },
+      ]);
+
+      // Close modal, return Home, test 'w' (default) and 'W' (selected session)
+      inst.stdin.write("\x1b");
+      await sleep(35);
+      await submitCmd(inst, "/home");
+      const homeFrame = stripAnsi(inst.lastFrame() ?? "");
+      // defaultContextDirs has /tmp/def-extra + global has 2 => 3 dirs total
+      assert.match(homeFrame, /Workspace: \/tmp\/default-proj \(\+3 dirs\)/);
+
+      await sendKey(inst, "w");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /Default Workspace & Context Dirs/);
+      inst.stdin.write("\x1b");
+      await sleep(35);
+
+      await sendKey(inst, "W");
+      await sleep(20);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /Workspace · RefactorRouterPage/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports compact vs expanded mode for thoughts and turns across Ctrl+O, Alt+E, slash commands, live streaming, and ui-store", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aid-viewmode-"));
+    try {
+      const stateFile = path.join(tmpDir, "ui-state.json");
+      saveUIState(
+        {
+          version: 2,
+          theme: "solar-forge",
+          iconStyle: "plain",
+          transcriptMode: "expanded",
+          lastRoute: "home",
+        },
+        stateFile,
+      );
+      assert.equal(loadUIState(stateFile)?.transcriptMode, "expanded");
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({ version: 2, theme: "solar-forge", iconStyle: "plain", lastRoute: "home" }),
+      );
+      assert.equal(loadUIState(stateFile)?.transcriptMode, "compact");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const longThinking = Array.from({ length: 12 }, (_, i) => `thought-line-${String(i + 1).padStart(2, "0")}`).join("\n");
+    const turns = [
+      { id: "u1", role: "user" as const, text: "Check foo.go", createdAtMs: nowMs },
+      { id: "a_think", role: "assistant" as const, text: "", thinking: longThinking, createdAtMs: nowMs + 1000 },
+      {
+        id: "tc1",
+        role: "tool" as const,
+        text: 'fs_read [read_only] {"path":"foo.go","start_line":1,"end_line":40}',
+        toolName: "fs_read",
+        toolArgs: '{"path":"foo.go","start_line":1,"end_line":40}',
+        createdAtMs: nowMs + 1500,
+      },
+      {
+        id: "tr1",
+        role: "tool" as const,
+        text: 'fs_read -> ok: {"lines":40,"path":"foo.go"}',
+        toolName: "fs_read",
+        toolStatus: "ok",
+        createdAtMs: nowMs + 2000,
+      },
+      { id: "a_final", role: "assistant" as const, text: "Done reading foo.go.", createdAtMs: nowMs + 2500 },
+    ];
+    const modeChanges: TranscriptViewMode[] = [];
+    const submitCmd = async (inst: ReturnType<typeof render>, cmd: string) => {
+      inst.stdin.write(cmd);
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(25);
+    };
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        turns,
+        activeThinking: "Step A initial\nChecking final edge case",
+        activeStatus: "running",
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+        onChangeTranscriptMode: (m) => modeChanges.push(m),
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 124, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 44, configurable: true });
+      tty.emit("resize");
+      await sleep(25);
+
+      // Default compact mode: collapsed thought pill, no leaked body, live tail preview, folded tool row, compact header badge
+      const compactFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(compactFrame.split("\n")[0] ?? "", /⊟ compact/);
+      assert.match(compactFrame, /Thought \(.*12 lines\) ▸/);
+      assert.doesNotMatch(compactFrame, /thought-line-01/);
+      assert.doesNotMatch(compactFrame, /thought-line-12/);
+      assert.match(compactFrame, /Checking final edge case/);
+      assert.doesNotMatch(compactFrame, /Step A initial/);
+      assert.match(compactFrame, /Read\(foo\.go\)/);
+
+      // Ctrl+O expands both thoughts & turns from default compact mode
+      inst.stdin.write("\x0f");
+      await sleep(30);
+      const ctrlOExpanded = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(ctrlOExpanded.split("\n")[0] ?? "", /⊞ expanded/);
+      assert.match(ctrlOExpanded, /── Turn 1/);
+      assert.match(ctrlOExpanded, /thought-line-01/);
+      assert.match(ctrlOExpanded, /thought-line-12/);
+      assert.match(ctrlOExpanded, /"start_line": 1/);
+      assert.match(ctrlOExpanded, /Read \[ok\]/);
+      assert.match(ctrlOExpanded, /Step A initial/);
+      assert.equal(modeChanges[0], "expanded");
+
+      // Second Ctrl+O condenses both back to compact
+      inst.stdin.write("\x0f");
+      await sleep(30);
+      const ctrlOCompact = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(ctrlOCompact.split("\n")[0] ?? "", /⊟ compact/);
+      assert.doesNotMatch(ctrlOCompact, /thought-line-01/);
+      assert.doesNotMatch(ctrlOCompact, /thought-line-12/);
+      assert.match(ctrlOCompact, /Read\(foo\.go\)/);
+      assert.equal(modeChanges[1], "compact");
+
+      // Alt+E still acts as secondary alias to expand
+      inst.stdin.write("\x1be");
+      await sleep(30);
+      const expandedFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(expandedFrame.split("\n")[0] ?? "", /⊞ expanded/);
+      assert.match(expandedFrame, /── Turn 1/);
+      assert.match(expandedFrame, /thought-line-12/);
+      assert.equal(modeChanges[2], "expanded");
+
+      // /collapse returns to compact
+      await submitCmd(inst, "/collapse");
+      const collapsedFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(collapsedFrame.split("\n")[0] ?? "", /⊟ compact/);
+      assert.doesNotMatch(collapsedFrame, /thought-line-12/);
+      assert.equal(modeChanges[3], "compact");
+
+      // /view expanded and /view compact
+      await submitCmd(inst, "/view expanded");
+      assert.match(stripAnsi(inst.lastFrame() ?? "").split("\n")[0] ?? "", /⊞ expanded/);
+      await submitCmd(inst, "/view compact");
+      assert.match(stripAnsi(inst.lastFrame() ?? "").split("\n")[0] ?? "", /⊟ compact/);
+
+      // /thoughts toggles thoughts independently without expanding tool turns; Ctrl+O expands both
+      await submitCmd(inst, "/thoughts");
+      const thoughtsOnly = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(thoughtsOnly.split("\n")[0] ?? "", /⊞ thoughts/);
+      assert.match(thoughtsOnly, /thought-line-12/);
+      assert.match(thoughtsOnly, /Read\(foo\.go\)/);
+
+      inst.stdin.write("\x0f"); // Ctrl+O
+      await sleep(25);
+      const bothOn = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(bothOn.split("\n")[0] ?? "", /⊞ expanded/);
+      assert.match(bothOn, /"start_line": 1/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports clicking and dragging the AgentWorkspace and InstancesHome scrollbars", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const lines = Array.from(
+      { length: 40 },
+      (_, i) => `TranscriptLine${String(i + 1).padStart(2, "0")} sample content`,
+    );
+    const longTurns = [
+      { id: "u_sb", role: "user" as const, text: "Show 40 lines" },
+      { id: "a_sb", role: "assistant" as const, text: lines.join("\n\n") },
+    ];
+
+    const instAgent = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        turns: longTurns,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+      }),
+    );
+    try {
+      const tty = instAgent.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 96, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 24, configurable: true });
+      tty.emit("resize");
+      await sleep(30);
+
+      // Initially anchored at bottom (line 40 visible, line 01 hidden)
+      const initial = stripAnsi(instAgent.lastFrame() ?? "");
+      assert.match(initial, /TranscriptLine40/);
+      assert.doesNotMatch(initial, /TranscriptLine01/);
+      assert.match(initial, /▲/);
+      assert.match(initial, /▼/);
+
+      // Batch press on bottom track + drag to top + release in a single stdin chunk
+      // At 96x24: railCol=95, bodyTopRow=3, railTopRow=4, viewportRows=17 (rows 4..20, track 5..19)
+      instAgent.stdin.write("\x1b[<0;95;19M\x1b[<32;40;5M\x1b[<0;40;5m");
+      await sleep(35);
+      const afterDragUp = stripAnsi(instAgent.lastFrame() ?? "");
+      assert.match(afterDragUp, /TranscriptLine01/);
+      assert.doesNotMatch(afterDragUp, /TranscriptLine40/);
+      // Verify no mouse sequence leaked into the composer
+      assert.doesNotMatch(afterDragUp, /\[<\d+/);
+
+      // Drag event after release must NOT move scroll position
+      instAgent.stdin.write("\x1b[<32;95;19M");
+      await sleep(25);
+      const afterStrayDrag = stripAnsi(instAgent.lastFrame() ?? "");
+      assert.match(afterStrayDrag, /TranscriptLine01/);
+
+      // Grab thumb near top (row 5) and drag to bottom (row 19), then release
+      instAgent.stdin.write("\x1b[<0;95;5M\x1b[<32;95;19M\x1b[<0;95;19m");
+      await sleep(35);
+      const afterDragDown = stripAnsi(instAgent.lastFrame() ?? "");
+      assert.match(afterDragDown, /TranscriptLine40/);
+      assert.doesNotMatch(afterDragDown, /TranscriptLine01/);
+
+      // Click ▲ arrow (row 4) while anchored at bottom (first click scrolls off trailing blank spacer row)
+      instAgent.stdin.write("\x1b[<0;95;4M");
+      await sleep(25);
+      const afterOneUpArrow = stripAnsi(instAgent.lastFrame() ?? "");
+      assert.match(afterOneUpArrow, /TranscriptLine32/);
+      instAgent.stdin.write("\x1b[<0;95;4M");
+      await sleep(25);
+      const afterTwoUpArrows = stripAnsi(instAgent.lastFrame() ?? "");
+      assert.doesNotMatch(afterTwoUpArrows, /TranscriptLine40/);
+    } finally {
+      instAgent.unmount();
+    }
+
+    // InstancesHome scrollbar drag test (>15 sessions) must scroll list without opening a session
+    const manySessions: Session[] = Array.from({ length: 24 }, (_, i) => ({
+      session_id: `ses_${String(i + 1).padStart(2, "0")}`,
+      title: `Instance ${String(i + 1).padStart(2, "0")}`,
+      agent_name: "aid",
+      workspace_root: "/workspace/aid",
+      policy_profile: "default-strict",
+      state_json: "{}",
+      active_model: "auto",
+      status: "idle",
+      created_at_ns: nowNs - (i + 1) * 1_000_000_000,
+      updated_at_ns: nowNs - (i + 1) * 1_000_000_000,
+      last_prompt: `Prompt ${i + 1}`,
+    }));
+    const opened: string[] = [];
+    const instHome = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: manySessions,
+        initialRoute: { page: "home" },
+        socketPath: sampleHealth.control_socket,
+        onOpenSession: (id) => opened.push(id),
+      }),
+    );
+    try {
+      const tty = instHome.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 96, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 24, configurable: true });
+      tty.emit("resize");
+      await sleep(30);
+
+      const topFrame = stripAnsi(instHome.lastFrame() ?? "");
+      assert.match(topFrame, /Instance 01/);
+      assert.doesNotMatch(topFrame, /Instance 24/);
+
+      // At 96x24: railCol=95, showHero=true (heroOverhead=4), tableDataStartRow=10, listRows=14 (rows 10..23, track 11..22)
+      instHome.stdin.write("\x1b[<0;95;12M\x1b[<32;95;22M\x1b[<0;95;22m");
+      await sleep(35);
+      const bottomFrame = stripAnsi(instHome.lastFrame() ?? "");
+      assert.match(bottomFrame, /Instance 24/);
+      assert.doesNotMatch(bottomFrame, /Instance 01/);
+      assert.deepEqual(opened, []);
+    } finally {
+      instHome.unmount();
     }
   });
 });
