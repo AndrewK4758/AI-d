@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Test & INV-1
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install bubblewrap and enable unprivileged userns
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          /usr/bin/bwrap --ro-bind / / true
+
+      - name: Restore Bazel repository cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel-repo
+          key: bazel-repo-${{ runner.os }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'go.sum', 'pnpm-lock.yaml') }}
+          restore-keys: |
+            bazel-repo-${{ runner.os }}-
+
+      - name: Show Bazel version
+        run: bazel --version
+
+      - name: Build all targets and package
+        run: bazel build --repository_cache="$HOME/.cache/bazel-repo" //... //dist:package
+
+      - name: Run all tests
+        run: bazel test --repository_cache="$HOME/.cache/bazel-repo" --test_timeout=60 //...
+
+      - name: Verify INV-1 (no ADK imports in gateway)
+        run: |
+          ! bazel query 'deps(//backend/internal/gateway/...)' | grep -qi adk
+          echo "INV-1: PASS"

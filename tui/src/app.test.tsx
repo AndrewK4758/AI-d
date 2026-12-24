@@ -190,6 +190,26 @@ const sampleDetail: ProxyTraceDetail = {
 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const stripAnsiSimple = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+async function waitForFrame(
+  getFrame: () => string,
+  pred: (plain: string) => boolean,
+  timeoutMs = 1500,
+  settleMs = 25,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let last = stripAnsiSimple(getFrame());
+  while (Date.now() < deadline) {
+    if (pred(last)) {
+      if (settleMs > 0) await sleep(settleMs);
+      return stripAnsiSimple(getFrame());
+    }
+    await sleep(10);
+    last = stripAnsiSimple(getFrame());
+  }
+  return last;
+}
 
 describe("MentalDesk utilities & SGR 1006 mouse parsing", () => {
   it("formats relative ages, ago labels, local timestamps, durations, and running clocks", () => {
@@ -572,42 +592,58 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
 
       // Click Proxy on top nav bar (row 1, col 22)
       inst.stdin.write("\x1b[<0;22;1M");
-      await sleep(25);
-      assert.match(latestUiFrame(), /claude-code/);
+      assert.match(await waitForFrame(latestUiFrame, (f) => /claude-code/.test(f)), /claude-code/);
 
       // Click Instances on top nav bar (row 1, col 12)
       inst.stdin.write("\x1b[<0;12;1M");
-      await sleep(25);
-      assert.match(latestUiFrame(), /Edit main config/);
+      assert.match(await waitForFrame(latestUiFrame, (f) => /Edit main config/.test(f)), /Edit main config/);
 
       // Double-click row 11 (data row 1 = ses_run, accounting for header underline) on Home
       inst.stdin.write("\x1b[<0;14;11M");
       await sleep(20);
       inst.stdin.write("\x1b[<0;14;11M");
-      await sleep(25);
+      const agentFrame = await waitForFrame(
+        latestUiFrame,
+        (f) => f.includes("RefactorRouterPage") && f.includes("Ask AI-d"),
+      );
+      assert.match(agentFrame, /RefactorRouterPage/);
       assert.deepEqual(opened, ["ses_run"]);
 
       // /config Settings live preview + revert + keep
       inst.stdin.write("/config");
-      await sleep(20);
+      assert.match(await waitForFrame(latestUiFrame, (f) => f.includes("/config")), /\/config/);
       inst.stdin.write("\r");
-      await sleep(25);
+      assert.match(
+        await waitForFrame(
+          latestUiFrame,
+          (f) => f.includes("1 Appearance") && f.includes("4 Daemon Config"),
+        ),
+        /1 Appearance/,
+      );
       inst.stdin.write("j");
-      await sleep(20);
-      assert.match(latestUiFrame(), /Appearance •/);
+      assert.match(await waitForFrame(latestUiFrame, (f) => /Appearance •/.test(f)), /Appearance •/);
       inst.stdin.write("\x1b");
-      await sleep(20);
-      assert.match(latestUiFrame(), /Solar Forge/);
+      const afterCancel = await waitForFrame(
+        latestUiFrame,
+        (f) => !f.includes("1 Appearance") && f.includes("Solar Forge"),
+      );
+      assert.match(afterCancel, /Solar Forge/);
       assert.equal(savedPrefs, null);
 
       inst.stdin.write("/config");
-      await sleep(20);
+      assert.match(await waitForFrame(latestUiFrame, (f) => f.includes("/config")), /\/config/);
       inst.stdin.write("\r");
-      await sleep(20);
+      assert.match(
+        await waitForFrame(
+          latestUiFrame,
+          (f) => f.includes("1 Appearance") && f.includes("4 Daemon Config"),
+        ),
+        /1 Appearance/,
+      );
       inst.stdin.write("j");
-      await sleep(20);
+      assert.match(await waitForFrame(latestUiFrame, (f) => /Appearance •/.test(f)), /Appearance •/);
       inst.stdin.write("\x1b[13;5u");
-      await sleep(25);
+      await waitForFrame(latestUiFrame, (f) => !f.includes("1 Appearance") && savedPrefs !== null);
       assert.deepEqual(savedPrefs, ["ollie", "plain", "on"]);
     } finally {
       inst.unmount();
@@ -1651,10 +1687,11 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     ];
 
     const submitCmd = async (inst: ReturnType<typeof render>, cmd: string) => {
+      const needle = cmd.slice(0, Math.min(cmd.length, 16));
       inst.stdin.write(cmd);
-      await sleep(15);
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes(needle), 500);
       inst.stdin.write("\r");
-      await sleep(20);
+      await sleep(30);
     };
 
     const Harness = (): React.ReactElement => {
@@ -1830,10 +1867,11 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     ];
     const modeChanges: TranscriptViewMode[] = [];
     const submitCmd = async (inst: ReturnType<typeof render>, cmd: string) => {
+      const needle = cmd.slice(0, Math.min(cmd.length, 16));
       inst.stdin.write(cmd);
-      await sleep(15);
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes(needle), 500);
       inst.stdin.write("\r");
-      await sleep(25);
+      await sleep(30);
     };
 
     const inst = render(
