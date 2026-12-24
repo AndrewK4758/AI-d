@@ -10,7 +10,7 @@ import type { TranscriptViewMode } from "../client/ui-store.js";
 import { normalizePastedText, readClipboard } from "./clipboard.js";
 import { isAltC, isAltE, isCtrlEnterKey, isNewlineKey, usePasteListener, useRawSpecialKeys } from "./keys.js";
 import { renderMarkdownLines } from "./MarkdownText.js";
-import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
+import { drainMouseEvents, isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import { formatJsonPreview, proseMeasure, wrapText } from "./textFormat.js";
 import {
   deriveAppSchemes,
@@ -24,10 +24,13 @@ import { formatRunning } from "./times.js";
 import {
   AlertBlock,
   AppButton,
+  IDLE_SCROLLBAR_DRAG,
   InlineSpinner,
   PaintedInput,
   ScrollRail,
   countPaintedInputLines,
+  handleScrollbarMouseEvent,
+  type ScrollbarDragState,
 } from "./ui.js";
 
 export type PolicyProfile = "default-strict" | "auto-edit" | "plan-readonly";
@@ -68,6 +71,8 @@ export interface AgentWorkspaceProps {
   pendingApproval: ApprovalRequest | null;
   viewportRows?: number;
   innerWidth?: number;
+  bodyTopRow?: number;
+  railCol?: number;
   mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
   transcriptMode?: TranscriptViewMode;
@@ -376,6 +381,8 @@ export function AgentWorkspace({
   pendingApproval,
   viewportRows = 22,
   innerWidth = 92,
+  bodyTopRow = 3,
+  railCol = innerWidth,
   mouseEvent = null,
   isActive,
   transcriptMode = "compact",
@@ -420,12 +427,20 @@ export function AgentWorkspace({
   const [historyIdx, setHistoryIdx] = useState(-1);
   const savedDraftRef = useRef("");
   const [scrollOffset, setScrollOffset] = useState(0);
-  const scrollMetaRef = useRef({ maxScroll: 0, pageStep: 6 });
+  const scrollMetaRef = useRef({
+    maxScroll: 0,
+    pageStep: 6,
+    totalRows: 0,
+    viewportRows: 2,
+    scrollTop: 0,
+  });
+  const scrollbarDragRef = useRef<ScrollbarDragState>(IDLE_SCROLLBAR_DRAG);
+  const [draggingScrollbar, setDraggingScrollbar] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const localRunStartRef = useRef<number>(Date.now());
   const lastClearSignalRef = useRef(clearDraftSignal);
   const lastInjectedSeqRef = useRef<number>(-1);
-  const lastMouseSeqRef = useRef(-1);
+  const lastMouseSeqRef = useRef(mouseEvent?.seq ?? -1);
 
   useEffect(() => {
     if (transcriptMode !== lastTranscriptModeRef.current) {
@@ -510,19 +525,63 @@ export function AgentWorkspace({
     [turns, toolVerbose],
   );
 
-  // Mouse wheel scrolling + click-to-focus composer
+  // Mouse scrollbar click/drag + wheel scrolling + click-to-focus composer
   useEffect(() => {
-    if (!isActive || !mouseEvent || mouseEvent.seq === lastMouseSeqRef.current) return;
-    lastMouseSeqRef.current = mouseEvent.seq;
-    const ev = mouseEvent.event;
-    if (ev.kind === "wheel_up") {
-      setScrollOffset((o) => Math.min(scrollMetaRef.current.maxScroll, o + 3));
-    } else if (ev.kind === "wheel_down") {
-      setScrollOffset((o) => Math.max(0, o - 3));
-    } else if (ev.kind === "press" && ev.button === "left" && !pendingApproval && !typing) {
+    if (!isActive) {
+      if (mouseEvent && mouseEvent.seq > lastMouseSeqRef.current) {
+        lastMouseSeqRef.current = mouseEvent.seq;
+      }
+      if (scrollbarDragRef.current.active) {
+        scrollbarDragRef.current = IDLE_SCROLLBAR_DRAG;
+        setDraggingScrollbar(false);
+      }
+      return;
+    }
+    const events = drainMouseEvents(mouseEvent, lastMouseSeqRef);
+    if (events.length === 0) return;
+
+    const maxScroll = scrollMetaRef.current.maxScroll;
+    let curScrollTop = scrollMetaRef.current.scrollTop;
+    let nextScrollOffset: number | null = null;
+    let shouldFocusTyping = false;
+
+    for (const ev of events) {
+      const sb = handleScrollbarMouseEvent(ev, scrollbarDragRef.current, {
+        railCol,
+        railTopRow: bodyTopRow + 1,
+        totalRows: scrollMetaRef.current.totalRows,
+        viewportRows: scrollMetaRef.current.viewportRows,
+        scrollTop: curScrollTop,
+      });
+      if (sb.nextDrag.active !== scrollbarDragRef.current.active) {
+        setDraggingScrollbar(sb.nextDrag.active);
+      }
+      scrollbarDragRef.current = sb.nextDrag;
+      if (sb.handled) {
+        if (sb.nextScrollTop !== undefined) {
+          curScrollTop = sb.nextScrollTop;
+          nextScrollOffset = Math.max(0, maxScroll - curScrollTop);
+        }
+        continue;
+      }
+      if (ev.kind === "wheel_up") {
+        curScrollTop = Math.max(0, curScrollTop - 3);
+        nextScrollOffset = Math.max(0, maxScroll - curScrollTop);
+      } else if (ev.kind === "wheel_down") {
+        curScrollTop = Math.min(maxScroll, curScrollTop + 3);
+        nextScrollOffset = Math.max(0, maxScroll - curScrollTop);
+      } else if (ev.kind === "press" && ev.button === "left" && !pendingApproval && !typing) {
+        shouldFocusTyping = true;
+      }
+    }
+
+    if (nextScrollOffset !== null) {
+      setScrollOffset(nextScrollOffset);
+    }
+    if (shouldFocusTyping) {
       setTyping(true);
     }
-  }, [isActive, mouseEvent, pendingApproval, typing]);
+  }, [isActive, mouseEvent, pendingApproval, typing, railCol, bodyTopRow]);
 
   const pushUndo = () => {
     const stk = undoStackRef.current;
@@ -620,6 +679,15 @@ export function AgentWorkspace({
         return;
       }
 
+      const toggleTranscriptExpand = () => {
+        const expandNext = !(showThinking && toolVerbose);
+        setShowThinking(expandNext);
+        setToolVerbose(expandNext);
+        const nextMode: TranscriptViewMode = expandNext ? "expanded" : "compact";
+        lastTranscriptModeRef.current = nextMode;
+        onChangeTranscriptMode?.(nextMode);
+      };
+
       // Antigravity global prompt/view shortcuts
       if (isAltC(input, key) || (key.ctrl && input === "y")) {
         onCopy?.("last", draft);
@@ -629,17 +697,8 @@ export function AgentWorkspace({
         setShowThinking((v) => !v);
         return;
       }
-      if (key.ctrl && input === "o") {
-        setToolVerbose((v) => !v);
-        return;
-      }
-      if (isAltE(input, key)) {
-        const expandNext = !(showThinking && toolVerbose);
-        setShowThinking(expandNext);
-        setToolVerbose(expandNext);
-        const nextMode: TranscriptViewMode = expandNext ? "expanded" : "compact";
-        lastTranscriptModeRef.current = nextMode;
-        onChangeTranscriptMode?.(nextMode);
+      if ((key.ctrl && input === "o") || isAltE(input, key)) {
+        toggleTranscriptExpand();
         return;
       }
       if (key.meta && input.toLowerCase() === "m") {
@@ -883,15 +942,8 @@ export function AgentWorkspace({
         onBackHome?.();
       } else if (input === "t") {
         setShowThinking((v) => !v);
-      } else if (input === "o") {
-        setToolVerbose((v) => !v);
-      } else if (input === "e") {
-        const expandNext = !(showThinking && toolVerbose);
-        setShowThinking(expandNext);
-        setToolVerbose(expandNext);
-        const nextMode: TranscriptViewMode = expandNext ? "expanded" : "compact";
-        lastTranscriptModeRef.current = nextMode;
-        onChangeTranscriptMode?.(nextMode);
+      } else if (input === "o" || input === "e") {
+        toggleTranscriptExpand();
       } else if (input === "m" && onOpenModelPicker) {
         onOpenModelPicker();
       } else if (input === "?" && onOpenHelp) {
@@ -1107,7 +1159,7 @@ export function AgentWorkspace({
             <Text key={`thc-${ent.key}`}>
               <Text color={th.violet}>{`▎ ${stepTag}Thought (${meta}) ▸`}</Text>
               {transcriptW >= 68 ? (
-                <Text color={th.muted}>{"  Alt+E / Ctrl+T"}</Text>
+                <Text color={th.muted}>{"  Ctrl+O expand"}</Text>
               ) : null}
             </Text>,
           );
@@ -1237,10 +1289,16 @@ export function AgentWorkspace({
     transcriptRows = buildTranscriptRows(true);
   }
   const maxScroll = Math.max(0, transcriptRows.length - availableTranscriptRows);
-  scrollMetaRef.current = { maxScroll, pageStep: availableTranscriptRows };
   const clampedScroll = Math.max(0, Math.min(scrollOffset, maxScroll));
   const endRow = Math.max(0, transcriptRows.length - clampedScroll);
   const startRow = Math.max(0, endRow - availableTranscriptRows);
+  scrollMetaRef.current = {
+    maxScroll,
+    pageStep: availableTranscriptRows,
+    totalRows: transcriptRows.length,
+    viewportRows: availableTranscriptRows,
+    scrollTop: startRow,
+  };
   const visibleRows = transcriptRows.slice(startRow, endRow);
 
   return (
@@ -1264,6 +1322,7 @@ export function AgentWorkspace({
               totalRows={transcriptRows.length}
               viewportRows={availableTranscriptRows}
               scrollTop={startRow}
+              dragging={draggingScrollbar}
             />
           </Box>
         )}

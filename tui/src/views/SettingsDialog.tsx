@@ -892,8 +892,8 @@ export function SettingsDialog({
               </Box>
               <Text color={th.readOnly}>
                 {draftTranscriptMode !== "compact"
-                  ? "(default: Compact · Alt+E toggles)"
-                  : "Thoughts & tool turns (Alt+E / /view)"}
+                  ? "(default: Compact · Ctrl+O toggles)"
+                  : "Thoughts & tool turns (Ctrl+O / /view)"}
               </Text>
             </Box>
           </Box>

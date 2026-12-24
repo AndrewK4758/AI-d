@@ -1,7 +1,7 @@
 import { Box, Text, useInput } from "ink";
 import React, { useEffect, useState } from "react";
 import { isCtrlEnterKey, useRawSpecialKeys } from "./keys.js";
-import { isMouseSequence } from "./mouse.js";
+import { isMouseSequence, type MouseEvent } from "./mouse.js";
 import { iconGlyph, truncateText, useIcons, useTheme } from "./theme.js";
 
 export type ButtonVariant = "primary" | "danger" | "secondary";
@@ -56,43 +56,204 @@ export function AlertBlock({
   );
 }
 
+export interface ScrollRailMetrics {
+  hasArrows: boolean;
+  trackRows: number;
+  thumbSize: number;
+  thumbStart: number;
+  maxScroll: number;
+}
+
+export interface ScrollbarDragState {
+  active: boolean;
+  grabOffset: number;
+}
+
+export interface ScrollbarGeometry {
+  railCol: number;
+  railTopRow: number;
+  totalRows: number;
+  viewportRows: number;
+  scrollTop: number;
+  colSlack?: number;
+}
+
+export interface ScrollbarMouseResult {
+  handled: boolean;
+  nextDrag: ScrollbarDragState;
+  nextScrollTop?: number;
+}
+
+export const IDLE_SCROLLBAR_DRAG: ScrollbarDragState = { active: false, grabOffset: 0 };
+
+/**
+ * Shared scrollbar geometry used by both ScrollRail rendering and mouse hit-testing.
+ */
+export function computeScrollRailMetrics(
+  totalRows: number,
+  viewportRows: number,
+  scrollTop: number,
+): ScrollRailMetrics | null {
+  if (viewportRows <= 0 || totalRows <= viewportRows) return null;
+  const hasArrows = viewportRows >= 3;
+  const trackRows = hasArrows ? viewportRows - 2 : viewportRows;
+  const thumbSize = Math.max(
+    1,
+    Math.min(trackRows, Math.round((viewportRows / totalRows) * trackRows)),
+  );
+  const maxScroll = Math.max(1, totalRows - viewportRows);
+  const ratio = Math.max(0, Math.min(1, scrollTop / maxScroll));
+  const thumbStart = Math.round(ratio * Math.max(0, trackRows - thumbSize));
+  return { hasArrows, trackRows, thumbSize, thumbStart, maxScroll };
+}
+
+/**
+ * Pure mouse hit-test and drag state machine for ScrollRail.
+ * Handles arrow clicks, track jump + drag, thumb grab + drag (tolerant of horizontal drift),
+ * and release cleanup.
+ */
+export function handleScrollbarMouseEvent(
+  ev: MouseEvent,
+  drag: ScrollbarDragState,
+  geom: ScrollbarGeometry,
+): ScrollbarMouseResult {
+  const metrics = computeScrollRailMetrics(geom.totalRows, geom.viewportRows, geom.scrollTop);
+  if (!metrics) {
+    return { handled: false, nextDrag: IDLE_SCROLLBAR_DRAG };
+  }
+
+  const thumbStartToScrollTop = (targetThumbStart: number): number => {
+    const travel = Math.max(0, metrics.trackRows - metrics.thumbSize);
+    if (travel === 0) {
+      return targetThumbStart <= 0 ? 0 : metrics.maxScroll;
+    }
+    const clamped = Math.max(0, Math.min(travel, targetThumbStart));
+    return Math.round((clamped / travel) * metrics.maxScroll);
+  };
+
+  if (ev.kind === "release") {
+    return drag.active
+      ? { handled: true, nextDrag: IDLE_SCROLLBAR_DRAG }
+      : { handled: false, nextDrag: drag };
+  }
+
+  if (ev.kind === "drag") {
+    if (!drag.active || ev.button !== "left") {
+      return { handled: false, nextDrag: drag };
+    }
+    const trackTopRow = geom.railTopRow + (metrics.hasArrows ? 1 : 0);
+    const localTrackRow = ev.row - trackTopRow;
+    return {
+      handled: true,
+      nextDrag: drag,
+      nextScrollTop: thumbStartToScrollTop(localTrackRow - drag.grabOffset),
+    };
+  }
+
+  if (ev.kind === "press" && ev.button === "left") {
+    const slack = geom.colSlack ?? 1;
+    const localRow = ev.row - geom.railTopRow;
+    if (
+      ev.col < geom.railCol - slack ||
+      ev.col > geom.railCol + slack ||
+      localRow < 0 ||
+      localRow >= geom.viewportRows
+    ) {
+      return { handled: false, nextDrag: IDLE_SCROLLBAR_DRAG };
+    }
+    if (metrics.hasArrows && localRow === 0) {
+      return {
+        handled: true,
+        nextDrag: IDLE_SCROLLBAR_DRAG,
+        nextScrollTop: Math.max(0, geom.scrollTop - 1),
+      };
+    }
+    if (metrics.hasArrows && localRow === geom.viewportRows - 1) {
+      return {
+        handled: true,
+        nextDrag: IDLE_SCROLLBAR_DRAG,
+        nextScrollTop: Math.min(metrics.maxScroll, geom.scrollTop + 1),
+      };
+    }
+    const localTrackRow = metrics.hasArrows ? localRow - 1 : localRow;
+    if (
+      localTrackRow >= metrics.thumbStart &&
+      localTrackRow < metrics.thumbStart + metrics.thumbSize
+    ) {
+      return {
+        handled: true,
+        nextDrag: { active: true, grabOffset: localTrackRow - metrics.thumbStart },
+      };
+    }
+    const grabOffset = Math.floor(metrics.thumbSize / 2);
+    return {
+      handled: true,
+      nextDrag: { active: true, grabOffset },
+      nextScrollTop: thumbStartToScrollTop(localTrackRow - grabOffset),
+    };
+  }
+
+  return { handled: false, nextDrag: drag };
+}
+
+/**
+ * Maps a desired list scrollTop back to a selected row index when a view derives
+ * scrollTop via Math.max(0, Math.min(totalRows - viewportRows, idx - Math.floor(viewportRows / 2))).
+ */
+export function scrollTopToSelectedIndex(
+  nextScrollTop: number,
+  totalRows: number,
+  viewportRows: number,
+): number {
+  if (totalRows <= 0) return 0;
+  const maxScroll = Math.max(0, totalRows - viewportRows);
+  if (nextScrollTop <= 0) return 0;
+  if (nextScrollTop >= maxScroll) return Math.max(0, totalRows - 1);
+  return Math.min(totalRows - 1, nextScrollTop + Math.floor(viewportRows / 2));
+}
+
 export function ScrollRail({
   totalRows,
   viewportRows,
   scrollTop,
+  dragging = false,
 }: {
   totalRows: number;
   viewportRows: number;
   scrollTop: number;
+  dragging?: boolean;
 }): React.ReactElement | null {
   const th = useTheme();
-  if (viewportRows <= 0 || totalRows <= viewportRows) return null;
-  const trackRows = Math.max(1, viewportRows - 2);
-  const thumbSize = Math.max(1, Math.round((viewportRows / totalRows) * trackRows));
-  const maxScroll = Math.max(1, totalRows - viewportRows);
-  const ratio = Math.max(0, Math.min(1, scrollTop / maxScroll));
-  const thumbStart = Math.round(ratio * Math.max(0, trackRows - thumbSize));
+  const metrics = computeScrollRailMetrics(totalRows, viewportRows, scrollTop);
+  if (!metrics) return null;
 
   const lines: string[] = [];
-  if (viewportRows >= 3) {
+  if (metrics.hasArrows) {
     lines.push("▲");
-    for (let i = 0; i < trackRows; i++) {
-      lines.push(i >= thumbStart && i < thumbStart + thumbSize ? "█" : "│");
+    for (let i = 0; i < metrics.trackRows; i++) {
+      lines.push(i >= metrics.thumbStart && i < metrics.thumbStart + metrics.thumbSize ? "█" : "│");
     }
     lines.push("▼");
   } else {
     for (let i = 0; i < viewportRows; i++) {
-      lines.push(i === thumbStart ? "█" : "│");
+      lines.push(i === metrics.thumbStart ? "█" : "│");
     }
   }
 
   return (
     <Box flexDirection="column" width={1} flexShrink={0}>
-      {lines.map((ch, idx) => (
-        <Text key={idx} color={ch === "█" ? th.subtext : th.border}>
-          {ch}
-        </Text>
-      ))}
+      {lines.map((ch, idx) => {
+        const isThumb = ch === "█";
+        return (
+          <Text
+            key={idx}
+            color={isThumb ? (dragging ? th.gold : th.subtext) : th.border}
+            bold={isThumb && dragging}
+          >
+            {ch}
+          </Text>
+        );
+      })}
     </Box>
   );
 }

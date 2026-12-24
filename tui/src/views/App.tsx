@@ -232,7 +232,7 @@ const GLOBAL_HELP: Array<[string, string]> = [
   ["Alt+H / ? / /help", "Help shortcuts & mouse"],
   ["Alt+C / Ctrl+Y", "Copy last reply"],
   ["Ctrl+V / Shift+Drag", "Paste / select text"],
-  ["Click / Wheel", "Nav, select, open, scroll"],
+  ["Click / Drag / Wheel", "Nav, scrollbar, scroll"],
 ];
 
 function routeKey(r: Route): string {
@@ -413,6 +413,7 @@ export function App({
   const [proxyFiltering, setProxyFiltering] = useState(false);
   const [mouseEvent, setMouseEvent] = useState<TaggedMouseEvent | null>(null);
   const mouseSeqRef = useRef(1);
+  const mouseQueueRef = useRef<Array<{ seq: number; event: MouseEvent }>>([]);
   const lastCtrlCRef = useRef(0);
   const lastExtMsgRef = useRef<{ seq: number; text: string }>({ seq: -1, text: "" });
 
@@ -427,6 +428,7 @@ export function App({
   const { exit } = useApp();
   const { stdout } = useStdout();
   const { termWidth, termHeight, contentWidth, bodyHeight } = useTerminalSize();
+  const railCol = Math.floor((termWidth - contentWidth) / 2) + contentWidth;
   const th = getTheme(themeId);
 
   const addMessage = useCallback(
@@ -621,7 +623,16 @@ export function App({
           }
         }
       }
-      setMouseEvent({ seq: mouseSeqRef.current++, event: ev });
+      const item = { seq: mouseSeqRef.current++, event: ev };
+      mouseQueueRef.current.push(item);
+      if (mouseQueueRef.current.length > 64) {
+        mouseQueueRef.current.splice(0, mouseQueueRef.current.length - 64);
+      }
+      setMouseEvent({
+        seq: item.seq,
+        event: item.event,
+        batch: mouseQueueRef.current.slice(),
+      });
     },
     [modal, helpOpen, navZones, route.page, navigate, termHeight, statusZones, openMessages],
   );
@@ -649,8 +660,8 @@ export function App({
     if (route.page === "agent") {
       cmds.push({
         id: "toggle_view_mode",
-        label: transcriptMode === "expanded" ? "Switch to compact view" : "Switch to expanded view",
-        keys: "Alt+E / /view",
+        label: transcriptMode === "expanded" ? "Condense thoughts & turns" : "Expand thoughts & turns",
+        keys: "Ctrl+O / /view",
       });
       cmds.push({ id: "compact_context", label: "Compact context", keys: "/compact" });
       cmds.push({ id: "tune_params", label: "Model & context settings", keys: "/params" });
@@ -1595,9 +1606,9 @@ export function App({
           ["Ctrl+V / /paste", "Paste clipboard"],
           ["/rename [auto]", "Rename session"],
           ["/dirs /add-dir /cd", "Workspace & sandbox dirs"],
-          ["Alt+E / /view", "Compact / expanded turns"],
-          ["Ctrl+T / Ctrl+O", "Thoughts / tools toggle"],
-          ["PgUp/PgDn / Wheel", "Scroll transcript"],
+          ["Ctrl+O / /view", "Expand / condense context"],
+          ["Ctrl+T / /thoughts", "Toggle thoughts only"],
+          ["Drag rail / Wheel", "Scroll transcript"],
           ["y/1 s n/2 Esc", "Allow / session / deny"],
         ] as Array<[string, string]>,
       };
@@ -2068,6 +2079,7 @@ export function App({
                 innerWidth={contentWidth}
                 viewportRows={bodyHeight}
                 bodyTopRow={3}
+                railCol={railCol}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onFilterFocusChange={setHomeFiltering}
@@ -2116,6 +2128,7 @@ export function App({
                 innerWidth={contentWidth}
                 viewportRows={bodyHeight}
                 bodyTopRow={3}
+                railCol={railCol}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onFilterFocusChange={setProxyFiltering}
@@ -2132,6 +2145,7 @@ export function App({
                 innerWidth={contentWidth}
                 viewportRows={bodyHeight}
                 bodyTopRow={3}
+                railCol={railCol}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onRunEval={onRunEval}
@@ -2152,6 +2166,8 @@ export function App({
                 pendingApproval={effectiveApproval}
                 viewportRows={bodyHeight}
                 innerWidth={contentWidth}
+                bodyTopRow={3}
+                railCol={railCol}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 transcriptMode={transcriptMode}
@@ -2165,6 +2181,13 @@ export function App({
                     toolVerbose: nextMode === "expanded",
                   });
                   onChangeTranscriptMode?.(nextMode);
+                  addMessage(
+                    "reply",
+                    "info",
+                    nextMode === "expanded"
+                      ? "View: expanded (full thoughts & turns)"
+                      : "View: compact (folded thoughts & turns)",
+                  );
                 }}
                 onDisplayFlagsChange={setDisplayFlags}
                 onComposerStateChange={handleComposerStateChange}
