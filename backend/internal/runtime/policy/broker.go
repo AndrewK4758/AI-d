@@ -302,8 +302,8 @@ func (b *ApprovalBroker) summarizeArgs(toolName string, args map[string]any) (st
 			diff = diffRaw
 		}
 	}
-	if len(text) > 240 {
-		text = text[:240] + "..."
+	if len(text) > 1000 {
+		text = text[:1000] + "..."
 	}
 	return text, diff
 }
@@ -414,8 +414,8 @@ func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, 
 				}
 				raw, _ := json.Marshal(result)
 				summary := string(raw)
-				if len(summary) > 200 {
-					summary = summary[:200] + "..."
+				if len(summary) > 1000 {
+					summary = summary[:1000] + "..."
 				}
 				broker.pub.PublishEvent("run.tool.result", "", sessionID, runID, map[string]any{
 					"tool_name": t.Name(),

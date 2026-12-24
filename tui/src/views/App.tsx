@@ -23,6 +23,7 @@ import type {
 import {
   DEFAULT_SAMPLING_PREFS,
   type ModelSamplingPrefs,
+  type TranscriptViewMode,
 } from "../client/ui-store.js";
 import {
   AgentWorkspace,
@@ -153,6 +154,7 @@ export interface AppProps {
   initialTheme?: ThemeId;
   initialIconStyle?: IconStyle;
   initialGraphicsMode?: GraphicsMode;
+  initialTranscriptMode?: TranscriptViewMode;
   initialSampling?: ModelSamplingPrefs;
   daemonConfig?: ConfigResponse | null;
   mcpProbes?: Record<string, MCPProbeResult>;
@@ -179,7 +181,9 @@ export interface AppProps {
     iconStyle: IconStyle,
     graphicsMode: GraphicsMode,
     sampling?: ModelSamplingPrefs,
+    transcriptMode?: TranscriptViewMode,
   ) => void;
+  onChangeTranscriptMode?: (mode: TranscriptViewMode) => void;
   onCompactSession?: (sessionId: string | undefined, instructions: string) => void;
   onUpdateSampling?: (next: ModelSamplingPrefs) => void;
   onRefreshConfig?: () => void;
@@ -322,6 +326,7 @@ export function App({
   initialTheme = "solar-forge",
   initialIconStyle = "plain",
   initialGraphicsMode = "auto",
+  initialTranscriptMode = "compact",
   initialSampling,
   daemonConfig = null,
   mcpProbes = {},
@@ -344,6 +349,7 @@ export function App({
   onReadClipboard,
   onRefreshSessions,
   onSavePreferences,
+  onChangeTranscriptMode,
   onCompactSession,
   onUpdateSampling,
   onRefreshConfig,
@@ -381,6 +387,12 @@ export function App({
   const [themeId, setThemeId] = useState<ThemeId>(initialTheme);
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
   const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
+  const [transcriptMode, setTranscriptMode] = useState<TranscriptViewMode>(initialTranscriptMode);
+  const [displayFlags, setDisplayFlags] = useState<{ showThinking: boolean; toolVerbose: boolean }>(() => ({
+    showThinking: initialTranscriptMode === "expanded",
+    toolVerbose: initialTranscriptMode === "expanded",
+  }));
+  const [thoughtsToggleSignal, setThoughtsToggleSignal] = useState(0);
   const [sampling, setSampling] = useState<ModelSamplingPrefs>(() => ({
     ...DEFAULT_SAMPLING_PREFS,
     ...(initialSampling ?? {}),
@@ -635,6 +647,11 @@ export function App({
       cmds.push({ id: "refresh_sessions", label: "Refresh instances", keys: "r" });
     }
     if (route.page === "agent") {
+      cmds.push({
+        id: "toggle_view_mode",
+        label: transcriptMode === "expanded" ? "Switch to compact view" : "Switch to expanded view",
+        keys: "Alt+E / /view",
+      });
       cmds.push({ id: "compact_context", label: "Compact context", keys: "/compact" });
       cmds.push({ id: "tune_params", label: "Model & context settings", keys: "/params" });
       cmds.push({ id: "rename_instance", label: "Rename instance", keys: "/rename" });
@@ -653,7 +670,7 @@ export function App({
     cmds.push({ id: "open_help", label: "Help shortcuts & mouse", keys: "Alt+H / /help" });
     cmds.push({ id: "quit", label: "Detach AI-d", keys: "Ctrl+C x2" });
     return cmds;
-  }, [route.page, effectiveStatus, currentAgentState?.queuedRuns, queuedRuns, sessions.length]);
+  }, [route.page, effectiveStatus, currentAgentState?.queuedRuns, queuedRuns, sessions.length, transcriptMode]);
 
   const handleCopy = useCallback(
     (target: "last" | "code" | "all" | "draft", draftText = "") => {
@@ -781,6 +798,14 @@ export function App({
           setSettingsTab("model");
           setModal("settings");
           break;
+        case "toggle_view_mode": {
+          const nextMode: TranscriptViewMode = transcriptMode === "expanded" ? "compact" : "expanded";
+          setTranscriptMode(nextMode);
+          setDisplayFlags({ showThinking: nextMode === "expanded", toolVerbose: nextMode === "expanded" });
+          onChangeTranscriptMode?.(nextMode);
+          addMessage("reply", "info", nextMode === "expanded" ? "View: expanded (full thoughts & turns)" : "View: compact (folded thoughts & turns)");
+          break;
+        }
         case "compact_context":
           if (onCompactSession) onCompactSession(route.page === "agent" ? route.sessionId : undefined, "");
           else addMessage("reply", "info", "Compacting context");
@@ -823,6 +848,7 @@ export function App({
       lastAgentSessionId,
       navigate,
       onCancelRun,
+      onChangeTranscriptMode,
       onClearQueue,
       onClearTurns,
       onCompactSession,
@@ -837,6 +863,7 @@ export function App({
       sessions,
       activeTitle,
       handleCopy,
+      transcriptMode,
     ],
   );
 
@@ -912,6 +939,47 @@ export function App({
       if (lower === "/params" || lower === "/sampling") {
         setSettingsTab("model");
         setModal("settings");
+        return;
+      }
+      if (lower === "/expand") {
+        setTranscriptMode("expanded");
+        setDisplayFlags({ showThinking: true, toolVerbose: true });
+        onChangeTranscriptMode?.("expanded");
+        addMessage("reply", "info", "View: expanded (full thoughts & turns)");
+        return;
+      }
+      if (lower === "/collapse") {
+        setTranscriptMode("compact");
+        setDisplayFlags({ showThinking: false, toolVerbose: false });
+        onChangeTranscriptMode?.("compact");
+        addMessage("reply", "info", "View: compact (folded thoughts & turns)");
+        return;
+      }
+      if (lower === "/view" || lower.startsWith("/view ")) {
+        const arg = lower.slice(5).trim();
+        let nextMode: TranscriptViewMode | null = null;
+        if (!arg) nextMode = transcriptMode === "expanded" ? "compact" : "expanded";
+        else if (arg === "expanded" || arg === "full") nextMode = "expanded";
+        else if (arg === "compact" || arg === "collapsed") nextMode = "compact";
+        if (!nextMode) {
+          addMessage("reply", "error", "Usage: /view [compact | expanded]");
+          return;
+        }
+        setTranscriptMode(nextMode);
+        setDisplayFlags({ showThinking: nextMode === "expanded", toolVerbose: nextMode === "expanded" });
+        onChangeTranscriptMode?.(nextMode);
+        addMessage(
+          "reply",
+          "info",
+          nextMode === "expanded"
+            ? "View: expanded (full thoughts & turns)"
+            : "View: compact (folded thoughts & turns)",
+        );
+        return;
+      }
+      if (lower === "/thoughts") {
+        setThoughtsToggleSignal((n) => n + 1);
+        addMessage("reply", "info", "Toggled model thoughts");
         return;
       }
       const getTargetWS = (): string => {
@@ -1284,6 +1352,7 @@ export function App({
       navigate,
       onClearQueue,
       onClearTurns,
+      onChangeTranscriptMode,
       onCompactSession,
       onConnectJetBrains,
       onDeleteMCPServer,
@@ -1307,6 +1376,7 @@ export function App({
       defaultContextDirs,
       sessionStates,
       sessions,
+      transcriptMode,
       workspaceRoot,
     ],
   );
@@ -1525,7 +1595,8 @@ export function App({
           ["Ctrl+V / /paste", "Paste clipboard"],
           ["/rename [auto]", "Rename session"],
           ["/dirs /add-dir /cd", "Workspace & sandbox dirs"],
-          ["Ctrl+O / Ctrl+T", "Tools / thinking"],
+          ["Alt+E / /view", "Compact / expanded turns"],
+          ["Ctrl+T / Ctrl+O", "Thoughts / tools toggle"],
           ["PgUp/PgDn / Wheel", "Scroll transcript"],
           ["y/1 s n/2 Esc", "Allow / session / deny"],
         ] as Array<[string, string]>,
@@ -1633,12 +1704,28 @@ export function App({
       : effectiveProfile === "auto-edit"
         ? th.warning
         : th.success;
+  const viewBadgeLabel =
+    displayFlags.showThinking && displayFlags.toolVerbose
+      ? "⊞ expanded"
+      : !displayFlags.showThinking && !displayFlags.toolVerbose
+        ? termWidth >= 104
+          ? "⊟ compact"
+          : ""
+        : displayFlags.showThinking
+          ? "⊞ thoughts"
+          : "⊞ turns";
+  const viewBadgeColor =
+    displayFlags.showThinking
+      ? th.violet
+      : displayFlags.toolVerbose
+        ? th.info
+        : th.readOnly;
   const agentCompacted = currentAgentState ? currentAgentState.compactedCount : compactedCount;
   const agentBudget = currentAgentState ? currentAgentState.budgetSummary : budgetSummary;
   const showAgentExtras = route.page === "agent" && termWidth >= 108;
   const rightHeaderPlain =
     route.page === "agent"
-      ? `${agentModelText}${tempTag ? `  •  ${tempTag}` : ""}  •  ${agentPolicyLabel}${showAgentExtras && agentCompacted > 0 ? `  •  c:${agentCompacted}` : ""}${showAgentExtras && agentBudget ? `  •  ${agentBudget}` : ""}  •  ● ${health.status}`
+      ? `${agentModelText}${tempTag ? `  •  ${tempTag}` : ""}  •  ${agentPolicyLabel}${viewBadgeLabel ? `  •  ${viewBadgeLabel}` : ""}${showAgentExtras && agentCompacted > 0 ? `  •  c:${agentCompacted}` : ""}${showAgentExtras && agentBudget ? `  •  ${agentBudget}` : ""}  •  ● ${health.status}`
       // noinspection HttpUrlsUsage
       : `${termWidth >= 78 ? `http://${health.proxy_listen}  •  ` : ""}● ${health.status}${termWidth >= 64 ? `  •  v${health.version}` : ""}`;
   const leftHeaderMax = Math.max(12, termWidth - rightHeaderPlain.length - 7);
@@ -1706,6 +1793,12 @@ export function App({
                   ) : null}
                   <Text color={th.muted}>{"  •  "}</Text>
                   <Text color={agentPolicyColor}>{agentPolicyLabel}</Text>
+                  {viewBadgeLabel ? (
+                    <>
+                      <Text color={th.muted}>{"  •  "}</Text>
+                      <Text color={viewBadgeColor}>{viewBadgeLabel}</Text>
+                    </>
+                  ) : null}
                   {showAgentExtras && agentCompacted > 0 ? (
                     <Text color={th.violet}>{`  •  c:${agentCompacted}`}</Text>
                   ) : null}
@@ -1776,6 +1869,7 @@ export function App({
                 initialTheme={themeId}
                 initialIconStyle={iconStyle}
                 initialGraphicsMode={graphicsMode}
+                initialTranscriptMode={transcriptMode}
                 initialSampling={sampling}
                 initialTab={settingsTab}
                 daemonConfig={daemonConfig}
@@ -1785,24 +1879,32 @@ export function App({
                 graphicsReason={graphicsReason}
                 maxWidth={termWidth}
                 isActive={modal === "settings"}
-                onPreview={(t, ic, gm) => {
+                onPreview={(t, ic, gm, _s, tm) => {
                   setThemeId(t);
                   setIconStyle(ic);
                   setGraphicsMode(gm);
+                  if (tm) setTranscriptMode(tm);
                 }}
-                onKeep={(t, ic, gm, nextSampling) => {
+                onKeep={(t, ic, gm, nextSampling, tm) => {
+                  const nextTM = tm ?? transcriptMode;
                   setThemeId(t);
                   setIconStyle(ic);
                   setGraphicsMode(gm);
+                  setTranscriptMode(nextTM);
+                  setDisplayFlags({
+                    showThinking: nextTM === "expanded",
+                    toolVerbose: nextTM === "expanded",
+                  });
                   setSampling(nextSampling);
-                  onSavePreferences?.(t, ic, gm, nextSampling);
+                  onSavePreferences?.(t, ic, gm, nextSampling, nextTM);
                   addMessage("reply", "info", "Settings kept");
                   setModal(null);
                 }}
-                onCancel={(t, ic, gm) => {
+                onCancel={(t, ic, gm, _s, tm) => {
                   setThemeId(t);
                   setIconStyle(ic);
                   setGraphicsMode(gm);
+                  if (tm) setTranscriptMode(tm);
                   setModal(null);
                 }}
                 onSaveDaemonConfig={onSaveDaemonConfig}
@@ -2052,8 +2154,19 @@ export function App({
                 innerWidth={contentWidth}
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
+                transcriptMode={transcriptMode}
+                thoughtsToggleSignal={thoughtsToggleSignal}
                 clearDraftSignal={clearDraftSignal}
                 injectedDraft={currentAgentState?.injectedDraft ?? null}
+                onChangeTranscriptMode={(nextMode) => {
+                  setTranscriptMode(nextMode);
+                  setDisplayFlags({
+                    showThinking: nextMode === "expanded",
+                    toolVerbose: nextMode === "expanded",
+                  });
+                  onChangeTranscriptMode?.(nextMode);
+                }}
+                onDisplayFlagsChange={setDisplayFlags}
                 onComposerStateChange={handleComposerStateChange}
                 onSlashTabConsumed={() => {
                   slashTabConsumedRef.current = true;

@@ -25,6 +25,7 @@ import {
   loadUIState,
   saveUIState,
   type ModelSamplingPrefs,
+  type TranscriptViewMode,
 } from "./client/ui-store.js";
 import { App } from "./views/App.js";
 import { layoutColumns, truncatePathStart } from "./views/columns.js";
@@ -874,22 +875,22 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     );
     try {
       await sleep(20);
-      // Open full / menu -> starts at 1/38 (/agents)
+      // Open full / menu -> starts at 1/42 (/agents)
       inst.stdin.write("/");
       await sleep(20);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/38/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/42/);
 
-      // Down arrow 5 times -> 6/38 (/steer, expects argument -> Enter fills "/steer ")
+      // Down arrow 5 times -> 6/42 (/steer, expects argument -> Enter fills "/steer ")
       for (let i = 0; i < 5; i++) {
         inst.stdin.write("\x1b[B");
         await sleep(10);
       }
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/38/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/42/);
       inst.stdin.write("\r");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/steer /);
 
-      // Clear and scroll past 6 items down to /models (index 11 -> 12/38), Tab completes highlighted item
+      // Clear and scroll past 6 items down to /models (index 11 -> 12/42), Tab completes highlighted item
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
@@ -899,20 +900,20 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
         await sleep(10);
       }
       const midFrame = stripAnsi(inst.lastFrame() ?? "");
-      assert.match(midFrame, /12\/38/);
+      assert.match(midFrame, /12\/42/);
       assert.match(midFrame, /▸ \/models/);
       inst.stdin.write("\t");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/models/);
 
-      // Up arrow wraps around from 1/38 -> 38/38 (/quit) and navigate /c -> /config to execute on Enter
+      // Up arrow wraps around from 1/42 -> 42/42 (/quit) and navigate /c -> /config to execute on Enter
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
       await sleep(15);
       inst.stdin.write("\x1b[A");
       await sleep(15);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /38\/38/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /42\/42/);
 
       inst.stdin.write("\x15");
       await sleep(15);
@@ -1701,6 +1702,133 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
       await sendKey(inst, "W");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /Workspace · RefactorRouterPage/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports compact vs expanded mode for thoughts and turns across Alt+E, slash commands, live streaming, and ui-store", async () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aid-viewmode-"));
+    try {
+      const stateFile = path.join(tmpDir, "ui-state.json");
+      saveUIState(
+        {
+          version: 2,
+          theme: "solar-forge",
+          iconStyle: "plain",
+          transcriptMode: "expanded",
+          lastRoute: "home",
+        },
+        stateFile,
+      );
+      assert.equal(loadUIState(stateFile)?.transcriptMode, "expanded");
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({ version: 2, theme: "solar-forge", iconStyle: "plain", lastRoute: "home" }),
+      );
+      assert.equal(loadUIState(stateFile)?.transcriptMode, "compact");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const longThinking = Array.from({ length: 12 }, (_, i) => `thought-line-${String(i + 1).padStart(2, "0")}`).join("\n");
+    const turns = [
+      { id: "u1", role: "user" as const, text: "Check foo.go", createdAtMs: nowMs },
+      { id: "a_think", role: "assistant" as const, text: "", thinking: longThinking, createdAtMs: nowMs + 1000 },
+      {
+        id: "tc1",
+        role: "tool" as const,
+        text: 'fs_read [read_only] {"path":"foo.go","start_line":1,"end_line":40}',
+        toolName: "fs_read",
+        toolArgs: '{"path":"foo.go","start_line":1,"end_line":40}',
+        createdAtMs: nowMs + 1500,
+      },
+      {
+        id: "tr1",
+        role: "tool" as const,
+        text: 'fs_read -> ok: {"lines":40,"path":"foo.go"}',
+        toolName: "fs_read",
+        toolStatus: "ok",
+        createdAtMs: nowMs + 2000,
+      },
+      { id: "a_final", role: "assistant" as const, text: "Done reading foo.go.", createdAtMs: nowMs + 2500 },
+    ];
+    const modeChanges: TranscriptViewMode[] = [];
+    const submitCmd = async (inst: ReturnType<typeof render>, cmd: string) => {
+      inst.stdin.write(cmd);
+      await sleep(15);
+      inst.stdin.write("\r");
+      await sleep(25);
+    };
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        turns,
+        activeThinking: "Step A initial\nChecking final edge case",
+        activeStatus: "running",
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+        onChangeTranscriptMode: (m) => modeChanges.push(m),
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 124, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 44, configurable: true });
+      tty.emit("resize");
+      await sleep(25);
+
+      // Default compact mode: collapsed thought pill, no leaked body, live tail preview, folded tool row, compact header badge
+      const compactFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(compactFrame.split("\n")[0] ?? "", /⊟ compact/);
+      assert.match(compactFrame, /Thought \(.*12 lines\) ▸/);
+      assert.doesNotMatch(compactFrame, /thought-line-01/);
+      assert.doesNotMatch(compactFrame, /thought-line-12/);
+      assert.match(compactFrame, /Checking final edge case/);
+      assert.doesNotMatch(compactFrame, /Step A initial/);
+      assert.match(compactFrame, /Read\(foo\.go\)/);
+
+      // Alt+E expands everything: turn divider, all 12 thought lines, expanded tool args/result, full live thought
+      inst.stdin.write("\x1be");
+      await sleep(30);
+      const expandedFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(expandedFrame.split("\n")[0] ?? "", /⊞ expanded/);
+      assert.match(expandedFrame, /── Turn 1/);
+      assert.match(expandedFrame, /thought-line-01/);
+      assert.match(expandedFrame, /thought-line-12/);
+      assert.match(expandedFrame, /"start_line": 1/);
+      assert.match(expandedFrame, /Read \[ok\]/);
+      assert.match(expandedFrame, /Step A initial/);
+      assert.equal(modeChanges[0], "expanded");
+
+      // /collapse returns to compact
+      await submitCmd(inst, "/collapse");
+      const collapsedFrame = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(collapsedFrame.split("\n")[0] ?? "", /⊟ compact/);
+      assert.doesNotMatch(collapsedFrame, /thought-line-12/);
+      assert.equal(modeChanges[1], "compact");
+
+      // /view expanded and /view compact
+      await submitCmd(inst, "/view expanded");
+      assert.match(stripAnsi(inst.lastFrame() ?? "").split("\n")[0] ?? "", /⊞ expanded/);
+      await submitCmd(inst, "/view compact");
+      assert.match(stripAnsi(inst.lastFrame() ?? "").split("\n")[0] ?? "", /⊟ compact/);
+
+      // /thoughts toggles thoughts independently, then Ctrl+O toggles tool turns -> both on shows expanded
+      await submitCmd(inst, "/thoughts");
+      const thoughtsOnly = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(thoughtsOnly.split("\n")[0] ?? "", /⊞ thoughts/);
+      assert.match(thoughtsOnly, /thought-line-12/);
+      assert.match(thoughtsOnly, /Read\(foo\.go\)/);
+
+      inst.stdin.write("\x0f"); // Ctrl+O
+      await sleep(25);
+      const bothOn = stripAnsi(inst.lastFrame() ?? "");
+      assert.match(bothOn.split("\n")[0] ?? "", /⊞ expanded/);
+      assert.match(bothOn, /"start_line": 1/);
     } finally {
       inst.unmount();
     }

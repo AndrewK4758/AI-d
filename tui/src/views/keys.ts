@@ -99,3 +99,7 @@ export function isAltH(input: string, key: Key): boolean {
 export function isAltC(input: string, key: Key): boolean {
   return Boolean(key.meta && input.toLowerCase() === "c");
 }
+
+export function isAltE(input: string, key: Key): boolean {
+  return Boolean(key.meta && input.toLowerCase() === "e");
+}

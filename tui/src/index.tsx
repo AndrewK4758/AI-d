@@ -64,6 +64,7 @@ import {
   loadUIState,
   saveUIState,
   type ModelSamplingPrefs,
+  type TranscriptViewMode,
 } from "./client/ui-store.js";
 import type { PolicyProfile, QueuedRunView, TurnItem } from "./views/AgentWorkspace.js";
 import { App, type Route, type SessionAgentState } from "./views/App.js";
@@ -269,6 +270,7 @@ interface LiveShellProps {
   initialTheme: ThemeId;
   initialIconStyle: IconStyle;
   initialGraphicsMode: GraphicsMode;
+  initialTranscriptMode: TranscriptViewMode;
   initialSampling: ModelSamplingPrefs;
   graphicsSupported: boolean;
   graphicsReason: string;
@@ -299,6 +301,7 @@ function LiveShell({
   initialTheme,
   initialIconStyle,
   initialGraphicsMode,
+  initialTranscriptMode,
   initialSampling,
   graphicsSupported,
   graphicsReason,
@@ -327,7 +330,10 @@ function LiveShell({
   const [theme, setTheme] = useState<ThemeId>(initialTheme);
   const [iconStyle, setIconStyle] = useState<IconStyle>(initialIconStyle);
   const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>(initialGraphicsMode);
+  const [transcriptMode, setTranscriptMode] = useState<TranscriptViewMode>(initialTranscriptMode);
   const [sampling, setSampling] = useState<ModelSamplingPrefs>(initialSampling);
+  const transcriptModeRef = useRef<TranscriptViewMode>(transcriptMode);
+  transcriptModeRef.current = transcriptMode;
   const [daemonConfig, setDaemonConfig] = useState<ConfigResponse | null>(initialConfig);
   const [mcpProbes, setMcpProbes] = useState<Record<string, MCPProbeResult>>({});
   const [jetbrainsCandidates, setJetbrainsCandidates] = useState<JetBrainsCandidate[]>([]);
@@ -449,6 +455,10 @@ function LiveShell({
             role: t.role,
             text: t.text,
             thinking: t.thinking,
+            toolName: t.tool_name,
+            toolArgs: t.tool_args,
+            toolStatus: t.tool_status,
+            createdAtMs: Math.floor(t.created_at_ns / 1_000_000),
           }));
           const activeRun = snap.active_run;
           if (activeRun) runToSessionRef.current.set(activeRun.run_id, sessionId);
@@ -602,7 +612,17 @@ function LiveShell({
                   activeText: "",
                   steps: [],
                   steers: [],
-                  turns: prompt ? [...p.turns, { id: `run_${ev.seq}`, role: "user", text: prompt }] : p.turns,
+                  turns: prompt
+                    ? [
+                        ...p.turns,
+                        {
+                          id: `run_${ev.seq}`,
+                          role: "user",
+                          text: prompt,
+                          createdAtMs: Math.floor(ev.ts_ns / 1_000_000),
+                        },
+                      ]
+                    : p.turns,
                 }));
               }
               refreshSessions = true;
@@ -623,21 +643,49 @@ function LiveShell({
               break;
             case "run.tool.called":
               if (skey) {
-                updateSession(skey, (p) => ({
-                  ...p,
-                  turns: [
-                    ...p.turns,
-                    {
-                      id: `tool_call_${ev.seq}`,
-                      role: "tool",
-                      text: `${String(ev.payload.tool_name ?? "")} [${String(ev.payload.capability_tier ?? "unknown")}] ${String(ev.payload.args_summary ?? "")}`,
-                    },
-                  ],
-                }));
+                const tsMs = Math.floor(ev.ts_ns / 1_000_000);
+                const toolName = String(ev.payload.tool_name ?? "");
+                const tier = String(ev.payload.capability_tier ?? "unknown");
+                const argsSummary = String(ev.payload.args_summary ?? "");
+                updateSession(skey, (p) => {
+                  const flushed: TurnItem[] =
+                    p.activeThinking || p.activeText
+                      ? [
+                          {
+                            id: `asst_pre_${ev.seq}`,
+                            role: "assistant",
+                            text: p.activeText,
+                            thinking: p.activeThinking || undefined,
+                            createdAtMs: tsMs,
+                          },
+                        ]
+                      : [];
+                  return {
+                    ...p,
+                    activeThinking: "",
+                    activeText: "",
+                    turns: [
+                      ...p.turns,
+                      ...flushed,
+                      {
+                        id: `tool_call_${ev.seq}`,
+                        role: "tool",
+                        text: `${toolName} [${tier}] ${argsSummary}`,
+                        toolName,
+                        toolArgs: argsSummary,
+                        createdAtMs: tsMs,
+                      },
+                    ],
+                  };
+                });
               }
               break;
             case "run.tool.result":
               if (skey) {
+                const tsMs = Math.floor(ev.ts_ns / 1_000_000);
+                const toolName = String(ev.payload.tool_name ?? "");
+                const toolStatus = String(ev.payload.status ?? "");
+                const summary = String(ev.payload.summary ?? "");
                 updateSession(skey, (p) => ({
                   ...p,
                   turns: [
@@ -645,7 +693,10 @@ function LiveShell({
                     {
                       id: `tool_res_${ev.seq}`,
                       role: "tool",
-                      text: `${String(ev.payload.tool_name ?? "")} -> ${String(ev.payload.status ?? "")}: ${String(ev.payload.summary ?? "")}`,
+                      text: `${toolName} -> ${toolStatus}: ${summary}`,
+                      toolName,
+                      toolStatus,
+                      createdAtMs: tsMs,
                     },
                   ],
                 }));
@@ -716,18 +767,44 @@ function LiveShell({
               break;
             case "run.completed":
               if (skey) {
-                updateSession(skey, (p) => ({
-                  ...p,
-                  turns: [
-                    ...p.turns,
-                    { id: `asst_${ev.seq}`, role: "assistant", text: String(ev.payload.response_text ?? "") },
-                  ],
-                  activeThinking: "",
-                  activeText: "",
-                  activeStatus: "idle",
-                  activeRunId: null,
-                  activeStartedAtMs: undefined,
-                }));
+                const tsMs = Math.floor(ev.ts_ns / 1_000_000);
+                const payloadResp = String(ev.payload.response_text ?? "");
+                const payloadThink = String(ev.payload.thinking_text ?? "");
+                updateSession(skey, (p) => {
+                  const hasActive = Boolean(p.activeText || p.activeThinking);
+                  const nextTurns: TurnItem[] = hasActive
+                    ? [
+                        ...p.turns,
+                        {
+                          id: `asst_${ev.seq}`,
+                          role: "assistant",
+                          text: p.activeText || payloadResp,
+                          thinking: p.activeThinking || undefined,
+                          createdAtMs: tsMs,
+                        },
+                      ]
+                    : payloadResp || payloadThink
+                      ? [
+                          ...p.turns,
+                          {
+                            id: `asst_${ev.seq}`,
+                            role: "assistant",
+                            text: payloadResp,
+                            thinking: payloadThink || undefined,
+                            createdAtMs: tsMs,
+                          },
+                        ]
+                      : p.turns;
+                  return {
+                    ...p,
+                    turns: nextTurns,
+                    activeThinking: "",
+                    activeText: "",
+                    activeStatus: "idle",
+                    activeRunId: null,
+                    activeStartedAtMs: undefined,
+                  };
+                });
               }
               refreshSessions = true;
               break;
@@ -836,6 +913,7 @@ function LiveShell({
             theme,
             iconStyle,
             graphicsMode,
+            transcriptMode: transcriptModeRef.current,
             sampling: samplingRef.current,
             lastRoute: next.page,
             lastSessionId: next.page === "agent" ? next.sessionId : undefined,
@@ -854,11 +932,15 @@ function LiveShell({
       nextIcons: IconStyle,
       nextGraphics: GraphicsMode,
       nextSampling?: ModelSamplingPrefs,
+      nextTranscriptMode?: TranscriptViewMode,
     ) => {
       const effectiveSampling = nextSampling ?? samplingRef.current;
+      const effectiveTranscript = nextTranscriptMode ?? transcriptModeRef.current;
       setTheme(nextTheme);
       setIconStyle(nextIcons);
       setGraphicsMode(nextGraphics);
+      setTranscriptMode(effectiveTranscript);
+      transcriptModeRef.current = effectiveTranscript;
       setSampling(effectiveSampling);
       samplingRef.current = effectiveSampling;
       if (persistUI) {
@@ -868,6 +950,7 @@ function LiveShell({
             theme: nextTheme,
             iconStyle: nextIcons,
             graphicsMode: nextGraphics,
+            transcriptMode: effectiveTranscript,
             sampling: effectiveSampling,
             lastRoute: routeRef.current.page,
             lastSessionId: routeRef.current.page === "agent" ? routeRef.current.sessionId : undefined,
@@ -878,6 +961,30 @@ function LiveShell({
       }
     },
     [persistUI, emitStatus],
+  );
+
+  const handleChangeTranscriptMode = useCallback(
+    (nextMode: TranscriptViewMode) => {
+      setTranscriptMode(nextMode);
+      transcriptModeRef.current = nextMode;
+      if (persistUI) {
+        try {
+          saveUIState({
+            version: 2,
+            theme,
+            iconStyle,
+            graphicsMode,
+            transcriptMode: nextMode,
+            sampling: samplingRef.current,
+            lastRoute: routeRef.current.page,
+            lastSessionId: routeRef.current.page === "agent" ? routeRef.current.sessionId : undefined,
+          });
+        } catch (err) {
+          emitStatus(`Couldn't save view mode: ${String(err)}`, "error", "news");
+        }
+      }
+    },
+    [persistUI, theme, iconStyle, graphicsMode, emitStatus],
   );
 
   const handleUpdateSampling = useCallback(
@@ -891,6 +998,7 @@ function LiveShell({
             theme,
             iconStyle,
             graphicsMode,
+            transcriptMode: transcriptModeRef.current,
             sampling: nextSampling,
             lastRoute: routeRef.current.page,
             lastSessionId: routeRef.current.page === "agent" ? routeRef.current.sessionId : undefined,
@@ -1544,6 +1652,7 @@ function LiveShell({
       initialTheme={theme}
       initialIconStyle={iconStyle}
       initialGraphicsMode={graphicsMode}
+      initialTranscriptMode={transcriptMode}
       initialSampling={sampling}
       daemonConfig={daemonConfig}
       mcpProbes={mcpProbes}
@@ -1563,6 +1672,7 @@ function LiveShell({
       onDeleteSession={handleDeleteSession}
       onRefreshSessions={() => refreshSessionsList(false)}
       onSavePreferences={handleSavePreferences}
+      onChangeTranscriptMode={handleChangeTranscriptMode}
       onCompactSession={handleCompactSession}
       onUpdateSampling={handleUpdateSampling}
       onRefreshConfig={handleRefreshConfig}
@@ -1679,6 +1789,14 @@ async function main(): Promise<void> {
     : args.includes("--graphics")
       ? "on"
       : savedGraphicsMode;
+  const viewArg = parseFlag(args, "--view")?.toLowerCase();
+  const initialTranscriptMode: TranscriptViewMode = args.includes("--expanded")
+    ? "expanded"
+    : args.includes("--compact")
+      ? "compact"
+      : viewArg === "expanded" || viewArg === "compact"
+        ? viewArg
+        : saved?.transcriptMode ?? "compact";
   const mouseEnabled = !args.includes("--no-mouse");
 
   render(
@@ -1698,6 +1816,7 @@ async function main(): Promise<void> {
       initialTheme={initialTheme}
       initialIconStyle={initialIconStyle}
       initialGraphicsMode={effectiveGraphicsMode}
+      initialTranscriptMode={initialTranscriptMode}
       initialSampling={saved?.sampling ?? DEFAULT_SAMPLING_PREFS}
       graphicsSupported={gfxDetect.supported}
       graphicsReason={gfxDetect.reason}

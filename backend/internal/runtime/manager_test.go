@@ -644,16 +644,27 @@ func TestManagerSessionLiveSnapshotAndTurns(t *testing.T) {
 		t.Fatalf("expected non-empty persisted turns")
 	}
 	var sawUser, sawTool bool
-	for _, tr := range turns {
+	thoughtIdx := -1
+	toolCallIdx := -1
+	for idx, tr := range turns {
 		if tr.Role == "user" && strings.Contains(tr.Text, "Inspect hello.txt") {
 			sawUser = true
 		}
+		if tr.Role == "assistant" && strings.Contains(tr.Thinking, "Checking workspace") && thoughtIdx < 0 {
+			thoughtIdx = idx
+		}
 		if tr.Role == "tool" {
 			sawTool = true
+			if tr.ToolName == "fs_read" && tr.ToolStatus == "" && toolCallIdx < 0 {
+				toolCallIdx = idx
+			}
 		}
 	}
 	if !sawUser || !sawTool {
 		t.Fatalf("expected user and tool turns in snapshot, got %+v", turns)
+	}
+	if thoughtIdx < 0 || toolCallIdx < 0 || thoughtIdx >= toolCallIdx {
+		t.Fatalf("expected assistant thought before fs_read tool call, got thoughtIdx=%d toolCallIdx=%d turns=%+v", thoughtIdx, toolCallIdx, turns)
 	}
 }
 

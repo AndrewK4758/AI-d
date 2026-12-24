@@ -1505,6 +1505,7 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 		}
 
 		var textParts, thoughtParts []string
+		var toolTurns []SessionTurn
 		for idx, p := range ev.Content.Parts {
 			if p == nil {
 				continue
@@ -1512,7 +1513,7 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 			if p.FunctionCall != nil {
 				argsJSON, _ := json.Marshal(p.FunctionCall.Args)
 				argsStr := string(argsJSON)
-				turns = append(turns, SessionTurn{
+				toolTurns = append(toolTurns, SessionTurn{
 					ID:          fmt.Sprintf("ev_%d_fc_%d", row.EventID, idx),
 					Role:        "tool",
 					Text:        fmt.Sprintf("%s %s", p.FunctionCall.Name, argsStr),
@@ -1536,7 +1537,7 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 						summary = string(b)
 					}
 				}
-				turns = append(turns, SessionTurn{
+				toolTurns = append(toolTurns, SessionTurn{
 					ID:          fmt.Sprintf("ev_%d_fr_%d", row.EventID, idx),
 					Role:        "tool",
 					Text:        fmt.Sprintf("%s -> %s: %s", p.FunctionResponse.Name, status, summary),
@@ -1560,6 +1561,9 @@ func (m *Manager) ListSessionTurns(ctx context.Context, sessionID string) ([]Ses
 				Thinking:    strings.Join(thoughtParts, ""),
 				CreatedAtNS: row.CreatedAtNS,
 			})
+		}
+		if len(toolTurns) > 0 {
+			turns = append(turns, toolTurns...)
 		}
 	}
 	return turns, nil

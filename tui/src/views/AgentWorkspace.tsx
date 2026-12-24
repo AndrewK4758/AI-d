@@ -6,8 +6,9 @@ import type {
   SteerRecord,
   StepItem,
 } from "../client/uds-client.js";
+import type { TranscriptViewMode } from "../client/ui-store.js";
 import { normalizePastedText, readClipboard } from "./clipboard.js";
-import { isAltC, isCtrlEnterKey, isNewlineKey, usePasteListener, useRawSpecialKeys } from "./keys.js";
+import { isAltC, isAltE, isCtrlEnterKey, isNewlineKey, usePasteListener, useRawSpecialKeys } from "./keys.js";
 import { renderMarkdownLines } from "./MarkdownText.js";
 import { isMouseSequence, type TaggedMouseEvent } from "./mouse.js";
 import { formatJsonPreview, proseMeasure, wrapText } from "./textFormat.js";
@@ -37,6 +38,10 @@ export interface TurnItem {
   role: "user" | "assistant" | "tool";
   text: string;
   thinking?: string;
+  toolName?: string;
+  toolArgs?: string;
+  toolStatus?: string;
+  createdAtMs?: number;
 }
 
 export interface QueuedRunView {
@@ -65,8 +70,12 @@ export interface AgentWorkspaceProps {
   innerWidth?: number;
   mouseEvent?: TaggedMouseEvent | null;
   isActive: boolean;
+  transcriptMode?: TranscriptViewMode;
+  thoughtsToggleSignal?: number;
   clearDraftSignal?: number;
   injectedDraft?: { seq: number; text: string } | null;
+  onChangeTranscriptMode?: (mode: TranscriptViewMode) => void;
+  onDisplayFlagsChange?: (flags: { showThinking: boolean; toolVerbose: boolean }) => void;
   onComposerStateChange?: (state: ComposerState) => void;
   onSlashTabConsumed?: () => void;
   onSubmitPrompt?: (prompt: string) => void;
@@ -119,12 +128,92 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
   { cmd: "/context", desc: "Manage context dirs (/context add|rm)", complete: "/context" },
   { cmd: "/add-dir", desc: "Add dir to context & sandbox [ro|rw]", complete: "/add-dir " },
   { cmd: "/rm-dir", desc: "Remove dir from context & sandbox", complete: "/rm-dir " },
+  { cmd: "/view", desc: "Transcript mode (/view compact | expanded)", complete: "/view " },
+  { cmd: "/expand", desc: "Expand all thoughts & tool turns", complete: "/expand" },
+  { cmd: "/collapse", desc: "Compact thoughts & tool turns", complete: "/collapse" },
+  { cmd: "/thoughts", desc: "Toggle model thoughts display", complete: "/thoughts" },
   { cmd: "/detach", desc: "Detach (daemon keeps running)", complete: "/detach" },
   { cmd: "/exit", desc: "Detach TUI", complete: "/exit" },
   { cmd: "/quit", desc: "Detach TUI", complete: "/quit" },
 ];
 
 const SEND_MODES: ComposerSendMode[] = ["queue", "steer", "interrupt"];
+const MAX_EXPANDED_THOUGHT_LINES = 200;
+
+function formatThoughtMeta(thinking: string): string {
+  const chars = thinking.length;
+  const charLabel = chars >= 1000 ? `${(chars / 1000).toFixed(1)}k chars` : `${chars} chars`;
+  const lines = thinking.split("\n").length;
+  return `${charLabel} · ${lines} ${lines === 1 ? "line" : "lines"}`;
+}
+
+function thoughtTailPreview(thinking: string, maxW: number): string {
+  if (maxW <= 4) return "";
+  const lines = thinking.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i]!.trim();
+    if (trimmed) return truncateText(trimmed, maxW);
+  }
+  return "";
+}
+
+function formatTurnClock(ms?: number): string {
+  if (!ms || ms <= 0) return "";
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function parseToolDetail(item: TurnItem): {
+  isResult: boolean;
+  name: string;
+  rawName: string;
+  tier: string;
+  status: string;
+  body: string;
+} {
+  const arrowIdx = item.text.indexOf(" -> ");
+  if (arrowIdx >= 0) {
+    const rawName = item.toolName || item.text.slice(0, arrowIdx).trim();
+    const rest = item.text.slice(arrowIdx + 4);
+    const colonIdx = rest.indexOf(": ");
+    const status = item.toolStatus || (colonIdx >= 0 ? rest.slice(0, colonIdx) : rest).trim();
+    const summary = colonIdx >= 0 ? rest.slice(colonIdx + 2) : "";
+    return {
+      isResult: true,
+      name: prettyToolName(rawName),
+      rawName,
+      tier: "",
+      status,
+      body: summary,
+    };
+  }
+  const spIdx = item.text.indexOf(" ");
+  const rawName = item.toolName || (spIdx >= 0 ? item.text.slice(0, spIdx) : item.text);
+  let tier = "";
+  const brOpen = item.text.indexOf(" [");
+  const brClose = item.text.indexOf("] ");
+  if (brOpen >= 0 && brClose > brOpen) {
+    tier = item.text.slice(brOpen + 2, brClose);
+  }
+  const body =
+    item.toolArgs !== undefined
+      ? item.toolArgs
+      : brClose >= 0
+        ? item.text.slice(brClose + 2)
+        : spIdx >= 0
+          ? item.text.slice(spIdx + 1)
+          : "";
+  return {
+    isResult: false,
+    name: prettyToolName(rawName),
+    rawName,
+    tier,
+    status: item.toolStatus || "",
+    body,
+  };
+}
 
 function prettyToolName(raw: string): string {
   switch (raw) {
@@ -289,8 +378,12 @@ export function AgentWorkspace({
   innerWidth = 92,
   mouseEvent = null,
   isActive,
+  transcriptMode = "compact",
+  thoughtsToggleSignal = 0,
   clearDraftSignal = 0,
   injectedDraft = null,
+  onChangeTranscriptMode,
+  onDisplayFlagsChange,
   onComposerStateChange,
   onSlashTabConsumed,
   onSubmitPrompt,
@@ -310,8 +403,10 @@ export function AgentWorkspace({
   const appSchemes = deriveAppSchemes(th);
   const icons = useIcons();
 
-  const [showThinking, setShowThinking] = useState(false);
-  const [toolVerbose, setToolVerbose] = useState(false);
+  const [showThinking, setShowThinking] = useState(transcriptMode === "expanded");
+  const [toolVerbose, setToolVerbose] = useState(transcriptMode === "expanded");
+  const lastTranscriptModeRef = useRef<TranscriptViewMode>(transcriptMode);
+  const lastThoughtsSignalRef = useRef<number>(thoughtsToggleSignal);
   const [showFullDiff, setShowFullDiff] = useState(false);
   const [approvalFocus, setApprovalFocus] = useState(2); // 0: Allow once, 1: Allow session, 2: Deny
   const [approvalAlert, setApprovalAlert] = useState("");
@@ -331,6 +426,26 @@ export function AgentWorkspace({
   const lastClearSignalRef = useRef(clearDraftSignal);
   const lastInjectedSeqRef = useRef<number>(-1);
   const lastMouseSeqRef = useRef(-1);
+
+  useEffect(() => {
+    if (transcriptMode !== lastTranscriptModeRef.current) {
+      lastTranscriptModeRef.current = transcriptMode;
+      const expanded = transcriptMode === "expanded";
+      setShowThinking(expanded);
+      setToolVerbose(expanded);
+    }
+  }, [transcriptMode]);
+
+  useEffect(() => {
+    if (thoughtsToggleSignal !== lastThoughtsSignalRef.current) {
+      lastThoughtsSignalRef.current = thoughtsToggleSignal;
+      setShowThinking((v) => !v);
+    }
+  }, [thoughtsToggleSignal]);
+
+  useEffect(() => {
+    onDisplayFlagsChange?.({ showThinking, toolVerbose });
+  }, [showThinking, toolVerbose, onDisplayFlagsChange]);
 
   useEffect(() => {
     if (pendingApproval) {
@@ -516,6 +631,15 @@ export function AgentWorkspace({
       }
       if (key.ctrl && input === "o") {
         setToolVerbose((v) => !v);
+        return;
+      }
+      if (isAltE(input, key)) {
+        const expandNext = !(showThinking && toolVerbose);
+        setShowThinking(expandNext);
+        setToolVerbose(expandNext);
+        const nextMode: TranscriptViewMode = expandNext ? "expanded" : "compact";
+        lastTranscriptModeRef.current = nextMode;
+        onChangeTranscriptMode?.(nextMode);
         return;
       }
       if (key.meta && input.toLowerCase() === "m") {
@@ -759,6 +883,15 @@ export function AgentWorkspace({
         onBackHome?.();
       } else if (input === "t") {
         setShowThinking((v) => !v);
+      } else if (input === "o") {
+        setToolVerbose((v) => !v);
+      } else if (input === "e") {
+        const expandNext = !(showThinking && toolVerbose);
+        setShowThinking(expandNext);
+        setToolVerbose(expandNext);
+        const nextMode: TranscriptViewMode = expandNext ? "expanded" : "compact";
+        lastTranscriptModeRef.current = nextMode;
+        onChangeTranscriptMode?.(nextMode);
       } else if (input === "m" && onOpenModelPicker) {
         onOpenModelPicker();
       } else if (input === "?" && onOpenHelp) {
@@ -839,6 +972,8 @@ export function AgentWorkspace({
     const thoughtWrapW = Math.max(16, proseW - 2);
     const mdW = Math.max(24, transcriptW - 2);
     const rows: React.ReactElement[] = [];
+    let turnNumber = 0;
+    let modelStep = 0;
 
     for (let idx = 0; idx < displayEntries.length; idx++) {
       const ent = displayEntries[idx]!;
@@ -846,6 +981,20 @@ export function AgentWorkspace({
       const toolGap = nextEnt?.kind === "assistant" || nextEnt?.kind === "user";
 
       if (ent.kind === "user" && ent.item) {
+        turnNumber++;
+        modelStep = 0;
+        if (toolVerbose) {
+          const clock = formatTurnClock(ent.item.createdAtMs);
+          const label = clock ? ` Turn ${turnNumber} · ${clock} ` : ` Turn ${turnNumber} `;
+          const fill = Math.max(2, transcriptW - label.length - 4);
+          rows.push(
+            <Text key={`turn-hdr-${ent.key}`}>
+              <Text color={th.border}>{"──"}</Text>
+              <Text color={th.gold} bold>{label}</Text>
+              <Text color={th.border}>{"─".repeat(fill)}</Text>
+            </Text>,
+          );
+        }
         const userLines = wrapText(ent.item.text, Math.max(12, proseW - 4));
         for (let uIdx = 0; uIdx < userLines.length; uIdx++) {
           rows.push(
@@ -888,81 +1037,176 @@ export function AgentWorkspace({
       }
 
       if (ent.kind === "tool_single" && ent.item) {
-        const isRes = ent.item.text.includes(" -> ");
-        rows.push(
-          <Text key={`ts-${ent.key}`} color={isRes ? th.readOnly : th.success}>
-            {isRes ? "    ⎿ " : "  ▸ "}
-            <Text color={ent.item.text.includes(" -> error:") ? th.error : th.subtext}>
-              {truncateText(ent.item.text, Math.max(16, transcriptW - 10))}
-            </Text>
-          </Text>,
-        );
+        const detail = parseToolDetail(ent.item);
+        const bodyW = Math.max(20, transcriptW - 8);
+        if (detail.isResult) {
+          const statusColor =
+            detail.status === "error"
+              ? th.error
+              : detail.status === "denied"
+                ? th.warning
+                : th.success;
+          rows.push(
+            <Text key={`ts-${ent.key}`}>
+              <Text color={statusColor}>{"  ⎿ "}</Text>
+              <Text color={th.subtext} bold>{detail.name}</Text>
+              <Text color={statusColor}>{` [${detail.status || "ok"}]`}</Text>
+            </Text>,
+          );
+          if (detail.body.trim()) {
+            const bodyLines = formatJsonPreview(detail.body, bodyW, 8);
+            for (let bIdx = 0; bIdx < bodyLines.length; bIdx++) {
+              rows.push(
+                <Text key={`tsb-${ent.key}-${bIdx}`}>
+                  <Text color={th.border}>{"    │ "}</Text>
+                  <Text color={detail.status === "error" ? th.error : th.readOnly}>
+                    {bodyLines[bIdx] || " "}
+                  </Text>
+                </Text>,
+              );
+            }
+          }
+        } else {
+          rows.push(
+            <Text key={`ts-${ent.key}`}>
+              <Text color={th.success}>{"  ▸ "}</Text>
+              <Text color={th.success} bold>{detail.name}</Text>
+              {detail.rawName && detail.rawName !== detail.name ? (
+                <Text color={th.readOnly}>{` (${detail.rawName})`}</Text>
+              ) : null}
+              {detail.tier ? (
+                <Text color={th.muted}>{` [${detail.tier}]`}</Text>
+              ) : null}
+            </Text>,
+          );
+          if (detail.body.trim()) {
+            const argLines = formatJsonPreview(detail.body, bodyW, 8);
+            for (let aIdx = 0; aIdx < argLines.length; aIdx++) {
+              rows.push(
+                <Text key={`tsa-${ent.key}-${aIdx}`}>
+                  <Text color={th.border}>{"    │ "}</Text>
+                  <Text color={th.subtext}>{argLines[aIdx] || " "}</Text>
+                </Text>,
+              );
+            }
+          }
+        }
         if (toolGap) rows.push(<Text key={`tssp-${ent.key}`}> </Text>);
         continue;
       }
 
       // Assistant turn
-      if (showThinking && ent.item?.thinking) {
-        rows.push(
-          <Text key={`thh-${ent.key}`} color={th.violet}>
-            {`▎ Thought (${ent.item.thinking.length} chars) ▾`}
-          </Text>,
-        );
-        const tLines = wrapText(ent.item.thinking, thoughtWrapW).slice(0, 8);
-        for (let lIdx = 0; lIdx < tLines.length; lIdx++) {
+      modelStep++;
+      const hasText = Boolean(ent.item?.text?.trim());
+      const hasThinking = Boolean(ent.item?.thinking);
+      if (hasThinking) {
+        const meta = formatThoughtMeta(ent.item!.thinking!);
+        const stepTag = toolVerbose && !hasText ? `Step ${modelStep} · ` : "";
+        if (!showThinking) {
           rows.push(
-            <Text key={`thl-${ent.key}-${lIdx}`}>
-              <Text color={th.violet}>{"│ "}</Text>
-              <Text italic color={th.subtext}>
-                {tLines[lIdx] || " "}
-              </Text>
+            <Text key={`thc-${ent.key}`}>
+              <Text color={th.violet}>{`▎ ${stepTag}Thought (${meta}) ▸`}</Text>
+              {transcriptW >= 68 ? (
+                <Text color={th.muted}>{"  Alt+E / Ctrl+T"}</Text>
+              ) : null}
             </Text>,
           );
+        } else {
+          rows.push(
+            <Text key={`thh-${ent.key}`} color={th.violet}>
+              {`▎ ${stepTag}Thought (${meta}) ▾`}
+            </Text>,
+          );
+          const allThoughtLines = wrapText(ent.item!.thinking!, thoughtWrapW);
+          const shownLines = allThoughtLines.slice(0, MAX_EXPANDED_THOUGHT_LINES);
+          for (let lIdx = 0; lIdx < shownLines.length; lIdx++) {
+            rows.push(
+              <Text key={`thl-${ent.key}-${lIdx}`}>
+                <Text color={th.violet}>{"│ "}</Text>
+                <Text italic color={th.subtext}>
+                  {shownLines[lIdx] || " "}
+                </Text>
+              </Text>,
+            );
+          }
+          if (allThoughtLines.length > shownLines.length) {
+            rows.push(
+              <Text key={`thov-${ent.key}`} color={th.muted}>
+                {`│ … +${allThoughtLines.length - shownLines.length} more lines`}
+              </Text>,
+            );
+          }
         }
         rows.push(<Text key={`thsp-${ent.key}`}> </Text>);
       }
-      rows.push(
-        <Text key={`ah-${ent.key}`} color={th.teal} bold>
-          {iconGlyph("brand", icons)}AI-d
-        </Text>,
-      );
-      const mdLines = renderMarkdownLines(
-        ent.item?.text ?? "",
-        mdW,
-        th,
-        undefined,
-        false,
-        `a-${ent.key}`,
-      );
-      for (let mIdx = 0; mIdx < mdLines.length; mIdx++) {
+      if (hasText || !hasThinking) {
+        const showStepTag =
+          toolVerbose && (modelStep > 1 || Boolean(nextEnt?.kind?.startsWith("tool_")));
         rows.push(
-          <Text key={`al-${ent.key}-${mIdx}`}>
-            {"  "}
-            {mdLines[mIdx]}
+          <Text key={`ah-${ent.key}`}>
+            <Text color={th.teal} bold>
+              {iconGlyph("brand", icons)}AI-d
+            </Text>
+            {showStepTag ? <Text color={th.muted}>{` · step ${modelStep}`}</Text> : null}
           </Text>,
         );
+        const mdLines = renderMarkdownLines(
+          ent.item?.text ?? "",
+          mdW,
+          th,
+          undefined,
+          false,
+          `a-${ent.key}`,
+        );
+        for (let mIdx = 0; mIdx < mdLines.length; mIdx++) {
+          rows.push(
+            <Text key={`al-${ent.key}-${mIdx}`}>
+              {"  "}
+              {mdLines[mIdx]}
+            </Text>,
+          );
+        }
+        rows.push(<Text key={`asp-${ent.key}`}> </Text>);
       }
-      rows.push(<Text key={`asp-${ent.key}`}> </Text>);
     }
 
     if (activeThinking) {
-      rows.push(
-        <Text key="act-th-h" color={th.violet}>
-          {`▎ Thought (${activeThinking.length} chars) ${showThinking ? "▾" : "▸"}`}
-        </Text>,
-      );
+      const meta = formatThoughtMeta(activeThinking);
+      const headerBase = `▎ Thought (${meta}) ${showThinking ? "▾" : "▸"}`;
       if (showThinking) {
-        const tLines = wrapText(activeThinking, thoughtWrapW);
-        for (let lIdx = 0; lIdx < tLines.length; lIdx++) {
+        rows.push(
+          <Text key="act-th-h" color={th.violet}>
+            {headerBase}
+          </Text>,
+        );
+        const allThoughtLines = wrapText(activeThinking, thoughtWrapW);
+        const shownLines = allThoughtLines.slice(0, MAX_EXPANDED_THOUGHT_LINES);
+        for (let lIdx = 0; lIdx < shownLines.length; lIdx++) {
           rows.push(
             <Text key={`act-th-${lIdx}`}>
               <Text color={th.violet}>{"│ "}</Text>
               <Text italic color={th.subtext}>
-                {tLines[lIdx] || " "}
+                {shownLines[lIdx] || " "}
               </Text>
             </Text>,
           );
         }
+        if (allThoughtLines.length > shownLines.length) {
+          rows.push(
+            <Text key="act-th-ov" color={th.muted}>
+              {`│ … +${allThoughtLines.length - shownLines.length} more lines`}
+            </Text>,
+          );
+        }
+      } else {
+        const tailMaxW = Math.max(0, transcriptW - headerBase.length - 3);
+        const tail = thoughtTailPreview(activeThinking, tailMaxW);
+        rows.push(
+          <Text key="act-th-h">
+            <Text color={th.violet}>{headerBase}</Text>
+            {tail ? <Text italic color={th.muted}>{`  ${tail}`}</Text> : null}
+          </Text>,
+        );
       }
       if (activeText) rows.push(<Text key="act-th-sp"> </Text>);
     }

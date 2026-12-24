@@ -5,6 +5,7 @@ import type { GraphicsMode } from "../views/kittyGraphics.js";
 import type { IconStyle, ThemeId } from "../views/theme.js";
 
 export type SavedRoutePage = "home" | "agent" | "proxy" | "eval";
+export type TranscriptViewMode = "compact" | "expanded";
 
 export interface ModelSamplingPrefs {
   autoCompact: boolean;
@@ -30,6 +31,7 @@ export interface SavedUIState {
   theme: ThemeId;
   iconStyle: IconStyle;
   graphicsMode?: GraphicsMode;
+  transcriptMode?: TranscriptViewMode;
   sampling?: ModelSamplingPrefs;
   lastRoute: SavedRoutePage;
   lastSessionId?: string;
@@ -104,6 +106,8 @@ export function loadUIState(filePath = defaultUIStatePath()): SavedUIState | nul
     const iconStyle: IconStyle = parsed.iconStyle === "nerd" ? "nerd" : "plain";
     const graphicsMode: GraphicsMode =
       parsed.graphicsMode === "on" || parsed.graphicsMode === "off" ? parsed.graphicsMode : "auto";
+    const transcriptMode: TranscriptViewMode =
+      parsed.transcriptMode === "expanded" ? "expanded" : "compact";
     const sampling = parsed.sampling ? sanitizeSamplingPrefs(parsed.sampling) : undefined;
     const validRoutes = new Set<SavedRoutePage>(["home", "agent", "proxy", "eval"]);
     const lastRoute: SavedRoutePage =
@@ -117,6 +121,7 @@ export function loadUIState(filePath = defaultUIStatePath()): SavedUIState | nul
       theme,
       iconStyle,
       graphicsMode,
+      transcriptMode,
       ...(sampling ? { sampling } : {}),
       lastRoute,
       lastSessionId,
@@ -136,6 +141,7 @@ export function saveUIState(state: SavedUIState, filePath = defaultUIStatePath()
     theme: state.theme,
     iconStyle: state.iconStyle,
     ...(state.graphicsMode ? { graphicsMode: state.graphicsMode } : {}),
+    ...(state.transcriptMode ? { transcriptMode: state.transcriptMode } : {}),
     ...(cleanSampling ? { sampling: cleanSampling } : {}),
     lastRoute: state.lastRoute,
     ...(state.lastSessionId ? { lastSessionId: state.lastSessionId } : {}),
