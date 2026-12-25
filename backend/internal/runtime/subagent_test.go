@@ -324,3 +324,135 @@ func TestRunSubagentIsolationAndBudgetEnforcement(t *testing.T) {
 		t.Fatalf("BuildDelegateSubagentTool: tool=%v err=%v", delTool, err)
 	}
 }
+
+func TestNarrowScopeNestedLockedOverlayAndPolicyProfileMonotonicity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	parentWS := t.TempDir()
+	lockedDir := filepath.Join(parentWS, "locked")
+	if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+		t.Fatalf("mkdir lockedDir: %v", err)
+	}
+	lockedSub := filepath.Join(lockedDir, "deep")
+	if err := os.MkdirAll(lockedSub, 0o755); err != nil {
+		t.Fatalf("mkdir lockedSub: %v", err)
+	}
+
+	extraRW := t.TempDir()
+	extraLocked := filepath.Join(extraRW, "secret")
+	if err := os.MkdirAll(extraLocked, 0o755); err != nil {
+		t.Fatalf("mkdir extraLocked: %v", err)
+	}
+
+	parent := runtime.AgentScope{
+		WorkspaceRoot: parentWS,
+		ContextDirs: []tools.ContextDir{
+			{Path: lockedDir, ReadOnly: true},
+			{Path: extraRW, ReadOnly: false},
+			{Path: extraLocked, ReadOnly: true},
+		},
+		AllowedTiers: map[policy.Tier]bool{
+			policy.TierReadOnly:       true,
+			policy.TierWorkspaceWrite: true,
+		},
+		PolicyProfile: "default-strict",
+	}
+
+	// Setting child WorkspaceRoot inside locked RO overlay (or subdir) MUST fail closed.
+	for _, target := range []string{lockedDir, lockedSub} {
+		if _, err := runtime.NarrowScope(parent, runtime.SubagentRequest{WorkspaceRoot: target}, 0, 0); !errors.Is(err, runtime.ErrWorkspaceEscape) {
+			t.Fatalf("expected ErrWorkspaceEscape when child workspace=%q inside RO overlay, got %v", target, err)
+		}
+	}
+
+	// Keeping child WorkspaceRoot=parentWS with empty ContextDirs MUST preserve lockedDir as ReadOnly.
+	// Passing writable extraRW without mentioning extraLocked MUST propagate extraLocked as ReadOnly.
+	narrowed, err := runtime.NarrowScope(parent, runtime.SubagentRequest{
+		WorkspaceRoot: parentWS,
+		ContextDirs:   []tools.ContextDir{{Path: extraRW, ReadOnly: false}},
+		AllowedTiers:  []policy.Tier{policy.TierReadOnly, policy.TierWorkspaceWrite},
+	}, 0, 0)
+	if err != nil {
+		t.Fatalf("NarrowScope valid: %v", err)
+	}
+	resolvedLocked, _ := filepath.EvalSymlinks(lockedDir)
+	resolvedExtraLocked, _ := filepath.EvalSymlinks(extraLocked)
+	var sawLockedRO, sawExtraLockedRO bool
+	for _, d := range narrowed.ContextDirs {
+		if d.Path == resolvedLocked && d.ReadOnly {
+			sawLockedRO = true
+		}
+		if d.Path == resolvedExtraLocked && d.ReadOnly {
+			sawExtraLockedRO = true
+		}
+	}
+	if !sawLockedRO || !sawExtraLockedRO {
+		t.Fatalf("expected locked overlays propagated as ReadOnly, got %+v (want %q and %q)", narrowed.ContextDirs, resolvedLocked, resolvedExtraLocked)
+	}
+
+	// PolicyProfile widening rejected and unknown rejected in NarrowScope.
+	if _, err := runtime.NarrowScope(parent, runtime.SubagentRequest{PolicyProfile: "auto-edit"}, 0, 0); !errors.Is(err, runtime.ErrPolicyEscalation) {
+		t.Fatalf("expected ErrPolicyEscalation default-strict->auto-edit, got %v", err)
+	}
+	if _, err := runtime.NarrowScope(parent, runtime.SubagentRequest{PolicyProfile: "yolo"}, 0, 0); !errors.Is(err, runtime.ErrPolicyEscalation) {
+		t.Fatalf("expected ErrPolicyEscalation for unknown profile, got %v", err)
+	}
+	roChild, err := runtime.NarrowScope(parent, runtime.SubagentRequest{PolicyProfile: "plan-readonly"}, 0, 0)
+	if err != nil || roChild.PolicyProfile != "plan-readonly" {
+		t.Fatalf("expected narrowing default-strict->plan-readonly to succeed, got prof=%q err=%v", roChild.PolicyProfile, err)
+	}
+
+	// RunSubagent enforces parent session's stored PolicyProfile even when parentScope.PolicyProfile is empty.
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "pol_esc.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.CreateSession(ctx, store.CreateSessionParams{
+		SessionID:     "ses_ro_parent",
+		AgentName:     "aid",
+		WorkspaceRoot: parentWS,
+		PolicyProfile: "plan-readonly",
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM {
+			return &fixedTextModel{name: "ok", replyFn: func(*model.LLMRequest) string { return "inherited" }}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	emptyProfScope := runtime.AgentScope{
+		WorkspaceRoot: parentWS,
+		AllowedTiers:  map[policy.Tier]bool{policy.TierReadOnly: true, policy.TierWorkspaceWrite: true},
+	}
+	if _, err := mgr.RunSubagent(ctx, "ses_ro_parent", emptyProfScope, runtime.SubagentRequest{
+		Name:          "widen",
+		Prompt:        "try auto-edit",
+		PolicyProfile: "auto-edit",
+	}); !errors.Is(err, runtime.ErrPolicyEscalation) {
+		t.Fatalf("expected ErrPolicyEscalation when parent session is plan-readonly and child requests auto-edit, got %v", err)
+	}
+	if _, err := mgr.RunSubagent(ctx, "ses_ro_parent", emptyProfScope, runtime.SubagentRequest{
+		Name:          "widen-default",
+		Prompt:        "try default-strict",
+		PolicyProfile: "default-strict",
+	}); !errors.Is(err, runtime.ErrPolicyEscalation) {
+		t.Fatalf("expected ErrPolicyEscalation when parent session is plan-readonly and child requests default-strict, got %v", err)
+	}
+	okRec, err := mgr.RunSubagent(ctx, "ses_ro_parent", emptyProfScope, runtime.SubagentRequest{
+		Name:   "inherit",
+		Prompt: "inherit profile",
+	})
+	if err != nil || okRec.PolicyProfile != "plan-readonly" {
+		t.Fatalf("expected child to inherit plan-readonly from parent session, got prof=%q err=%v", okRec.PolicyProfile, err)
+	}
+}

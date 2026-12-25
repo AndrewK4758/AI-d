@@ -33,6 +33,7 @@ var (
 	ErrNetworkEscalation  = errors.New("subagent requested network access not granted to parent")
 	ErrBudgetEscalation   = errors.New("subagent requested budget exceeds remaining parent budget")
 	ErrBudgetExhausted    = errors.New("budget exhausted")
+	ErrPolicyEscalation   = errors.New("subagent policy profile is more permissive than parent")
 )
 
 // BudgetTrackerSnapshot summarizes a BudgetTracker's current state.
@@ -228,6 +229,7 @@ type AgentScope struct {
 	ContextDirs   []tools.ContextDir
 	AllowedTiers  map[policy.Tier]bool
 	AllowNetwork  bool
+	PolicyProfile string
 	MaxBudgetUSD  float64
 	MaxTokens     int64
 	Depth         int
@@ -289,9 +291,24 @@ func isWithinDir(root, target string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func policyProfileRank(raw string) (string, int, error) {
+	p := strings.TrimSpace(strings.ToLower(raw))
+	switch p {
+	case "plan-readonly":
+		return p, 1, nil
+	case "default-strict":
+		return p, 2, nil
+	case "auto-edit":
+		return p, 3, nil
+	default:
+		return "", 0, fmt.Errorf("%w: unknown policy profile %q", ErrPolicyEscalation, raw)
+	}
+}
+
 // NarrowScope derives a strictly monotonic child AgentScope from parent and req.
-// It fails closed on depth overflow, symlink/path escape, context-dir ro->rw widening,
-// capability-tier escalation, network escalation, and budget amplification.
+// It fails closed on depth overflow, symlink/path escape, context-dir ro->rw widening
+// (including nested read-only overlays inside parent.WorkspaceRoot), policy profile
+// widening, capability-tier escalation, network escalation, and budget amplification.
 func NarrowScope(parent AgentScope, req SubagentRequest, parentSpentUSD float64, parentSpentTokens int64) (AgentScope, error) {
 	maxDepth := parent.MaxDepth
 	if maxDepth <= 0 {
@@ -300,6 +317,26 @@ func NarrowScope(parent AgentScope, req SubagentRequest, parentSpentUSD float64,
 	childDepth := parent.Depth + 1
 	if childDepth > maxDepth {
 		return AgentScope{}, fmt.Errorf("%w: depth %d > max %d", ErrMaxDelegationDepth, childDepth, maxDepth)
+	}
+
+	parentProfileRaw := parent.PolicyProfile
+	if strings.TrimSpace(parentProfileRaw) == "" {
+		parentProfileRaw = "default-strict"
+	}
+	parentProfile, parentRank, err := policyProfileRank(parentProfileRaw)
+	if err != nil {
+		return AgentScope{}, err
+	}
+	childProfile := parentProfile
+	if strings.TrimSpace(req.PolicyProfile) != "" {
+		var childRank int
+		childProfile, childRank, err = policyProfileRank(req.PolicyProfile)
+		if err != nil {
+			return AgentScope{}, err
+		}
+		if childRank > parentRank {
+			return AgentScope{}, fmt.Errorf("%w: requested %q > parent %q", ErrPolicyEscalation, childProfile, parentProfile)
+		}
 	}
 
 	parentWS, err := strictCanonicalDir(parent.WorkspaceRoot)
@@ -323,37 +360,89 @@ func NarrowScope(parent AgentScope, req SubagentRequest, parentSpentUSD float64,
 		readOnly bool
 	}
 	parentRoots := make([]allowedRoot, 0, 1+len(parent.ContextDirs))
-	parentRoots = append(parentRoots, allowedRoot{path: parentWS, readOnly: false})
+	parentRootIdx := make(map[string]int, 1+len(parent.ContextDirs))
+	addParentRoot := func(p string, ro bool) {
+		if idx, exists := parentRootIdx[p]; exists {
+			if ro {
+				parentRoots[idx].readOnly = true
+			}
+			return
+		}
+		parentRootIdx[p] = len(parentRoots)
+		parentRoots = append(parentRoots, allowedRoot{path: p, readOnly: ro})
+	}
+	addParentRoot(parentWS, false)
 	for _, d := range parent.ContextDirs {
 		canon, derr := strictCanonicalDir(d.Path)
 		if derr != nil {
 			return AgentScope{}, derr
 		}
-		parentRoots = append(parentRoots, allowedRoot{path: canon, readOnly: d.ReadOnly})
+		addParentRoot(canon, d.ReadOnly)
 	}
-	childDirs := make([]tools.ContextDir, 0, len(req.ContextDirs))
-	for _, d := range req.ContextDirs {
-		canon, derr := strictCanonicalDir(d.Path)
-		if derr != nil {
-			return AgentScope{}, derr
-		}
+	mostSpecificParent := func(target string) *allowedRoot {
 		var best *allowedRoot
 		for i := range parentRoots {
 			r := &parentRoots[i]
-			if !isWithinDir(r.path, canon) {
+			if !isWithinDir(r.path, target) {
 				continue
 			}
 			if best == nil || len(r.path) > len(best.path) {
 				best = r
 			}
 		}
+		return best
+	}
+	if bestWS := mostSpecificParent(childWS); bestWS == nil || bestWS.readOnly {
+		return AgentScope{}, fmt.Errorf("%w: child workspace %q falls inside read-only parent context directory", ErrWorkspaceEscape, childWS)
+	}
+
+	childDirs := make([]tools.ContextDir, 0, len(req.ContextDirs))
+	childDirIdx := make(map[string]int, len(req.ContextDirs))
+	for _, d := range req.ContextDirs {
+		canon, derr := strictCanonicalDir(d.Path)
+		if derr != nil {
+			return AgentScope{}, derr
+		}
+		best := mostSpecificParent(canon)
 		if best == nil {
 			return AgentScope{}, fmt.Errorf("%w: context dir %q outside parent scope", ErrWorkspaceEscape, canon)
 		}
 		if best.readOnly && !d.ReadOnly {
 			return AgentScope{}, fmt.Errorf("%w: context dir %q cannot widen read-only parent grant to read-write", ErrWorkspaceEscape, canon)
 		}
+		if idx, exists := childDirIdx[canon]; exists {
+			if d.ReadOnly {
+				childDirs[idx].ReadOnly = true
+			}
+			continue
+		}
+		childDirIdx[canon] = len(childDirs)
 		childDirs = append(childDirs, tools.ContextDir{Path: canon, ReadOnly: d.ReadOnly})
+	}
+	// Propagate any parent read-only overlay nested inside childWS or a writable child context dir
+	// so delegation can never strip a locked subtree back to read-write.
+	for _, r := range parentRoots {
+		if !r.readOnly {
+			continue
+		}
+		needsLock := isWithinDir(childWS, r.path) && r.path != childWS
+		if !needsLock {
+			for _, cd := range childDirs {
+				if !cd.ReadOnly && isWithinDir(cd.Path, r.path) && r.path != cd.Path {
+					needsLock = true
+					break
+				}
+			}
+		}
+		if !needsLock {
+			continue
+		}
+		if idx, exists := childDirIdx[r.path]; exists {
+			childDirs[idx].ReadOnly = true
+		} else {
+			childDirIdx[r.path] = len(childDirs)
+			childDirs = append(childDirs, tools.ContextDir{Path: r.path, ReadOnly: true})
+		}
 	}
 
 	requestedTiers := req.AllowedTiers
@@ -437,6 +526,7 @@ func NarrowScope(parent AgentScope, req SubagentRequest, parentSpentUSD float64,
 		ContextDirs:   childDirs,
 		AllowedTiers:  childTiers,
 		AllowNetwork:  childAllowNet,
+		PolicyProfile: childProfile,
 		MaxBudgetUSD:  childMaxUSD,
 		MaxTokens:     childMaxTok,
 		Depth:         childDepth,
@@ -486,7 +576,33 @@ func (m *Manager) RunSubagent(ctx context.Context, parentSessionID string, paren
 	if strings.TrimSpace(req.Prompt) == "" {
 		return RunRecord{}, errors.New("subagent prompt is required")
 	}
-	childScope, err := NarrowScope(parentScope, req, 0, 0)
+	effectiveParent := parentScope
+	if strings.TrimSpace(parentSessionID) != "" {
+		parentSes, serr := m.store.GetSession(ctx, strings.TrimSpace(parentSessionID))
+		if serr != nil && !errors.Is(serr, store.ErrNotFound) {
+			return RunRecord{}, serr
+		}
+		if serr == nil && strings.TrimSpace(parentSes.PolicyProfile) != "" {
+			storedProf, storedRank, perr := policyProfileRank(parentSes.PolicyProfile)
+			if perr != nil {
+				return RunRecord{}, perr
+			}
+			if strings.TrimSpace(effectiveParent.PolicyProfile) == "" {
+				effectiveParent.PolicyProfile = storedProf
+			} else {
+				scopeProf, scopeRank, sperr := policyProfileRank(effectiveParent.PolicyProfile)
+				if sperr != nil {
+					return RunRecord{}, sperr
+				}
+				if storedRank < scopeRank {
+					effectiveParent.PolicyProfile = storedProf
+				} else {
+					effectiveParent.PolicyProfile = scopeProf
+				}
+			}
+		}
+	}
+	childScope, err := NarrowScope(effectiveParent, req, 0, 0)
 	if err != nil {
 		return RunRecord{}, err
 	}
@@ -505,7 +621,7 @@ func (m *Manager) RunSubagent(ctx context.Context, parentSessionID string, paren
 			modelAlias = "aid/local-gpu/auto"
 		}
 	}
-	policyProfile := strings.TrimSpace(req.PolicyProfile)
+	policyProfile := childScope.PolicyProfile
 	if policyProfile == "" {
 		policyProfile = "default-strict"
 	}
