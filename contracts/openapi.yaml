@@ -2332,7 +2332,12 @@ components:
         mode:
           type: string
           enum: ["strict", "policy-only"]
+        driver:
+          type: string
+          enum: ["bwrap", "docker"]
         bwrap_path:
+          type: string
+        docker_image:
           type: string
         allow_network:
           type: boolean

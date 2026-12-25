@@ -32,8 +32,11 @@ type ContextDir struct {
 }
 
 type SandboxConfig struct {
-	Mode         string       `yaml:"mode"` // strict | policy-only
+	Mode         string       `yaml:"mode"`                  // strict | policy-only
+	Driver       string       `yaml:"driver,omitempty"`      // "" | bwrap | docker
 	BwrapPath    string       `yaml:"bwrap_path"`
+	DockerPath   string       `yaml:"docker_path,omitempty"`
+	DockerImage  string       `yaml:"docker_image,omitempty"`
 	AllowNetwork bool         `yaml:"allow_network"`
 	ExtraDirs    []ContextDir `yaml:"extra_dirs,omitempty"`
 }
@@ -420,6 +423,19 @@ func Validate(cfg Config) error {
 	}
 	if cfg.Sandbox.Mode != "strict" && cfg.Sandbox.Mode != "policy-only" {
 		return fmt.Errorf("invalid sandbox.mode %q (expected strict or policy-only)", cfg.Sandbox.Mode)
+	}
+	if cfg.Sandbox.Driver != "" && cfg.Sandbox.Driver != "bwrap" && cfg.Sandbox.Driver != "docker" {
+		return fmt.Errorf("invalid sandbox.driver %q (expected bwrap or docker)", cfg.Sandbox.Driver)
+	}
+	if img := cfg.Sandbox.DockerImage; img != "" {
+		if strings.HasPrefix(img, "-") || strings.IndexFunc(img, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return fmt.Errorf("invalid sandbox.docker_image %q (cannot start with '-' or contain whitespace/control chars)", img)
+		}
+	}
+	if dp := cfg.Sandbox.DockerPath; dp != "" {
+		if strings.IndexFunc(dp, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return fmt.Errorf("invalid sandbox.docker_path %q (cannot contain whitespace/control chars)", dp)
+		}
 	}
 	seenExtraDirs := make(map[string]bool, len(cfg.Sandbox.ExtraDirs))
 	for i, d := range cfg.Sandbox.ExtraDirs {

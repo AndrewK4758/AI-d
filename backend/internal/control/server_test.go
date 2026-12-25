@@ -771,6 +771,32 @@ func TestControlServerWorkspaceAndContextDirs(t *testing.T) {
 	if cfg2.Sandbox.ExtraDirs == nil || len(*cfg2.Sandbox.ExtraDirs) != 1 || !cfg2.Sandbox.AllowNetwork {
 		t.Fatalf("expected extra_dirs preserved when omitted, got %+v", cfg2.Sandbox)
 	}
+
+	// 4. PUT /v1/config accepts optional driver + docker_image and preserves them when omitted.
+	putDrv, _ := http.NewRequest(http.MethodPut, "http://unix/v1/config", strings.NewReader(`{"sandbox":{"mode":"policy-only","bwrap_path":"/usr/bin/bwrap","allow_network":false,"driver":"docker","docker_image":"alpine:3.21"}}`))
+	putDrv.Header.Set("Content-Type", "application/json")
+	drvResp, err := client.Do(putDrv)
+	if err != nil || drvResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /v1/config docker driver: resp=%v err=%v", drvResp, err)
+	}
+	var cfg3 controlapi.ConfigResponse
+	_ = json.NewDecoder(drvResp.Body).Decode(&cfg3)
+	_ = drvResp.Body.Close()
+	if cfg3.Sandbox.Driver == nil || *cfg3.Sandbox.Driver != "docker" || cfg3.Sandbox.DockerImage == nil || *cfg3.Sandbox.DockerImage != "alpine:3.21" {
+		t.Fatalf("expected driver=docker and docker_image=alpine:3.21, got %+v", cfg3.Sandbox)
+	}
+	putOmitDrv, _ := http.NewRequest(http.MethodPut, "http://unix/v1/config", strings.NewReader(`{"sandbox":{"mode":"policy-only","bwrap_path":"/usr/bin/bwrap","allow_network":false}}`))
+	putOmitDrv.Header.Set("Content-Type", "application/json")
+	omitDrvResp, err := client.Do(putOmitDrv)
+	if err != nil || omitDrvResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /v1/config omit driver: resp=%v err=%v", omitDrvResp, err)
+	}
+	var cfg4 controlapi.ConfigResponse
+	_ = json.NewDecoder(omitDrvResp.Body).Decode(&cfg4)
+	_ = omitDrvResp.Body.Close()
+	if cfg4.Sandbox.Driver == nil || *cfg4.Sandbox.Driver != "docker" || cfg4.Sandbox.DockerImage == nil || *cfg4.Sandbox.DockerImage != "alpine:3.21" {
+		t.Fatalf("expected driver and docker_image preserved when omitted, got %+v", cfg4.Sandbox)
+	}
 }
 
 func TestControlTCPBearerAuthAndUDSUnaffected(t *testing.T) {

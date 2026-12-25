@@ -190,6 +190,25 @@ type Manager struct {
 	sessionsQ map[string]*sessionQueue
 }
 
+func initSandboxDriver(sc config.SandboxConfig) (sandbox.Driver, error) {
+	if sc.Mode == "policy-only" {
+		return sandbox.NewPolicyOnlyDriver(false)
+	}
+	switch strings.TrimSpace(strings.ToLower(sc.Driver)) {
+	case "", "bwrap":
+		return sandbox.NewBwrapDriver(sc.BwrapPath, true, sc.AllowNetwork)
+	case "docker":
+		return sandbox.NewDockerDriver(sandbox.DockerOptions{
+			DockerPath:   sc.DockerPath,
+			Image:        sc.DockerImage,
+			Strict:       true,
+			AllowNetwork: sc.AllowNetwork,
+		})
+	default:
+		return nil, fmt.Errorf("invalid sandbox driver %q (expected bwrap or docker)", sc.Driver)
+	}
+}
+
 func NewManager(opts ManagerOptions) (*Manager, error) {
 	if opts.Store == nil {
 		return nil, errors.New("runtime.Manager requires Store")
@@ -206,13 +225,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		}
 	}
 
-	var drv sandbox.Driver
-	var err error
-	if opts.Config.Sandbox.Mode == "policy-only" {
-		drv, err = sandbox.NewPolicyOnlyDriver(false)
-	} else {
-		drv, err = sandbox.NewBwrapDriver(opts.Config.Sandbox.BwrapPath, true, opts.Config.Sandbox.AllowNetwork)
-	}
+	drv, err := initSandboxDriver(opts.Config.Sandbox)
 	if err != nil {
 		return nil, fmt.Errorf("init sandbox driver: %w", err)
 	}
@@ -302,14 +315,13 @@ func (m *Manager) UpdateConfig(cfg config.Config) error {
 
 	var nextDrv sandbox.Driver
 	if cfg.Sandbox.Mode != prevSandbox.Mode ||
+		cfg.Sandbox.Driver != prevSandbox.Driver ||
 		cfg.Sandbox.AllowNetwork != prevSandbox.AllowNetwork ||
-		cfg.Sandbox.BwrapPath != prevSandbox.BwrapPath {
+		cfg.Sandbox.BwrapPath != prevSandbox.BwrapPath ||
+		cfg.Sandbox.DockerPath != prevSandbox.DockerPath ||
+		cfg.Sandbox.DockerImage != prevSandbox.DockerImage {
 		var err error
-		if cfg.Sandbox.Mode == "policy-only" {
-			nextDrv, err = sandbox.NewPolicyOnlyDriver(false)
-		} else {
-			nextDrv, err = sandbox.NewBwrapDriver(cfg.Sandbox.BwrapPath, true, cfg.Sandbox.AllowNetwork)
-		}
+		nextDrv, err = initSandboxDriver(cfg.Sandbox)
 		if err != nil {
 			return fmt.Errorf("reinit sandbox driver: %w", err)
 		}

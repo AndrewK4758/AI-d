@@ -1099,7 +1099,10 @@ export interface components {
         SandboxSettings: {
             /** @enum {string} */
             mode: "strict" | "policy-only";
+            /** @enum {string} */
+            driver?: "bwrap" | "docker";
             bwrap_path: string;
+            docker_image?: string;
             allow_network: boolean;
             extra_dirs?: components["schemas"]["ContextDir"][];
         };

@@ -1900,6 +1900,16 @@ func (s *Server) configResponseLocked() controlapi.ConfigResponse {
 	if onExceed == "" {
 		onExceed = "deny_cloud_allow_local"
 	}
+	var sandboxDriver *controlapi.SandboxSettingsDriver
+	if d := strings.TrimSpace(cfg.Sandbox.Driver); d != "" {
+		v := controlapi.SandboxSettingsDriver(d)
+		sandboxDriver = &v
+	}
+	var dockerImage *string
+	if img := strings.TrimSpace(cfg.Sandbox.DockerImage); img != "" {
+		v := img
+		dockerImage = &v
+	}
 	return controlapi.ConfigResponse{
 		ConfigPath:  s.cfg.ConfigPath,
 		Writable:    strings.TrimSpace(s.cfg.ConfigPath) != "",
@@ -1913,7 +1923,9 @@ func (s *Server) configResponseLocked() controlapi.ConfigResponse {
 		},
 		Sandbox: controlapi.SandboxSettings{
 			Mode:         controlapi.SandboxSettingsMode(cfg.Sandbox.Mode),
+			Driver:       sandboxDriver,
 			BwrapPath:    cfg.Sandbox.BwrapPath,
+			DockerImage:  dockerImage,
 			AllowNetwork: cfg.Sandbox.AllowNetwork,
 			ExtraDirs:    configContextDirsToAPI(cfg.Sandbox.ExtraDirs),
 		},
@@ -1986,7 +1998,13 @@ func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Sandbox != nil {
 		next.Sandbox.Mode = string(req.Sandbox.Mode)
+		if req.Sandbox.Driver != nil {
+			next.Sandbox.Driver = strings.TrimSpace(string(*req.Sandbox.Driver))
+		}
 		next.Sandbox.BwrapPath = strings.TrimSpace(req.Sandbox.BwrapPath)
+		if req.Sandbox.DockerImage != nil {
+			next.Sandbox.DockerImage = strings.TrimSpace(*req.Sandbox.DockerImage)
+		}
 		next.Sandbox.AllowNetwork = req.Sandbox.AllowNetwork
 		if req.Sandbox.ExtraDirs != nil {
 			extraDirs, err := apiContextDirsToConfig(req.Sandbox.ExtraDirs)
