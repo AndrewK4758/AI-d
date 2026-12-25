@@ -8,6 +8,7 @@ go_library(
         "openai_chat.go",
         "openai_responses.go",
         "passthrough.go",
+        "retry.go",
     ],
     importpath = "github.com/ak/aid/backend/internal/gateway/dialect",
     visibility = ["//backend:__subpackages__"],
@@ -16,7 +17,10 @@ go_library(
 
 go_test(
     name = "dialect_test",
-    srcs = ["dialect_test.go"],
+    srcs = [
+        "dialect_test.go",
+        "retry_test.go",
+    ],
     deps = [
         ":dialect",
         "//backend/internal/gateway/ir",

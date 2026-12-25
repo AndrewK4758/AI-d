@@ -13,9 +13,9 @@ import (
 const gemma4StrDelim = `<|"|>`
 
 func (f *FSM) resolveGemma4ToolBlock(rawDisplay, inner string) []ir.StreamEvent {
-	tc, applied, ok := parseGemma4ToolCall(inner, f.tools)
+	tc, applied, reason, ok := parseGemma4ToolCall(inner, f.tools)
 	if !ok {
-		return []ir.StreamEvent{f.emitText(rawDisplay)}
+		return f.handleMalformedToolBlock(rawDisplay, "gemma4_tool_call", reason)
 	}
 	f.addRepair("gemma4_tool_call")
 	for _, r := range applied {
@@ -31,10 +31,10 @@ func (f *FSM) resolveGemma4ToolBlock(rawDisplay, inner string) []ir.StreamEvent 
 	return []ir.StreamEvent{{Type: ir.EventToolCall, ToolCall: &tc}}
 }
 
-func parseGemma4ToolCall(raw string, declared map[string]toolSchemaInfo) (ir.ToolCall, []string, bool) {
+func parseGemma4ToolCall(raw string, declared map[string]toolSchemaInfo) (ir.ToolCall, []string, string, bool) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, "empty gemma4 tool call block", false
 	}
 	if strings.HasPrefix(cleaned, "{") {
 		return repairAndValidateTool(cleaned, declared)
@@ -42,16 +42,16 @@ func parseGemma4ToolCall(raw string, declared map[string]toolSchemaInfo) (ir.Too
 
 	rest, hasCall := strings.CutPrefix(cleaned, "call:")
 	if !hasCall {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, "missing call: prefix in gemma4 tool call", false
 	}
 	braceIdx := strings.IndexByte(rest, '{')
 	if braceIdx <= 0 {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, "missing arguments brace in gemma4 tool call", false
 	}
 	toolName := strings.TrimSpace(rest[:braceIdx])
 	schema, exists := declared[toolName]
 	if !exists {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, fmt.Sprintf("undeclared tool %q", toolName), false
 	}
 
 	var applied []string
@@ -70,10 +70,10 @@ func parseGemma4ToolCall(raw string, declared map[string]toolSchemaInfo) (ir.Too
 		if err := json.Unmarshal([]byte(fixed), &fallback); err != nil {
 			closed, didClose := closeTruncatedJSON(fixed)
 			if !didClose {
-				return ir.ToolCall{}, nil, false
+				return ir.ToolCall{}, nil, fmt.Sprintf("invalid gemma4 tool arguments: %v", err), false
 			}
 			if err2 := json.Unmarshal([]byte(closed), &fallback); err2 != nil {
-				return ir.ToolCall{}, nil, false
+				return ir.ToolCall{}, nil, fmt.Sprintf("invalid gemma4 tool arguments after repair: %v", err2), false
 			}
 			applied = append(applied, "missing_close_brace")
 		}
@@ -88,14 +88,14 @@ func parseGemma4ToolCall(raw string, declared map[string]toolSchemaInfo) (ir.Too
 	}
 	for _, reqKey := range schema.required {
 		if _, present := argsMap[reqKey]; !present {
-			return ir.ToolCall{}, nil, false
+			return ir.ToolCall{}, nil, fmt.Sprintf("tool %q missing required argument %q", toolName, reqKey), false
 		}
 	}
 	argsBytes, err := json.Marshal(argsMap)
 	if err != nil {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, fmt.Sprintf("marshal gemma4 tool arguments: %v", err), false
 	}
-	return ir.ToolCall{Name: toolName, Arguments: argsBytes}, applied, true
+	return ir.ToolCall{Name: toolName, Arguments: argsBytes}, applied, "", true
 }
 
 type gemma4Parser struct {

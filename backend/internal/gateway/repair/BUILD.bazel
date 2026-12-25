@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "fsm.go",
         "gemma4.go",
+        "validate.go",
     ],
     importpath = "github.com/ak/aid/backend/internal/gateway/repair",
     visibility = ["//backend:__subpackages__"],
@@ -13,7 +14,10 @@ go_library(
 
 go_test(
     name = "repair_test",
-    srcs = ["repair_test.go"],
+    srcs = [
+        "repair_test.go",
+        "validate_test.go",
+    ],
     deps = [
         ":repair",
         "//backend/internal/gateway/ir",
