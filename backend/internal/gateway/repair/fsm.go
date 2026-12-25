@@ -22,9 +22,10 @@ const (
 )
 
 type Options struct {
-	MaxRepairBufferBytes int
-	TagLookaheadBytes    int
-	DeclaredTools        []ir.ToolDef
+	MaxRepairBufferBytes        int
+	TagLookaheadBytes           int
+	DeclaredTools               []ir.ToolDef
+	CaptureMalformedOnZeroFlush bool
 }
 
 type ToolPreview struct {
@@ -36,13 +37,14 @@ type ToolPreview struct {
 // buffer caps (INV-3), extracting reasoning blocks and repairing malformed
 // local-model tool calls without delaying normal prose.
 type FSM struct {
-	maxBuf    int
-	lookahead int
-	tools     map[string]toolSchemaInfo
-	state     State
-	buf       []byte
-	closeTag  string
-	thinkTail []byte
+	maxBuf           int
+	lookahead        int
+	tools            map[string]toolSchemaInfo
+	captureMalformed bool
+	state            State
+	buf              []byte
+	closeTag         string
+	thinkTail        []byte
 
 	// Bare JSON brace tracking
 	braceDepth int
@@ -56,6 +58,7 @@ type FSM struct {
 	toolCounter      int
 	previews         []ToolPreview
 	overflowed       bool
+	malformedTool    *MalformedToolAttempt
 }
 
 type toolSchemaInfo struct {
@@ -76,17 +79,24 @@ func NewFSM(opts Options) *FSM {
 		tools[td.Name] = parseRequiredFields(td.SchemaJSON)
 	}
 	return &FSM{
-		maxBuf:    maxBuf,
-		lookahead: lookahead,
-		tools:     tools,
-		state:     StateText,
-		repairSet: make(map[string]bool),
+		maxBuf:           maxBuf,
+		lookahead:        lookahead,
+		tools:            tools,
+		captureMalformed: opts.CaptureMalformedOnZeroFlush,
+		state:            StateText,
+		repairSet:        make(map[string]bool),
 	}
 }
 
 func (f *FSM) State() State          { return f.state }
 func (f *FSM) FlushedUserBytes() int { return f.flushedUserBytes }
 func (f *FSM) Overflowed() bool      { return f.overflowed }
+func (f *FSM) MalformedTool() (MalformedToolAttempt, bool) {
+	if f.malformedTool == nil {
+		return MalformedToolAttempt{}, false
+	}
+	return *f.malformedTool, true
+}
 func (f *FSM) Previews() []ToolPreview {
 	out := make([]ToolPreview, len(f.previews))
 	copy(out, f.previews)
@@ -429,10 +439,27 @@ func (f *FSM) trackBraces(ch byte) {
 	}
 }
 
+func (f *FSM) handleMalformedToolBlock(rawDisplay, sourceKind, reason string) []ir.StreamEvent {
+	if f.captureMalformed {
+		if f.flushedUserBytes == 0 && !f.overflowed {
+			if f.malformedTool == nil {
+				f.malformedTool = &MalformedToolAttempt{
+					Raw:        truncateMalformedPreview(rawDisplay, 4096),
+					SourceKind: sourceKind,
+					Reason:     reason,
+				}
+			}
+			return nil
+		}
+		f.addRepair("malformed_tool_unretryable")
+	}
+	return []ir.StreamEvent{f.emitText(rawDisplay)}
+}
+
 func (f *FSM) resolveToolBlock(rawDisplay, inner, sourceKind string) []ir.StreamEvent {
-	tc, applied, ok := repairAndValidateTool(inner, f.tools)
+	tc, applied, reason, ok := repairAndValidateTool(inner, f.tools)
 	if !ok {
-		return []ir.StreamEvent{f.emitText(rawDisplay)}
+		return f.handleMalformedToolBlock(rawDisplay, sourceKind, reason)
 	}
 	f.addRepair(sourceKind)
 	for _, r := range applied {
@@ -448,11 +475,11 @@ func (f *FSM) resolveToolBlock(rawDisplay, inner, sourceKind string) []ir.Stream
 	return []ir.StreamEvent{{Type: ir.EventToolCall, ToolCall: &tc}}
 }
 
-func repairAndValidateTool(raw string, declared map[string]toolSchemaInfo) (ir.ToolCall, []string, bool) {
+func repairAndValidateTool(raw string, declared map[string]toolSchemaInfo) (ir.ToolCall, []string, string, bool) {
 	var applied []string
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, "empty tool call block", false
 	}
 
 	var parsed map[string]any
@@ -462,10 +489,10 @@ func repairAndValidateTool(raw string, declared map[string]toolSchemaInfo) (ir.T
 		if err2 := json.Unmarshal([]byte(fixed), &parsed); err2 != nil {
 			closed, didClose := closeTruncatedJSON(fixed)
 			if !didClose {
-				return ir.ToolCall{}, nil, false
+				return ir.ToolCall{}, nil, fmt.Sprintf("invalid tool call json: %v", err), false
 			}
 			if err3 := json.Unmarshal([]byte(closed), &parsed); err3 != nil {
-				return ir.ToolCall{}, nil, false
+				return ir.ToolCall{}, nil, fmt.Sprintf("invalid tool call json after repair: %v", err3), false
 			}
 			applied = append(applied, "missing_close_brace")
 		}
@@ -473,15 +500,15 @@ func repairAndValidateTool(raw string, declared map[string]toolSchemaInfo) (ir.T
 
 	nameRaw, ok := parsed["name"]
 	if !ok {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, "missing tool name", false
 	}
 	name, ok := nameRaw.(string)
 	if !ok || name == "" {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, "invalid tool name", false
 	}
 	schema, exists := declared[name]
 	if !exists {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, fmt.Sprintf("undeclared tool %q", name), false
 	}
 
 	argsVal, hasArgs := parsed["arguments"]
@@ -503,25 +530,25 @@ func repairAndValidateTool(raw string, declared map[string]toolSchemaInfo) (ir.T
 				applied = append(applied, lexApplied...)
 				applied = append(applied, "stringified_args")
 			} else {
-				return ir.ToolCall{}, nil, false
+				return ir.ToolCall{}, nil, fmt.Sprintf("tool %q invalid stringified arguments: %v", name, err), false
 			}
 		}
 	}
 
 	argsMap, ok := argsVal.(map[string]any)
 	if !ok {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, fmt.Sprintf("tool %q arguments must be a JSON object", name), false
 	}
 	for _, reqKey := range schema.required {
 		if _, present := argsMap[reqKey]; !present {
-			return ir.ToolCall{}, nil, false
+			return ir.ToolCall{}, nil, fmt.Sprintf("tool %q missing required argument %q", name, reqKey), false
 		}
 	}
 	argsBytes, err := json.Marshal(argsMap)
 	if err != nil {
-		return ir.ToolCall{}, nil, false
+		return ir.ToolCall{}, nil, fmt.Sprintf("marshal tool arguments: %v", err), false
 	}
-	return ir.ToolCall{Name: name, Arguments: argsBytes}, applied, true
+	return ir.ToolCall{Name: name, Arguments: argsBytes}, applied, "", true
 }
 
 // lexerFixJSON fixes single-quoted strings/keys, literal newlines/tabs inside
