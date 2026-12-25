@@ -20,6 +20,7 @@ import (
 	"github.com/ak/aid/backend/internal/control/controlapi"
 	"github.com/ak/aid/backend/internal/eval"
 	"github.com/ak/aid/backend/internal/gateway"
+	"github.com/ak/aid/backend/internal/gateway/guard"
 	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/runtime/policy"
 	"github.com/ak/aid/backend/internal/runtime/tools"
@@ -307,6 +308,218 @@ func (s *Server) ForkSession(w http.ResponseWriter, r *http.Request, sessionId s
 		"title":      rec.Title,
 	})
 	writeJSON(w, http.StatusCreated, sessionToAPI(rec))
+}
+
+func (s *Server) exportScanner() (*guard.Scanner, error) {
+	if s.cfg.Gateway != nil {
+		if sc := s.cfg.Gateway.Scanner(); sc != nil {
+			return sc, nil
+		}
+	}
+	return guard.NewScanner(guard.ModeRedact, nil)
+}
+
+func scrubText(sc *guard.Scanner, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	out, _, err := sc.ScrubBytes([]byte(raw))
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func scrubTextPtr(sc *guard.Scanner, p *string) (*string, error) {
+	if p == nil {
+		return nil, nil
+	}
+	cleaned, err := scrubText(sc, *p)
+	if err != nil {
+		return nil, err
+	}
+	return &cleaned, nil
+}
+
+func (s *Server) ExportSession(w http.ResponseWriter, r *http.Request, sessionId string) {
+	ctx := r.Context()
+	rec, err := s.cfg.Store.GetSession(ctx, sessionId)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+
+	sc, err := s.exportScanner()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "redaction_error", fmt.Sprintf("init export scanner: %v", err))
+		return
+	}
+
+	apiSession := s.enrichSessionAPI(ctx, rec)
+	if apiSession.Title, err = scrubText(sc, apiSession.Title); err != nil {
+		writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+		return
+	}
+	if apiSession.StateJson, err = scrubText(sc, apiSession.StateJson); err != nil {
+		writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+		return
+	}
+	if apiSession.LastPrompt, err = scrubTextPtr(sc, apiSession.LastPrompt); err != nil {
+		writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+		return
+	}
+
+	turnsOut := make([]controlapi.SessionTurn, 0)
+	if s.cfg.Runtime != nil {
+		turns, terr := s.cfg.Runtime.ListSessionTurns(ctx, sessionId)
+		if terr != nil {
+			writeError(w, http.StatusInternalServerError, "storage_error", terr.Error())
+			return
+		}
+		turnsOut = make([]controlapi.SessionTurn, 0, len(turns))
+		for _, t := range turns {
+			cleanText, err := scrubText(sc, t.Text)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+				return
+			}
+			var thinkPtr, namePtr, argsPtr, statusPtr *string
+			if t.Thinking != "" {
+				v, err := scrubText(sc, t.Thinking)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+					return
+				}
+				thinkPtr = &v
+			}
+			if t.ToolName != "" {
+				v := t.ToolName
+				namePtr = &v
+			}
+			if t.ToolArgs != "" {
+				v, err := scrubText(sc, t.ToolArgs)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+					return
+				}
+				argsPtr = &v
+			}
+			if t.ToolStatus != "" {
+				v := t.ToolStatus
+				statusPtr = &v
+			}
+			turnsOut = append(turnsOut, controlapi.SessionTurn{
+				Id:          t.ID,
+				Role:        controlapi.SessionTurnRole(t.Role),
+				Text:        cleanText,
+				Thinking:    thinkPtr,
+				ToolName:    namePtr,
+				ToolArgs:    argsPtr,
+				ToolStatus:  statusPtr,
+				CreatedAtNs: t.CreatedAtNS,
+			})
+		}
+	}
+
+	rawEvents, err := s.cfg.Store.ListADKEvents(ctx, sessionId)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	eventsOut := make([]controlapi.SessionExportEvent, 0, len(rawEvents))
+	for _, ev := range rawEvents {
+		cleanPayload, err := scrubText(sc, ev.PayloadJSON)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+			return
+		}
+		eventsOut = append(eventsOut, controlapi.SessionExportEvent{
+			EventId:      ev.EventID,
+			InvocationId: ev.InvocationID,
+			Author:       ev.Author,
+			Kind:         ev.Kind,
+			PayloadJson:  cleanPayload,
+			TokenCount:   ev.TokenCount,
+			IsCheckpoint: ev.IsCheckpoint,
+			CreatedAtNs:  ev.CreatedAtNS,
+		})
+	}
+
+	rawArtifacts, err := s.cfg.Store.ListArtifacts(ctx, sessionId)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	artifactsOut := make([]controlapi.SessionExportArtifact, 0, len(rawArtifacts))
+	for _, art := range rawArtifacts {
+		cleanSummary, err := scrubText(sc, art.SummaryText)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+			return
+		}
+		artifactsOut = append(artifactsOut, controlapi.SessionExportArtifact{
+			ArtifactId:  art.ArtifactID,
+			Sha256:      art.SHA256,
+			MimeType:    art.MimeType,
+			ByteSize:    art.ByteSize,
+			SummaryText: cleanSummary,
+			CreatedAtNs: art.CreatedAtNS,
+		})
+	}
+
+	rawApprovals, err := s.cfg.Store.ListApprovalsAudit(ctx, sessionId)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	approvalsOut := make([]controlapi.ApprovalAuditEntry, 0, len(rawApprovals))
+	for _, ap := range rawApprovals {
+		cleanArgs, err := scrubText(sc, ap.ArgsSummary)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+			return
+		}
+		var reasonPtr *string
+		if ap.Reason != "" {
+			v, err := scrubText(sc, ap.Reason)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+				return
+			}
+			reasonPtr = &v
+		}
+		var decidedPtr *int64
+		if ap.DecidedAtNS > 0 {
+			v := ap.DecidedAtNS
+			decidedPtr = &v
+		}
+		approvalsOut = append(approvalsOut, controlapi.ApprovalAuditEntry{
+			ApprovalId:     ap.ApprovalID,
+			SessionId:      ap.SessionID,
+			ToolName:       ap.ToolName,
+			CapabilityTier: ap.CapabilityTier,
+			ArgsSummary:    cleanArgs,
+			Decision:       ap.Decision,
+			DecidedBy:      ap.DecidedBy,
+			Reason:         reasonPtr,
+			CreatedAtNs:    ap.CreatedAtNS,
+			DecidedAtNs:    decidedPtr,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, controlapi.SessionExportResponse{
+		SchemaVersion: 1,
+		ExportedAtNs:  time.Now().UnixNano(),
+		Session:       apiSession,
+		Turns:         turnsOut,
+		Events:        eventsOut,
+		Artifacts:     artifactsOut,
+		Approvals:     approvalsOut,
+	})
 }
 
 func (s *Server) DeleteSession(w http.ResponseWriter, r *http.Request, sessionId string) {

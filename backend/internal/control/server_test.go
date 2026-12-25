@@ -25,6 +25,7 @@ import (
 	"github.com/ak/aid/backend/internal/control"
 	"github.com/ak/aid/backend/internal/control/controlapi"
 	"github.com/ak/aid/backend/internal/runtime"
+	"github.com/ak/aid/backend/internal/store"
 	"github.com/ak/aid/backend/internal/store/sqlite"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -1255,5 +1256,121 @@ func TestEventsWebSocketReplayFilterControlAndSecurity(t *testing.T) {
 				t.Fatalf("got (op=%d, payload=%v), want close %d", op, p, tc.wantCode)
 			}
 		})
+	}
+}
+
+func TestExportSessionScrubsSecretsAndOmitsStoragePath(t *testing.T) {
+	dir := shortTempDir(t)
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	canary := "sk-proj-TestCanarySecretValue1234567890abcd"
+	ses, err := db.CreateSession(ctx, store.CreateSessionParams{
+		Title:         "Export with " + canary,
+		AgentName:     "coder",
+		WorkspaceRoot: dir,
+		PolicyProfile: "default-strict",
+		StateJSON:     `{"api_key":"` + canary + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := db.AppendADKEvent(ctx, store.ADKEventRecord{
+		SessionID:    ses.SessionID,
+		InvocationID: "inv_1",
+		Author:       "user",
+		Kind:         "message",
+		PayloadJSON:  `{"text":"token=` + canary + `"}`,
+		TokenCount:   12,
+		CreatedAtNS:  time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("AppendADKEvent: %v", err)
+	}
+	if err := db.RecordArtifact(ctx, store.ArtifactRecord{
+		ArtifactID:  "art_1",
+		SessionID:   ses.SessionID,
+		SHA256:      "deadbeef",
+		MimeType:    "text/plain",
+		ByteSize:    42,
+		StoragePath: "/secret/host/path/art_1.bin",
+		SummaryText: "summary contains " + canary,
+		CreatedAtNS: time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("RecordArtifact: %v", err)
+	}
+	if err := db.InsertApprovalAudit(ctx, store.ApprovalAuditRecord{
+		ApprovalID:     "apr_1",
+		SessionID:      ses.SessionID,
+		ToolName:       "shell_exec",
+		CapabilityTier: "exec_shell",
+		ArgsSummary:    "curl -H 'Authorization: Bearer " + canary + "'",
+		Decision:       "deny",
+		DecidedBy:      "tui",
+		Reason:         "leaked " + canary,
+		CreatedAtNS:    time.Now().UnixNano(),
+		DecidedAtNS:    time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("InsertApprovalAudit: %v", err)
+	}
+
+	// Gateway == nil exercises the fail-closed default ModeRedact scanner fallback.
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:   "127.0.0.1:4000",
+		ControlSocket: filepath.Join(dir, "daemon.sock"),
+		Store:         db,
+		Broker:        control.NewEventBroker(16),
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unknown session -> 404 session_not_found.
+	nfResp, err := http.Get(ts.URL + "/v1/sessions/does-not-exist/export")
+	if err != nil {
+		t.Fatalf("GET missing export: %v", err)
+	}
+	var nfBody controlapi.ErrorResponse
+	_ = json.NewDecoder(nfResp.Body).Decode(&nfBody)
+	_ = nfResp.Body.Close()
+	if nfResp.StatusCode != http.StatusNotFound || nfBody.Error != "session_not_found" {
+		t.Fatalf("missing export got status=%d err=%q, want 404 session_not_found", nfResp.StatusCode, nfBody.Error)
+	}
+
+	// 2. Existing session -> 200, schema_version=1, canary scrubbed across all fields, no storage_path.
+	resp, err := http.Get(ts.URL + "/v1/sessions/" + ses.SessionID + "/export")
+	if err != nil {
+		t.Fatalf("GET export: %v", err)
+	}
+	rawBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET export status=%d body=%s", resp.StatusCode, string(rawBytes))
+	}
+	rawText := string(rawBytes)
+	if strings.Contains(rawText, canary) {
+		t.Fatalf("export leaked canary secret:\n%s", rawText)
+	}
+	if strings.Contains(rawText, "storage_path") || strings.Contains(rawText, "/secret/host/path/art_1.bin") {
+		t.Fatalf("export leaked host storage_path:\n%s", rawText)
+	}
+	if !strings.Contains(rawText, "[REDACTED:") {
+		t.Fatalf("expected [REDACTED:...] markers in scrubbed export:\n%s", rawText)
+	}
+
+	var exp controlapi.SessionExportResponse
+	if err := json.Unmarshal(rawBytes, &exp); err != nil {
+		t.Fatalf("unmarshal SessionExportResponse: %v", err)
+	}
+	if exp.SchemaVersion != 1 || exp.ExportedAtNs <= 0 {
+		t.Fatalf("unexpected metadata: schema=%d exported_at=%d", exp.SchemaVersion, exp.ExportedAtNs)
+	}
+	if exp.Session.SessionId != ses.SessionID || len(exp.Events) != 1 || len(exp.Artifacts) != 1 || len(exp.Approvals) != 1 {
+		t.Fatalf("unexpected bundle counts: events=%d artifacts=%d approvals=%d", len(exp.Events), len(exp.Artifacts), len(exp.Approvals))
+	}
+	if exp.Turns == nil {
+		t.Fatalf("expected non-nil empty turns array")
 	}
 }
