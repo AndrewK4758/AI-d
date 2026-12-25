@@ -356,11 +356,20 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request, afterSeq
 			<-readerDone
 			return
 		case <-connCtx.Done():
+			if r.Context().Err() != nil {
+				wc.sendClose(wsCloseGoingAway, "server shutting down")
+			} else {
+				wc.sendClose(wsCloseNormal, "")
+			}
 			<-readerDone
 			return
 		case ev, open := <-ch:
 			if !open {
-				wc.sendClose(wsCloseNormal, "")
+				if r.Context().Err() != nil {
+					wc.sendClose(wsCloseGoingAway, "server shutting down")
+				} else {
+					wc.sendClose(wsCloseNormal, "")
+				}
 				<-readerDone
 				return
 			}
@@ -369,7 +378,7 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request, afterSeq
 				continue
 			}
 			if err := wc.writeFrame(wsOpText, data); err != nil {
-				cancel()
+				wc.sendClose(wsCloseGoingAway, "write error")
 				<-readerDone
 				return
 			}

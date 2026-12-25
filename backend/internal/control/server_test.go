@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1248,7 +1249,9 @@ func TestEventsWebSocketReplayFilterControlAndSecurity(t *testing.T) {
 				t.Fatalf("upgrade failed: code=%d err=%v", code, err)
 			}
 			defer func() { _ = ws.conn.Close() }()
-			if _, err := ws.conn.Write(tc.frame); err != nil {
+			// Fast-fail servers send Close 1009 and close after reading the oversized length header,
+			// so the client's remaining payload write may legitimately hit EPIPE/ECONNRESET.
+			if _, err := ws.conn.Write(tc.frame); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
 				t.Fatalf("write frame: %v", err)
 			}
 			op, p := ws.readFrame(t)
@@ -1372,5 +1375,67 @@ func TestExportSessionScrubsSecretsAndOmitsStoragePath(t *testing.T) {
 	}
 	if exp.Turns == nil {
 		t.Fatalf("expected non-nil empty turns array")
+	}
+}
+
+func TestEventsWebSocketBaseContextCancelSendsClose1001WithoutDeadlock(t *testing.T) {
+	dir := shortTempDir(t)
+	db, err := sqlite.Open(context.Background(), filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:   "127.0.0.1:4000",
+		ControlSocket: filepath.Join(dir, "daemon.sock"),
+		Store:         db,
+		Broker:        control.NewEventBroker(16),
+	})
+
+	// Repeat to cover both select arms (r.Context().Done() and connCtx.Done()).
+	for i := 0; i < 20; i++ {
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		handlerDone := make(chan struct{})
+		base := srv.Handler()
+		wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			base.ServeHTTP(w, r)
+		})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			reqCancel()
+			t.Fatalf("iter %d net.Listen: %v", i, err)
+		}
+		hs := &http.Server{
+			Handler:     wrapped,
+			BaseContext: func(net.Listener) context.Context { return reqCtx },
+		}
+		go func() { _ = hs.Serve(ln) }()
+
+		ws, _, code, err := dialWSRaw(t, "tcp", ln.Addr().String(), "/v1/events?after_seq=999", nil, nil)
+		if err != nil || code != http.StatusSwitchingProtocols {
+			reqCancel()
+			_ = hs.Close()
+			t.Fatalf("iter %d dialWSRaw: code=%d err=%v", i, code, err)
+		}
+
+		// Cancel request context directly WITHOUT calling srv.CloseWebSockets().
+		reqCancel()
+		op, payload := ws.readFrame(t)
+		if op != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != 1001 {
+			_ = ws.conn.Close()
+			_ = hs.Close()
+			t.Fatalf("iter %d close frame = (op=%d, payload=%v), want close 1001", i, op, payload)
+		}
+		_ = ws.conn.Close()
+
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			_ = hs.Close()
+			t.Fatalf("iter %d handleEventsWS deadlocked after r.Context() cancel", i)
+		}
+		_ = hs.Close()
 	}
 }
