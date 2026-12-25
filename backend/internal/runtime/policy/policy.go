@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"path"
 	"strings"
 
@@ -33,8 +34,9 @@ type Decision struct {
 }
 
 type Engine struct {
-	rules   []config.PolicyRuleConfig
-	profile string
+	rules        []config.PolicyRuleConfig
+	profile      string
+	allowedTiers map[Tier]bool
 }
 
 func NewEngine(rules []config.PolicyRuleConfig) *Engine {
@@ -49,6 +51,22 @@ func NewEngineForProfile(rules []config.PolicyRuleConfig, profile string) *Engin
 	return &Engine{rules: rules, profile: p}
 }
 
+// WithAllowedTiers returns a copy of Engine that denies any tool call whose
+// classified tier is absent from allowed, regardless of autonomy profile.
+func (e *Engine) WithAllowedTiers(allowed map[Tier]bool) *Engine {
+	cp := &Engine{
+		rules:        e.rules,
+		profile:      e.profile,
+		allowedTiers: make(map[Tier]bool, len(allowed)),
+	}
+	for t, ok := range allowed {
+		if ok {
+			cp.allowedTiers[t] = true
+		}
+	}
+	return cp
+}
+
 func (e *Engine) Profile() string {
 	return e.profile
 }
@@ -57,7 +75,16 @@ func (e *Engine) Profile() string {
 // and applies the active autonomy profile (default-strict, auto-edit, plan-readonly).
 // Unknown or unclassified tools fail closed to TierUnknown / ActionDeny (INV-4).
 func (e *Engine) Classify(toolName string) Decision {
-	dec := e.baseClassify(toolName)
+	return e.ClassifyToolCall(toolName, nil)
+}
+
+// ClassifyToolCall evaluates policy rules using both toolName and per-call arguments
+// (for example shell_exec allow_network and delegate_subagent requested tiers).
+func (e *Engine) ClassifyToolCall(toolName string, args map[string]any) Decision {
+	dec := e.baseClassifyCall(toolName, args)
+	if dec.Action == ActionDeny {
+		return dec
+	}
 	switch e.profile {
 	case "plan-readonly":
 		if dec.Tier == TierWorkspaceWrite || dec.Tier == TierExecShell || dec.Tier == TierNetwork || dec.Tier == TierDestructive {
@@ -65,10 +92,137 @@ func (e *Engine) Classify(toolName string) Decision {
 		}
 	case "auto-edit":
 		if dec.Tier == TierWorkspaceWrite && dec.Action != ActionDeny {
-			return Decision{Tier: dec.Tier, Action: ActionAllow, Reason: "allowed in auto-edit mode"}
+			dec = Decision{Tier: dec.Tier, Action: ActionAllow, Reason: "allowed in auto-edit mode"}
+		}
+	}
+	if e.allowedTiers != nil && !e.allowedTiers[dec.Tier] {
+		return Decision{
+			Tier:   dec.Tier,
+			Action: ActionDeny,
+			Reason: fmt.Sprintf("tier %q outside allowed scope", dec.Tier),
 		}
 	}
 	return dec
+}
+
+func (e *Engine) baseClassifyCall(toolName string, args map[string]any) Decision {
+	if toolName == "shell_exec" || toolName == "shell.exec" {
+		if raw, has := args["allow_network"]; has && raw != nil {
+			allowNet, ok := raw.(bool)
+			if !ok {
+				return Decision{Tier: TierUnknown, Action: ActionDeny, Reason: "invalid allow_network argument (expected bool, fail closed)"}
+			}
+			if allowNet {
+				return e.classifyNetworkShell(toolName)
+			}
+		}
+	}
+	if toolName == "delegate_subagent" || toolName == "delegate.subagent" {
+		return e.classifyDelegateSubagent(toolName, args)
+	}
+	return e.baseClassify(toolName)
+}
+
+func (e *Engine) classifyNetworkShell(toolName string) Decision {
+	for _, r := range e.rules {
+		if !matchPattern(r.ToolPattern, toolName) {
+			continue
+		}
+		// Only explicit tier="network" rules may govern network-enabled shell calls.
+		if Tier(strings.TrimSpace(r.Tier)) != TierNetwork {
+			continue
+		}
+		action := Action(r.Action)
+		if action != ActionAllow && action != ActionAskUser && action != ActionDeny {
+			return Decision{Tier: TierUnknown, Action: ActionDeny, Reason: "invalid policy action (fail closed)"}
+		}
+		return Decision{Tier: TierNetwork, Action: action, Reason: "matched network policy rule " + r.ToolPattern}
+	}
+	return Decision{Tier: TierNetwork, Action: ActionAskUser, Reason: "network-enabled shell execution requires approval"}
+}
+
+func tierRank(t Tier) int {
+	switch t {
+	case TierReadOnly:
+		return 1
+	case TierWorkspaceWrite:
+		return 2
+	case TierExecShell:
+		return 3
+	case TierNetwork:
+		return 4
+	case TierDestructive:
+		return 5
+	default:
+		return 0
+	}
+}
+
+func parseKnownTier(raw string) (Tier, bool) {
+	t := Tier(strings.TrimSpace(raw))
+	if tierRank(t) == 0 {
+		return TierUnknown, false
+	}
+	return t, true
+}
+
+func (e *Engine) classifyDelegateSubagent(toolName string, args map[string]any) Decision {
+	highest := TierReadOnly
+	if rawTiers, has := args["allowed_tiers"]; has && rawTiers != nil {
+		var tierStrings []string
+		switch v := rawTiers.(type) {
+		case []any:
+			for _, elem := range v {
+				s, ok := elem.(string)
+				if !ok {
+					return Decision{Tier: TierUnknown, Action: ActionDeny, Reason: "invalid allowed_tiers element (expected string, fail closed)"}
+				}
+				tierStrings = append(tierStrings, s)
+			}
+		case []string:
+			tierStrings = append(tierStrings, v...)
+		case []Tier:
+			for _, t := range v {
+				tierStrings = append(tierStrings, string(t))
+			}
+		default:
+			return Decision{Tier: TierUnknown, Action: ActionDeny, Reason: "invalid allowed_tiers argument (expected string list, fail closed)"}
+		}
+		for _, s := range tierStrings {
+			parsed, ok := parseKnownTier(s)
+			if !ok {
+				return Decision{Tier: TierUnknown, Action: ActionDeny, Reason: fmt.Sprintf("unknown subagent tier %q (fail closed)", s)}
+			}
+			if tierRank(parsed) > tierRank(highest) {
+				highest = parsed
+			}
+		}
+	}
+	if rawNet, has := args["allow_network"]; has && rawNet != nil {
+		allowNet, ok := rawNet.(bool)
+		if !ok {
+			return Decision{Tier: TierUnknown, Action: ActionDeny, Reason: "invalid allow_network argument (expected bool, fail closed)"}
+		}
+		if allowNet && tierRank(TierNetwork) > tierRank(highest) {
+			highest = TierNetwork
+		}
+	}
+	for _, r := range e.rules {
+		if !matchPattern(r.ToolPattern, toolName) {
+			continue
+		}
+		action := Action(r.Action)
+		if action != ActionAllow && action != ActionAskUser && action != ActionDeny {
+			return Decision{Tier: TierUnknown, Action: ActionDeny, Reason: "invalid policy action (fail closed)"}
+		}
+		if action == ActionDeny || Tier(strings.TrimSpace(r.Tier)) == highest {
+			return Decision{Tier: highest, Action: action, Reason: "matched policy rule " + r.ToolPattern}
+		}
+	}
+	if highest == TierReadOnly {
+		return Decision{Tier: TierReadOnly, Action: ActionAllow, Reason: "read-only subagent delegation"}
+	}
+	return Decision{Tier: highest, Action: ActionAskUser, Reason: fmt.Sprintf("subagent delegation requesting %s requires approval", highest)}
 }
 
 func (e *Engine) baseClassify(toolName string) Decision {

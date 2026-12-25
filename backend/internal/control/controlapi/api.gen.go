@@ -442,6 +442,24 @@ func (e RunSummaryStatus) Valid() bool {
 	}
 }
 
+// Defines values for SandboxSettingsDriver.
+const (
+	Bwrap  SandboxSettingsDriver = "bwrap"
+	Docker SandboxSettingsDriver = "docker"
+)
+
+// Valid indicates whether the value is a known member of the SandboxSettingsDriver enum.
+func (e SandboxSettingsDriver) Valid() bool {
+	switch e {
+	case Bwrap:
+		return true
+	case Docker:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SandboxSettingsMode.
 const (
 	PolicyOnly SandboxSettingsMode = "policy-only"
@@ -1097,11 +1115,16 @@ type RunSummaryStatus string
 
 // SandboxSettings defines model for SandboxSettings.
 type SandboxSettings struct {
-	AllowNetwork bool                `json:"allow_network"`
-	BwrapPath    string              `json:"bwrap_path"`
-	ExtraDirs    *[]ContextDir       `json:"extra_dirs,omitempty"`
-	Mode         SandboxSettingsMode `json:"mode"`
+	AllowNetwork bool                   `json:"allow_network"`
+	BwrapPath    string                 `json:"bwrap_path"`
+	DockerImage  *string                `json:"docker_image,omitempty"`
+	Driver       *SandboxSettingsDriver `json:"driver,omitempty"`
+	ExtraDirs    *[]ContextDir          `json:"extra_dirs,omitempty"`
+	Mode         SandboxSettingsMode    `json:"mode"`
 }
+
+// SandboxSettingsDriver defines model for SandboxSettings.Driver.
+type SandboxSettingsDriver string
 
 // SandboxSettingsMode defines model for SandboxSettings.Mode.
 type SandboxSettingsMode string

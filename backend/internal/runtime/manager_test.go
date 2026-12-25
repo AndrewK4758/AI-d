@@ -1110,3 +1110,45 @@ func TestManagerContextDirsInstructionAndTools(t *testing.T) {
 		t.Fatalf("expected updated workspace %q without %q in instruction, got %v", ws2, rwDir, mdl.instructions)
 	}
 }
+
+func TestManagerDockerDriverFailClosedAndUpdateConfig(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "drv.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// NewManager with strict docker driver and missing binary fails loud.
+	badCfg := config.DefaultConfig()
+	badCfg.Sandbox.Mode = "strict"
+	badCfg.Sandbox.Driver = "docker"
+	badCfg.Sandbox.DockerPath = "/nonexistent/docker"
+	badCfg.Sandbox.DockerImage = "alpine:3.21"
+	if _, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       badCfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+	}); err == nil {
+		t.Fatalf("expected NewManager to fail loud when strict docker binary missing")
+	}
+
+	// UpdateConfig failing to init docker leaves existing sandbox driver intact.
+	okCfg := config.DefaultConfig()
+	okCfg.Sandbox.Mode = "policy-only"
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       okCfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewManager policy-only: %v", err)
+	}
+	prevProfile := mgr.SandboxProfile()
+	if err := mgr.UpdateConfig(badCfg); err == nil {
+		t.Fatalf("expected UpdateConfig to fail loud when switching to unavailable strict docker")
+	}
+	if mgr.SandboxProfile() != prevProfile {
+		t.Fatalf("sandbox profile mutated on failed UpdateConfig: got %q, want %q", mgr.SandboxProfile(), prevProfile)
+	}
+}

@@ -191,8 +191,9 @@ type EditResult struct {
 }
 
 type ShellArgs struct {
-	Command   string `json:"command"`
-	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	Command      string `json:"command"`
+	TimeoutMS    int    `json:"timeout_ms,omitempty"`
+	AllowNetwork bool   `json:"allow_network,omitempty"`
 }
 
 type ShellResult struct {
@@ -244,6 +245,7 @@ type PackOptions struct {
 	WorkspaceRoot   string
 	ContextDirs     []ContextDir
 	Sandbox         sandbox.Driver
+	NetworkGrants   *NetworkGrantStore
 	ArtifactService artifact.Service
 	MemoryService   memory.Service
 	Scanner         *guard.Scanner
@@ -508,6 +510,13 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 		if opts.Sandbox == nil {
 			return ShellResult{}, errors.New("sandbox driver unavailable (fail closed)")
 		}
+		allowNet := false
+		if args.AllowNetwork {
+			if ctx == nil || opts.NetworkGrants == nil || !opts.NetworkGrants.Consume(ctx.FunctionCallID()) {
+				return ShellResult{}, errors.New("shell_exec allow_network=true denied: missing network capability grant (fail closed)")
+			}
+			allowNet = true
+		}
 		timeout := 30 * time.Second
 		if args.TimeoutMS > 0 {
 			timeout = time.Duration(args.TimeoutMS) * time.Millisecond
@@ -521,6 +530,7 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 			ExtraMounts:   mounts,
 			Command:       args.Command,
 			Timeout:       timeout,
+			AllowNetwork:  allowNet,
 		})
 		if err != nil {
 			return ShellResult{Stdout: res.Stdout, Stderr: res.Stderr, ExitCode: res.ExitCode, Profile: opts.Sandbox.Profile()}, err

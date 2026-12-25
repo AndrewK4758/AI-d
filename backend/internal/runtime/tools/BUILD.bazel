@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "jetbrains.go",
         "mcp.go",
+        "netgrant.go",
         "offload.go",
         "tools.go",
     ],
@@ -27,12 +28,16 @@ go_library(
 
 go_test(
     name = "tools_test",
-    srcs = ["tools_test.go"],
+    srcs = [
+        "netgrant_test.go",
+        "tools_test.go",
+    ],
     deps = [
         ":tools",
         "//backend/internal/config",
         "//backend/internal/gateway/guard",
         "//backend/internal/runtime/adkstore",
+        "//backend/internal/runtime/sandbox",
         "//backend/internal/store/sqlite",
         "@com_github_modelcontextprotocol_go_sdk//mcp",
         "@org_golang_google_adk_v2//agent",

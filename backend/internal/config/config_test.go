@@ -333,3 +333,41 @@ server:
 		}
 	})
 }
+
+func TestSandboxDriverAndDockerValidation(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+sandbox:
+  mode: strict
+  driver: docker
+  docker_path: /usr/bin/docker
+  docker_image: alpine:3.21
+`))
+	if err != nil {
+		t.Fatalf("Parse valid docker sandbox config: %v", err)
+	}
+	if cfg.Sandbox.Driver != "docker" || cfg.Sandbox.DockerPath != "/usr/bin/docker" || cfg.Sandbox.DockerImage != "alpine:3.21" {
+		t.Fatalf("unexpected docker sandbox config: %+v", cfg.Sandbox)
+	}
+
+	bwrapCfg, err := config.Parse([]byte("sandbox:\n  mode: strict\n  driver: bwrap\n"))
+	if err != nil || bwrapCfg.Sandbox.Driver != "bwrap" {
+		t.Fatalf("Parse valid bwrap sandbox config: cfg=%+v err=%v", bwrapCfg.Sandbox, err)
+	}
+
+	bad := []struct {
+		name string
+		yaml string
+	}{
+		{"unknown driver", "sandbox:\n  mode: strict\n  driver: podman\n"},
+		{"flag injection image", "sandbox:\n  mode: strict\n  driver: docker\n  docker_image: -v\n"},
+		{"whitespace image", "sandbox:\n  mode: strict\n  driver: docker\n  docker_image: alpine evil\n"},
+		{"control char docker_path", "sandbox:\n  mode: strict\n  driver: docker\n  docker_path: \"/usr/bin/docker\\n\"\n"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
