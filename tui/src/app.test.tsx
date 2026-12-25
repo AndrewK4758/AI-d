@@ -2084,6 +2084,158 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
   });
 });
 
+describe("ProxyInspector TraceDetailModal", () => {
+  it("opens scrubbed request/response modal on Enter, scrolls, cycles Tab sections, preserves selection on Esc, respects filter Enter, and adapts to 80x24/120x36", async () => {
+    const reqObj: Record<string, string> = {
+      authorization: "[REDACTED:bearer_token:1]",
+    };
+    const respObj: Record<string, string> = {
+      status: "ok",
+    };
+    for (let i = 1; i <= 18; i++) {
+      reqObj[`req_line_${String(i).padStart(2, "0")}`] = `request-value-${i}`;
+      respObj[`resp_line_${String(i).padStart(2, "0")}`] = `response-value-${i}`;
+    }
+    const richDetails: Record<string, ProxyTraceDetail> = {
+      tr_1: {
+        trace: sampleTraces[0]!,
+        raw_tool_preview: "<tool_call>{'name':'fs.read'}</tool_call>",
+        repaired_tool_preview: '{"id":"call_0","name":"fs.read","arguments":{}}',
+        request_preview: JSON.stringify(reqObj),
+        response_preview: JSON.stringify(respObj),
+      },
+      tr_2: {
+        trace: sampleTraces[1]!,
+        raw_tool_preview: "",
+        repaired_tool_preview: "",
+        request_preview: JSON.stringify({ model: "gemini-flash", api_key: "[REDACTED:api_key:1]" }),
+        response_preview: JSON.stringify({ reply: "second-trace-response" }),
+      },
+    };
+
+    const Harness = () => {
+      const [selId, setSelId] = React.useState("tr_1");
+      return React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        traces: sampleTraces,
+        selectedTraceDetail: richDetails[selId] ?? null,
+        models: sampleModels,
+        initialRoute: { page: "proxy" },
+        socketPath: sampleHealth.control_socket,
+        onSelectTrace: (id) => setSelId(id),
+      });
+    };
+
+    const inst = render(React.createElement(Harness));
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 120, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 36, configurable: true });
+      tty.emit("resize");
+
+      const proxyReady = await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("claude-code"));
+      assert.match(proxyReady, /claude-code/);
+
+      // Enter opens modal showing scrubbed request_preview and response_preview.
+      inst.stdin.write("\r");
+      const openFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Trace tr_1") && f.includes("[REDACTED:bearer_token:1]"),
+      );
+      assert.match(openFrame, /Trace tr_1/);
+      assert.match(openFrame, /REQUEST/);
+      assert.match(openFrame, /\[REDACTED:bearer_token:1]/);
+      assert.match(openFrame, /lines 1-/);
+
+      // Scroll down advances line counter and slice.
+      inst.stdin.write("j");
+      inst.stdin.write("j");
+      inst.stdin.write("j");
+      const scrolledFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("lines 4-"),
+      );
+      assert.match(scrolledFrame, /lines 4-/);
+
+      // Tab cycles All -> Request -> Response -> All.
+      inst.stdin.write("\t");
+      const reqOnlyFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("req_line_01") && !f.includes("RESPONSE\n"),
+      );
+      assert.match(reqOnlyFrame, /req_line_01/);
+      assert.doesNotMatch(reqOnlyFrame, /response-value-1/);
+
+      inst.stdin.write("\t");
+      const respOnlyFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("resp_line_01") && !f.includes("req_line_01"),
+      );
+      assert.match(respOnlyFrame, /resp_line_01/);
+      assert.doesNotMatch(respOnlyFrame, /req_line_01/);
+
+      // Resize down to 80x24 while open: responsive render without crash.
+      Object.defineProperty(tty, "columns", { value: 80, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 24, configurable: true });
+      tty.emit("resize");
+      const narrowModal = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Trace tr_1") && f.includes("resp_line_01"),
+      );
+      assert.match(narrowModal, /Trace tr_1/);
+
+      // Esc closes modal cleanly back to Proxy table.
+      inst.stdin.write("\x1b");
+      const afterClose = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => !f.includes("Trace tr_1") && f.includes("tr_1") && f.includes("opencode"),
+      );
+      assert.match(afterClose, /tr_1/);
+
+      // Select row 2 (tr_2), open modal, close with Esc, verify tr_2 remains selected (re-Enter opens tr_2).
+      inst.stdin.write("j");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("tr_2"));
+      inst.stdin.write("\r");
+      const tr2Open = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Trace tr_2") && f.includes("second-trace-response"),
+      );
+      assert.match(tr2Open, /\[REDACTED:api_key:1]/);
+      inst.stdin.write("\x1b");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => !f.includes("Trace tr_2") && f.includes("opencode"));
+      inst.stdin.write("\r");
+      const tr2Reopen = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Trace tr_2"),
+      );
+      assert.match(tr2Reopen, /Trace tr_2/);
+      inst.stdin.write("\x1b");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => !f.includes("Trace tr_2"));
+
+      // Filter input focused: first Enter unfocuses filter without opening modal; second Enter opens modal.
+      inst.stdin.write("/");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("Search"));
+      inst.stdin.write("claude");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("1 trace"));
+      inst.stdin.write("\r");
+      const unfocusedFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("tr_1") && f.includes("1 trace"),
+      );
+      assert.doesNotMatch(unfocusedFrame, /Trace tr_1/);
+      inst.stdin.write("\r");
+      const reopenedAfterFilter = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Trace tr_1") && f.includes("[REDACTED:bearer_token:1]"),
+      );
+      assert.match(reopenedAfterFilter, /Trace tr_1/);
+    } finally {
+      inst.unmount();
+    }
+  });
+});
+
 describe("EventCoalescer", () => {
   it("batches events into a single 33ms tick and flushes cleanly", () => {
     const batches: number[][] = [];

@@ -47,6 +47,7 @@ import type { GraphicsMode } from "./kittyGraphics.js";
 import { useTerminalSize } from "./layout.js";
 import { MessagesDialog } from "./MessagesDialog.js";
 import { ModelPicker } from "./ModelPicker.js";
+import { TraceDetailModal } from "./TraceDetailModal.js";
 import {
   isMouseSequence,
   useMouseTracking,
@@ -91,6 +92,7 @@ type ModalKind =
   | "settings"
   | "workspace"
   | "messages"
+  | "trace_detail"
   | "rename"
   | "stop_confirm"
   | "delete_confirm"
@@ -411,6 +413,8 @@ export function App({
   const [statusLog, setStatusLog] = useState<StatusLogState>(createStatusLog);
   const [homeFiltering, setHomeFiltering] = useState(false);
   const [proxyFiltering, setProxyFiltering] = useState(false);
+  const [proxySelectedTraceId, setProxySelectedTraceId] = useState<string | null>(null);
+  const [inspectedTrace, setInspectedTrace] = useState<ProxyTrace | null>(null);
   const [mouseEvent, setMouseEvent] = useState<TaggedMouseEvent | null>(null);
   const mouseSeqRef = useRef(1);
   const mouseQueueRef = useRef<Array<{ seq: number; event: MouseEvent }>>([]);
@@ -1558,6 +1562,18 @@ export function App({
         ] as Array<[string, string]>,
       };
     }
+    if (modal === "trace_detail") {
+      return {
+        dialogMode: true,
+        areaTitle: "Trace detail",
+        areaEntries: [
+          ["Tab", "Cycle All / Request / Response"],
+          ["j/k / Up/Down", "Scroll lines"],
+          ["PgUp/PgDn / g/G", "Page or jump"],
+          ["Esc / q", "Close"],
+        ] as Array<[string, string]>,
+      };
+    }
     if (modal === "stop_confirm" || modal === "delete_confirm" || modal === "quit_confirm") {
       return {
         dialogMode: true,
@@ -1619,6 +1635,7 @@ export function App({
         areaTitle: "Proxy",
         areaEntries: [
           ["Up/Down / Wheel", "Select trace"],
+          ["Enter", "Inspect trace detail"],
           ["Left / Right", "Switch page"],
           ["/", "Filter traces"],
           ["c / r", "Save cassette / replay"],
@@ -1644,6 +1661,7 @@ export function App({
     if (modal === "settings") return "Settings";
     if (modal === "workspace") return "Workspace";
     if (modal === "messages") return "Messages";
+    if (modal === "trace_detail") return "Trace detail";
     if (modal === "rename") return "Rename";
     if (modal === "stop_confirm") return "Stop instance";
     if (modal === "delete_confirm") return "Delete instance";
@@ -1677,7 +1695,7 @@ export function App({
         // noinspection HttpUrlsUsage
         ? `${agentWs}${extraDirSuffix}${termWidth >= 92 ? ` • http://${health.proxy_listen}` : ""}${termWidth >= 118 ? " • Shift+Tab mode · Alt+C copy · /dirs" : ""}`
         : route.page === "proxy"
-          ? `${traces.length} trace${traces.length === 1 ? "" : "s"} · / filter · c cassette · r replay`
+          ? `${traces.length} trace${traces.length === 1 ? "" : "s"} · Enter inspect · / filter · c cassette · r replay`
           : `${evalRuns.length} eval run${evalRuns.length === 1 ? "" : "s"} · Enter diffs · f failing · R run`;
 
   const agentModelMeta = models.find((m) => m.id === effectiveModel);
@@ -1972,6 +1990,19 @@ export function App({
                 isActive={modal === "messages"}
                 onClose={() => setModal(null)}
               />
+            ) : modal === "trace_detail" && inspectedTrace ? (
+              <TraceDetailModal
+                trace={inspectedTrace}
+                detail={selectedTraceDetail}
+                maxWidth={termWidth}
+                maxHeight={bodyHeight}
+                mouseEvent={mouseEvent}
+                isActive={modal === "trace_detail"}
+                onClose={() => {
+                  setInspectedTrace(null);
+                  setModal(null);
+                }}
+              />
             ) : modal === "rename" && renameTarget ? (
               <RenameDialog
                 initialTitle={renameTarget.currentTitle}
@@ -2125,6 +2156,7 @@ export function App({
                 lanes={health.lanes}
                 traces={traces}
                 selectedDetail={selectedTraceDetail}
+                initialSelectedTraceId={proxySelectedTraceId}
                 innerWidth={contentWidth}
                 viewportRows={bodyHeight}
                 bodyTopRow={3}
@@ -2132,7 +2164,15 @@ export function App({
                 mouseEvent={mouseEvent}
                 isActive={bodyActive}
                 onFilterFocusChange={setProxyFiltering}
-                onSelectTrace={onSelectTrace}
+                onSelectTrace={(traceId) => {
+                  setProxySelectedTraceId(traceId);
+                  onSelectTrace?.(traceId);
+                }}
+                onInspectTrace={(tr) => {
+                  setProxySelectedTraceId(tr.trace_id);
+                  setInspectedTrace(tr);
+                  setModal("trace_detail");
+                }}
                 onSaveCassette={onSaveCassette}
                 onReplay={onReplayTrace}
                 onStepPage={stepPage}

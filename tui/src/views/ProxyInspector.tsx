@@ -7,6 +7,7 @@ import { drainMouseEvents, isMouseSequence, stripMouseSequences, type TaggedMous
 import { formatJsonPreview } from "./textFormat.js";
 import { deriveAppSchemes, iconGlyph, useIcons, useTheme } from "./theme.js";
 import { formatAge } from "./times.js";
+import { TraceDetailModal } from "./TraceDetailModal.js";
 import {
   IDLE_SCROLLBAR_DRAG,
   LoadStateBox,
@@ -22,6 +23,7 @@ export interface ProxyInspectorProps {
   lanes: Array<{ name: string; driver: string; state: string; active_requests: number; queued_requests: number }>;
   traces: ProxyTrace[];
   selectedDetail: ProxyTraceDetail | null;
+  initialSelectedTraceId?: string | null;
   innerWidth?: number;
   viewportRows?: number;
   bodyTopRow?: number;
@@ -30,6 +32,7 @@ export interface ProxyInspectorProps {
   isActive: boolean;
   onFilterFocusChange?: (filtering: boolean) => void;
   onSelectTrace?: (traceId: string) => void;
+  onInspectTrace?: (trace: ProxyTrace) => void;
   onSaveCassette?: (traceId: string) => void;
   onReplay?: (trace: ProxyTrace) => void;
   onStepPage?: (delta: -1 | 1) => void;
@@ -49,6 +52,7 @@ export function ProxyInspector({
   lanes,
   traces,
   selectedDetail,
+  initialSelectedTraceId = null,
   innerWidth = 92,
   viewportRows = 20,
   bodyTopRow = 3,
@@ -57,6 +61,7 @@ export function ProxyInspector({
   isActive,
   onFilterFocusChange,
   onSelectTrace,
+  onInspectTrace,
   onSaveCassette,
   onReplay,
   onStepPage,
@@ -69,7 +74,12 @@ export function ProxyInspector({
   const [filterFocused, setFilterFocused] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
   const [filterCursor, setFilterCursor] = useState(0);
-  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [selectedIdx, setSelectedIdx] = useState(() => {
+    if (!initialSelectedTraceId) return 0;
+    const found = traces.findIndex((t) => t.trace_id === initialSelectedTraceId);
+    return found >= 0 ? found : 0;
+  });
+  const [localInspectTrace, setLocalInspectTrace] = useState<ProxyTrace | null>(null);
   const lastMouseSeqRef = useRef(mouseEvent?.seq ?? -1);
   const scrollbarDragRef = useRef<ScrollbarDragState>(IDLE_SCROLLBAR_DRAG);
   const [draggingScrollbar, setDraggingScrollbar] = useState(false);
@@ -201,7 +211,7 @@ export function ProxyInspector({
 
   useInput(
     (input, key) => {
-      if (!isActive || isMouseSequence(input)) return;
+      if (!isActive || localInspectTrace !== null || isMouseSequence(input)) return;
 
       if (key.ctrl && input === "f") {
         setFilterOpen(true);
@@ -218,7 +228,7 @@ export function ProxyInspector({
           setFilterCursor(0);
           return;
         }
-        if (key.downArrow || key.tab) {
+        if (key.return || key.downArrow || key.tab) {
           setFilterFocused(false);
           return;
         }
@@ -270,14 +280,37 @@ export function ProxyInspector({
       } else if ((input === "k" || key.upArrow) && visibleTraces.length > 0) {
         const step = key.shift ? Math.max(1, Math.floor(maxRows / 2)) : 1;
         setSelectedIdx((i) => Math.max(0, i - step));
+      } else if (key.return && selected) {
+        onSelectTrace?.(selected.trace_id);
+        if (onInspectTrace) {
+          onInspectTrace(selected);
+        } else {
+          setLocalInspectTrace(selected);
+        }
       } else if (input === "c" && selected && onSaveCassette) {
         onSaveCassette(selected.trace_id);
       } else if (input === "r" && selected && onReplay) {
         onReplay(selected);
       }
     },
-    { isActive },
+    { isActive: isActive && localInspectTrace === null },
   );
+
+  if (localInspectTrace !== null) {
+    return (
+      <Box justifyContent="center" alignItems="center" width={innerWidth} flexGrow={1}>
+        <TraceDetailModal
+          trace={localInspectTrace}
+          detail={selectedDetail}
+          maxWidth={innerWidth}
+          maxHeight={viewportRows}
+          mouseEvent={mouseEvent}
+          isActive={isActive}
+          onClose={() => setLocalInspectTrace(null)}
+        />
+      </Box>
+    );
+  }
 
   const kvColor = (status: string): string => {
     const s = status.toLowerCase();
