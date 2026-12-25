@@ -4,8 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -933,5 +939,321 @@ func TestControlTCPBearerAuthAndUDSUnaffected(t *testing.T) {
 	_ = udsResp.Body.Close()
 	if udsResp.StatusCode != http.StatusOK {
 		t.Fatalf("UDS GET /healthz status = %d, want 200", udsResp.StatusCode)
+	}
+}
+
+type testWSClient struct {
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+func dialWSRaw(t *testing.T, network, addr, path string, headers map[string]string, pipelined []byte) (*testWSClient, string, int, error) {
+	t.Helper()
+	conn, err := net.DialTimeout(network, addr, 3*time.Second)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	keyBytes := make([]byte, 16)
+	_, _ = rand.Read(keyBytes)
+	wsKey := base64.StdEncoding.EncodeToString(keyBytes)
+	if k, ok := headers["Sec-WebSocket-Key"]; ok {
+		wsKey = k
+	}
+	var req strings.Builder
+	req.WriteString("GET " + path + " HTTP/1.1\r\n")
+	req.WriteString("Host: localhost\r\n")
+	if _, ok := headers["Connection"]; !ok {
+		req.WriteString("Connection: Upgrade\r\n")
+	}
+	if _, ok := headers["Upgrade"]; !ok {
+		req.WriteString("Upgrade: websocket\r\n")
+	}
+	if _, ok := headers["Sec-WebSocket-Version"]; !ok {
+		req.WriteString("Sec-WebSocket-Version: 13\r\n")
+	}
+	req.WriteString("Sec-WebSocket-Key: " + wsKey + "\r\n")
+	for k, v := range headers {
+		if k == "Sec-WebSocket-Key" {
+			continue
+		}
+		req.WriteString(k + ": " + v + "\r\n")
+	}
+	req.WriteString("\r\n")
+	if len(pipelined) > 0 {
+		req.Write(pipelined)
+	}
+	if _, err := conn.Write([]byte(req.String())); err != nil {
+		_ = conn.Close()
+		return nil, "", 0, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		_ = conn.Close()
+		return nil, "", 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		_ = conn.Close()
+		return nil, string(bodyBytes), resp.StatusCode, nil
+	}
+	sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-958C-85AB70A47371"))
+	wantAccept := base64.StdEncoding.EncodeToString(sum[:])
+	if got := resp.Header.Get("Sec-WebSocket-Accept"); got != wantAccept {
+		_ = conn.Close()
+		return nil, "", resp.StatusCode, fmt.Errorf("Sec-WebSocket-Accept = %q, want %q", got, wantAccept)
+	}
+	return &testWSClient{conn: conn, br: br}, "", resp.StatusCode, nil
+}
+
+func makeClientWSFrame(fin bool, opcode byte, masked bool, payload []byte) []byte {
+	var buf bytes.Buffer
+	b0 := opcode & 0x0f
+	if fin {
+		b0 |= 0x80
+	}
+	buf.WriteByte(b0)
+	var maskBit byte
+	if masked {
+		maskBit = 0x80
+	}
+	switch {
+	case len(payload) < 126:
+		buf.WriteByte(maskBit | byte(len(payload)))
+	case len(payload) <= 65535:
+		buf.WriteByte(maskBit | 126)
+		var ext [2]byte
+		binary.BigEndian.PutUint16(ext[:], uint16(len(payload)))
+		buf.Write(ext[:])
+	default:
+		buf.WriteByte(maskBit | 127)
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(len(payload)))
+		buf.Write(ext[:])
+	}
+	if masked {
+		mask := [4]byte{0x12, 0x34, 0x56, 0x78}
+		buf.Write(mask[:])
+		for i, b := range payload {
+			buf.WriteByte(b ^ mask[i%4])
+		}
+	} else {
+		buf.Write(payload)
+	}
+	return buf.Bytes()
+}
+
+func (c *testWSClient) writeFrame(fin bool, opcode byte, masked bool, payload []byte) error {
+	_, err := c.conn.Write(makeClientWSFrame(fin, opcode, masked, payload))
+	return err
+}
+
+func (c *testWSClient) readFrame(t *testing.T) (byte, []byte) {
+	t.Helper()
+	_ = c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var hdr [2]byte
+	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+		t.Fatalf("read ws hdr: %v", err)
+	}
+	opcode := hdr[0] & 0x0f
+	if hdr[1]&0x80 != 0 {
+		t.Fatalf("server frame must not be masked")
+	}
+	length := uint64(hdr[1] & 0x7f)
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+			t.Fatalf("read ws len16: %v", err)
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+			t.Fatalf("read ws len64: %v", err)
+		}
+		length = binary.BigEndian.Uint64(ext[:])
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(c.br, payload); err != nil {
+		t.Fatalf("read ws payload: %v", err)
+	}
+	return opcode, payload
+}
+
+func TestEventsWebSocketReplayFilterControlAndSecurity(t *testing.T) {
+	dir := shortTempDir(t)
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	broker := control.NewEventBroker(64)
+	ev1 := broker.Publish("alpha.evt", "t1", "s1", "r1", map[string]any{"n": 1})
+	broker.Publish("beta.evt", "t2", "s1", "r1", map[string]any{"n": 2})
+	broker.Publish("alpha.evt", "t3", "s1", "r1", map[string]any{"n": 3})
+
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:   "127.0.0.1:4000",
+		ControlSocket: filepath.Join(dir, "daemon.sock"),
+		Store:         db,
+		Broker:        broker,
+	})
+
+	const tok = "ws-bearer-secret"
+	tcpHandler, err := srv.TCPHandler(tok)
+	if err != nil {
+		t.Fatalf("TCPHandler: %v", err)
+	}
+	tcpSrv := httptest.NewServer(tcpHandler)
+	defer tcpSrv.Close()
+	tcpAddr := strings.TrimPrefix(tcpSrv.URL, "http://")
+
+	sockPath := filepath.Join(dir, "daemon.sock")
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	udsSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = udsSrv.Serve(ln) }()
+	defer func() { _ = udsSrv.Close() }()
+
+	// 1. Handshake rejections (auth, version, key, origin, after_seq).
+	rejectCases := []struct {
+		name    string
+		path    string
+		headers map[string]string
+		want    int
+	}{
+		{"tcp missing bearer", "/v1/events", nil, http.StatusUnauthorized},
+		{"tcp wrong bearer", "/v1/events", map[string]string{"Authorization": "Bearer wrong"}, http.StatusUnauthorized},
+		{"bad ws version", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Sec-WebSocket-Version": "12"}, http.StatusUpgradeRequired},
+		{"bad ws key", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Sec-WebSocket-Key": "not-16-bytes"}, http.StatusBadRequest},
+		{"bad after_seq", "/v1/events?after_seq=abc", map[string]string{"Authorization": "Bearer " + tok}, http.StatusBadRequest},
+		{"evil origin", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Origin": "https://evil.example"}, http.StatusForbidden},
+		{"userinfo origin", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Origin": "http://user@127.0.0.1:3000"}, http.StatusForbidden},
+		{"empty origin", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Origin": ""}, http.StatusForbidden},
+		{"bad scheme origin", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Origin": "ftp://127.0.0.1:3000"}, http.StatusForbidden},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, code, err := dialWSRaw(t, "tcp", tcpAddr, tc.path, tc.headers, nil)
+			if err != nil {
+				t.Fatalf("dialWSRaw error: %v", err)
+			}
+			if code != tc.want {
+				t.Fatalf("status = %d, want %d", code, tc.want)
+			}
+		})
+	}
+
+	// 2. TCP WS upgrade with Connection: keep-alive, Upgrade + loopback Origin + after_seq + topics replay & live stream.
+	wsTCP, _, code, err := dialWSRaw(t, "tcp", tcpAddr,
+		fmt.Sprintf("/v1/events?after_seq=%d&topics=alpha.evt", ev1.Seq),
+		map[string]string{
+			"Authorization": "Bearer " + tok,
+			"Connection":    "keep-alive, Upgrade",
+			"Origin":        "http://127.0.0.1:3000",
+		},
+		nil,
+	)
+	if err != nil || code != http.StatusSwitchingProtocols {
+		t.Fatalf("TCP WS upgrade failed: code=%d err=%v", code, err)
+	}
+	defer func() { _ = wsTCP.conn.Close() }()
+
+	op, raw := wsTCP.readFrame(t)
+	if op != 0x1 {
+		t.Fatalf("opcode = %d, want 1 (text)", op)
+	}
+	var gotEv control.Event
+	if err := json.Unmarshal(raw, &gotEv); err != nil {
+		t.Fatalf("unmarshal replay event: %v", err)
+	}
+	if gotEv.Topic != "alpha.evt" || gotEv.Seq != 3 {
+		t.Fatalf("replayed event = %+v, want seq=3 topic=alpha.evt", gotEv)
+	}
+
+	// Live publish: beta filtered out, alpha delivered.
+	broker.Publish("beta.evt", "t4", "s1", "r1", map[string]any{"n": 4})
+	broker.Publish("alpha.evt", "t5", "s1", "r1", map[string]any{"n": 5})
+	op, raw = wsTCP.readFrame(t)
+	if op != 0x1 {
+		t.Fatalf("live opcode = %d, want 1", op)
+	}
+	if err := json.Unmarshal(raw, &gotEv); err != nil {
+		t.Fatalf("unmarshal live event: %v", err)
+	}
+	if gotEv.Topic != "alpha.evt" || gotEv.Seq != 5 {
+		t.Fatalf("live event = %+v, want seq=5 topic=alpha.evt", gotEv)
+	}
+
+	// Ping -> Pong echo with identical payload.
+	if err := wsTCP.writeFrame(true, 0x9, true, []byte("ping-hi")); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	op, pong := wsTCP.readFrame(t)
+	if op != 0xA || string(pong) != "ping-hi" {
+		t.Fatalf("pong = (op=%d, %q), want (10, ping-hi)", op, string(pong))
+	}
+
+	// Client Close echoed cleanly.
+	closePayload := []byte{0x03, 0xe8} // 1000
+	if err := wsTCP.writeFrame(true, 0x8, true, closePayload); err != nil {
+		t.Fatalf("write close: %v", err)
+	}
+	op, echoed := wsTCP.readFrame(t)
+	if op != 0x8 || len(echoed) < 2 || binary.BigEndian.Uint16(echoed[:2]) != 1000 {
+		t.Fatalf("close echo = (op=%d, %v), want close 1000", op, echoed)
+	}
+
+	// 3. UDS WS upgrade with pipelined Ping frame preserved via bufio.Reader.
+	pipelinedPing := makeClientWSFrame(true, 0x9, true, []byte("pipe"))
+	wsUDS, _, code, err := dialWSRaw(t, "unix", sockPath, "/v1/events?after_seq=999", map[string]string{"Origin": "http://[::1]:5173"}, pipelinedPing)
+	if err != nil || code != http.StatusSwitchingProtocols {
+		t.Fatalf("UDS WS upgrade failed: code=%d err=%v", code, err)
+	}
+	op, pong = wsUDS.readFrame(t)
+	if op != 0xA || string(pong) != "pipe" {
+		t.Fatalf("pipelined pong = (op=%d, %q), want (10, pipe)", op, string(pong))
+	}
+
+	// Graceful CloseWebSockets sends Close 1001.
+	srv.CloseWebSockets()
+	op, payload := wsUDS.readFrame(t)
+	if op != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != 1001 {
+		t.Fatalf("shutdown close = (op=%d, %v), want close 1001", op, payload)
+	}
+	_ = wsUDS.conn.Close()
+
+	// 4. Protocol violations: unmasked frame, fragmented control frame, >125B control frame -> 1002; >64KiB -> 1009.
+	protoCases := []struct {
+		name     string
+		frame    []byte
+		wantCode uint16
+	}{
+		{"unmasked ping", makeClientWSFrame(true, 0x9, false, []byte("x")), 1002},
+		{"fragmented ping", makeClientWSFrame(false, 0x9, true, []byte("x")), 1002},
+		{"oversized ping", makeClientWSFrame(true, 0x9, true, bytes.Repeat([]byte("a"), 126)), 1002},
+		{"oversized text", makeClientWSFrame(true, 0x1, true, bytes.Repeat([]byte("a"), 65537)), 1009},
+	}
+	for _, tc := range protoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, _, code, err := dialWSRaw(t, "unix", sockPath, "/v1/events?after_seq=999", nil, nil)
+			if err != nil || code != http.StatusSwitchingProtocols {
+				t.Fatalf("upgrade failed: code=%d err=%v", code, err)
+			}
+			defer func() { _ = ws.conn.Close() }()
+			if _, err := ws.conn.Write(tc.frame); err != nil {
+				t.Fatalf("write frame: %v", err)
+			}
+			op, p := ws.readFrame(t)
+			if op != 0x8 || len(p) < 2 || binary.BigEndian.Uint16(p[:2]) != tc.wantCode {
+				t.Fatalf("got (op=%d, payload=%v), want close %d", op, p, tc.wantCode)
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ go_library(
         "daemon.go",
         "events.go",
         "server.go",
+        "ws.go",
     ],
     importpath = "github.com/ak/aid/backend/internal/control",
     visibility = ["//backend:__subpackages__"],

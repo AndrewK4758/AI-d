@@ -326,6 +326,7 @@ func cmdServe(args []string) error {
 	case err := <-errCh:
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		srv.CloseWebSockets()
 		_ = ctrlHTTPSrv.Shutdown(shutdownCtx)
 		if tcpHTTPSrv != nil {
 			_ = tcpHTTPSrv.Shutdown(shutdownCtx)
@@ -340,6 +341,7 @@ func cmdServe(args []string) error {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		srv.CloseWebSockets()
 		if a2aHTTPSrv != nil {
 			_ = a2aHTTPSrv.Shutdown(shutdownCtx)
 		}

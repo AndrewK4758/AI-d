@@ -49,6 +49,8 @@ type Server struct {
 	cfgMu              sync.Mutex
 	liveCfg            config.Config
 	persistedServerCfg config.ServerConfig
+	wsMu               sync.Mutex
+	wsConns            map[*wsConn]struct{}
 }
 
 var _ controlapi.ServerInterface = (*Server)(nil)
@@ -77,6 +79,7 @@ func NewServer(cfg ServerConfig) *Server {
 		startedAt:          time.Now(),
 		liveCfg:            liveCfg,
 		persistedServerCfg: persistedServerCfg,
+		wsConns:            make(map[*wsConn]struct{}),
 	}
 }
 
@@ -123,7 +126,7 @@ func (s *Server) TCPHandler(token string) (http.Handler, error) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	controlapi.HandlerFromMux(s, mux)
-	mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
+	mux.HandleFunc("GET /v1/events", s.handleEvents)
 	if s.cfg.A2AHandler != nil {
 		mux.Handle("/.well-known/agent-card.json", s.cfg.A2AHandler)
 		mux.Handle("/a2a", s.cfg.A2AHandler)
@@ -1190,19 +1193,12 @@ func (s *Server) ReplayCassette(w http.ResponseWriter, r *http.Request, cassette
 	})
 }
 
-func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support flushing")
-		return
-	}
-
+func parseEventParams(r *http.Request) (uint64, map[string]bool, error) {
 	var afterSeq uint64
 	if raw := strings.TrimSpace(r.URL.Query().Get("after_seq")); raw != "" {
 		v, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_after_seq", err.Error())
-			return
+			return 0, nil, err
 		}
 		afterSeq = v
 	}
@@ -1215,6 +1211,28 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 				topics[trimmed] = true
 			}
 		}
+	}
+	return afterSeq, topics, nil
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	afterSeq, topics, err := parseEventParams(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_after_seq", err.Error())
+		return
+	}
+	if isWebSocketUpgrade(r) {
+		s.handleEventsWS(w, r, afterSeq, topics)
+		return
+	}
+	s.handleEventsSSE(w, r, afterSeq, topics)
+}
+
+func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request, afterSeq uint64, topics map[string]bool) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support flushing")
+		return
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
