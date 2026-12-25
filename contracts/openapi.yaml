@@ -569,6 +569,35 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /v1/sessions/{session_id}/export:
+    get:
+      operationId: exportSession
+      summary: Export a scrubbed session bundle (metadata, turns, events, artifacts, approvals)
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Scrubbed session export bundle
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionExportResponse"
+        "404":
+          description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal storage or redaction error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/budgets:
     get:
       operationId: getBudgets
@@ -1041,6 +1070,102 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SessionTurn"
+
+    SessionExportEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - event_id
+        - invocation_id
+        - author
+        - kind
+        - payload_json
+        - token_count
+        - is_checkpoint
+        - created_at_ns
+      properties:
+        event_id:
+          type: integer
+          format: int64
+        invocation_id:
+          type: string
+        author:
+          type: string
+        kind:
+          type: string
+        payload_json:
+          type: string
+        token_count:
+          type: integer
+          format: int64
+        is_checkpoint:
+          type: boolean
+        created_at_ns:
+          type: integer
+          format: int64
+
+    SessionExportArtifact:
+      type: object
+      additionalProperties: false
+      required:
+        - artifact_id
+        - sha256
+        - mime_type
+        - byte_size
+        - summary_text
+        - created_at_ns
+      properties:
+        artifact_id:
+          type: string
+        sha256:
+          type: string
+        mime_type:
+          type: string
+        byte_size:
+          type: integer
+          format: int64
+        summary_text:
+          type: string
+        created_at_ns:
+          type: integer
+          format: int64
+
+    SessionExportResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - schema_version
+        - exported_at_ns
+        - session
+        - turns
+        - events
+        - artifacts
+        - approvals
+      properties:
+        schema_version:
+          type: integer
+          format: int64
+        exported_at_ns:
+          type: integer
+          format: int64
+        session:
+          $ref: "#/components/schemas/Session"
+        turns:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionTurn"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionExportEvent"
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionExportArtifact"
+        approvals:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalAuditEntry"
 
     CreateSessionRequest:
       type: object

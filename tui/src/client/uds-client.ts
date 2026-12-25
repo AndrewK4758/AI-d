@@ -61,6 +61,9 @@ export type ConfigResponse = components["schemas"]["ConfigResponse"];
 export type UpdateConfigRequest = components["schemas"]["UpdateConfigRequest"];
 export type SessionTurn = components["schemas"]["SessionTurn"];
 export type SessionSnapshotResponse = components["schemas"]["SessionSnapshotResponse"];
+export type SessionExportEvent = components["schemas"]["SessionExportEvent"];
+export type SessionExportArtifact = components["schemas"]["SessionExportArtifact"];
+export type SessionExportResponse = components["schemas"]["SessionExportResponse"];
 
 export interface ProxyModelInfo {
   id: string;
@@ -420,6 +423,21 @@ export async function getSessionSnapshot(
   );
   if (status !== 200) {
     throw new Error(`GET /v1/sessions/${sessionId}/snapshot returned HTTP ${status}`);
+  }
+  return data;
+}
+
+export async function exportSession(
+  socketPath: string,
+  sessionId: string,
+): Promise<SessionExportResponse> {
+  const { status, data } = await unixRequest<SessionExportResponse>(
+    socketPath,
+    "GET",
+    `/v1/sessions/${encodeURIComponent(sessionId)}/export`,
+  );
+  if (status !== 200) {
+    throw new Error(`GET /v1/sessions/${sessionId}/export returned HTTP ${status}`);
   }
   return data;
 }

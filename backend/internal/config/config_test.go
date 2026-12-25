@@ -239,3 +239,97 @@ sandbox:
 		})
 	}
 }
+
+func TestControlTCPValidationAndTokenPrecedence(t *testing.T) {
+	t.Run("missing token fails validation", func(t *testing.T) {
+		t.Setenv("AID_CONTROL_TCP_TOKEN", "")
+		_, err := config.Parse([]byte("server:\n  control_tcp: 127.0.0.1:4001\n"))
+		if err == nil {
+			t.Fatalf("expected error when control_tcp set without token")
+		}
+	})
+
+	t.Run("invalid host port fails validation", func(t *testing.T) {
+		t.Setenv("AID_CONTROL_TCP_TOKEN", "s3cr3t")
+		_, err := config.Parse([]byte("server:\n  control_tcp: not-a-host-port\n"))
+		if err == nil {
+			t.Fatalf("expected error for invalid control_tcp address")
+		}
+		_, err = config.Parse([]byte("server:\n  control_tcp: 127.0.0.1:99999\n"))
+		if err == nil {
+			t.Fatalf("expected error for out-of-range control_tcp port")
+		}
+	})
+
+	t.Run("explicit empty token env fails without fallback", func(t *testing.T) {
+		t.Setenv("CUSTOM_CTRL_TOK", "")
+		t.Setenv("AID_CONTROL_TCP_TOKEN", "fallback-global")
+		cfg, err := config.Parse([]byte(`
+server:
+  control_tcp: 127.0.0.1:4001
+  control_tcp_token: fallback-inline
+  control_tcp_token_env: CUSTOM_CTRL_TOK
+`))
+		if err == nil {
+			t.Fatalf("expected error when explicit control_tcp_token_env is unset/empty, got token=%q", cfg.Server.ResolveControlTCPToken())
+		}
+	})
+
+	t.Run("explicit populated token env wins", func(t *testing.T) {
+		t.Setenv("CUSTOM_CTRL_TOK", "env-tok-123")
+		t.Setenv("AID_CONTROL_TCP_TOKEN", "global-tok")
+		cfg, err := config.Parse([]byte(`
+server:
+  control_tcp: 127.0.0.1:4001
+  control_tcp_token: inline-tok
+  control_tcp_token_env: CUSTOM_CTRL_TOK
+`))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := cfg.Server.ResolveControlTCPToken(); got != "env-tok-123" {
+			t.Fatalf("ResolveControlTCPToken() = %q, want env-tok-123", got)
+		}
+	})
+
+	t.Run("inline token and global env fallback", func(t *testing.T) {
+		t.Setenv("AID_CONTROL_TCP_TOKEN", "global-tok")
+		cfgInline, err := config.Parse([]byte(`
+server:
+  control_tcp: 127.0.0.1:4001
+  control_tcp_token: inline-tok
+`))
+		if err != nil {
+			t.Fatalf("inline token Parse: %v", err)
+		}
+		if got := cfgInline.Server.ResolveControlTCPToken(); got != "inline-tok" {
+			t.Fatalf("inline ResolveControlTCPToken() = %q, want inline-tok", got)
+		}
+		cfgEnv, err := config.Parse([]byte("server:\n  control_tcp: 127.0.0.1:4001\n"))
+		if err != nil {
+			t.Fatalf("global env Parse: %v", err)
+		}
+		if got := cfgEnv.Server.ResolveControlTCPToken(); got != "global-tok" {
+			t.Fatalf("global ResolveControlTCPToken() = %q, want global-tok", got)
+		}
+	})
+
+	t.Run("whitespace inside token rejected", func(t *testing.T) {
+		t.Setenv("AID_CONTROL_TCP_TOKEN", "")
+		for _, tok := range []string{"bad token", "bad\ttoken", "bad\ntoken"} {
+			cfg := config.DefaultConfig()
+			cfg.Server.ControlTCP = "127.0.0.1:4001"
+			cfg.Server.ControlTCPToken = tok
+			if err := config.Validate(cfg); err == nil {
+				t.Fatalf("expected error for whitespace token %q", tok)
+			}
+		}
+	})
+
+	t.Run("disabled control_tcp does not require token", func(t *testing.T) {
+		t.Setenv("AID_CONTROL_TCP_TOKEN", "")
+		if _, err := config.Parse([]byte("server:\n  proxy_listen: 127.0.0.1:4000\n")); err != nil {
+			t.Fatalf("unexpected error when control_tcp unset: %v", err)
+		}
+	})
+}

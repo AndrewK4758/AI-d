@@ -50,3 +50,33 @@ alias(
     actual = "//dist:package",
     visibility = ["//visibility:public"],
 )
+
+test_suite(
+    name = "check",
+    tests = [
+        "//backend/evals:evals_test",
+        "//backend/internal/config:config_test",
+        "//backend/internal/control:control_test",
+        "//backend/internal/eval:eval_test",
+        "//backend/internal/gateway:gateway_test",
+        "//backend/internal/gateway/cassette:cassette_test",
+        "//backend/internal/gateway/dialect:dialect_test",
+        "//backend/internal/gateway/guard:guard_test",
+        "//backend/internal/gateway/ir:ir_test",
+        "//backend/internal/gateway/repair:repair_test",
+        "//backend/internal/gateway/scheduler:scheduler_test",
+        "//backend/internal/runtime:runtime_test",
+        "//backend/internal/runtime/adkstore:adkstore_test",
+        "//backend/internal/runtime/policy:policy_test",
+        "//backend/internal/runtime/sandbox:sandbox_test",
+        "//backend/internal/runtime/tools:tools_test",
+        "//backend/internal/store/sqlite:sqlite_test",
+        "//backend/pkg/aidclient:aidclient_test",
+        "//contracts:drift_test",
+        "//dist:install_test",
+        "//dist:package_test",
+        "//tui:e2e_autospawn_test",
+        "//tui:tui_test",
+    ],
+    visibility = ["//visibility:public"],
+)

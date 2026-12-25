@@ -1137,6 +1137,39 @@ type Session struct {
 // SessionStatus defines model for Session.Status.
 type SessionStatus string
 
+// SessionExportArtifact defines model for SessionExportArtifact.
+type SessionExportArtifact struct {
+	ArtifactId  string `json:"artifact_id"`
+	ByteSize    int64  `json:"byte_size"`
+	CreatedAtNs int64  `json:"created_at_ns"`
+	MimeType    string `json:"mime_type"`
+	Sha256      string `json:"sha256"`
+	SummaryText string `json:"summary_text"`
+}
+
+// SessionExportEvent defines model for SessionExportEvent.
+type SessionExportEvent struct {
+	Author       string `json:"author"`
+	CreatedAtNs  int64  `json:"created_at_ns"`
+	EventId      int64  `json:"event_id"`
+	InvocationId string `json:"invocation_id"`
+	IsCheckpoint bool   `json:"is_checkpoint"`
+	Kind         string `json:"kind"`
+	PayloadJson  string `json:"payload_json"`
+	TokenCount   int64  `json:"token_count"`
+}
+
+// SessionExportResponse defines model for SessionExportResponse.
+type SessionExportResponse struct {
+	Approvals     []ApprovalAuditEntry    `json:"approvals"`
+	Artifacts     []SessionExportArtifact `json:"artifacts"`
+	Events        []SessionExportEvent    `json:"events"`
+	ExportedAtNs  int64                   `json:"exported_at_ns"`
+	SchemaVersion int64                   `json:"schema_version"`
+	Session       Session                 `json:"session"`
+	Turns         []SessionTurn           `json:"turns"`
+}
+
 // SessionListResponse defines model for SessionListResponse.
 type SessionListResponse struct {
 	Sessions []Session `json:"sessions"`
@@ -1392,6 +1425,9 @@ type ServerInterface interface {
 	// CompactSession Manually compact older session events into a persisted checkpoint summary
 	// (POST /v1/sessions/{session_id}/compact)
 	CompactSession(w http.ResponseWriter, r *http.Request, sessionId string)
+	// ExportSession Export a scrubbed session bundle (metadata, turns, events, artifacts, approvals)
+	// (GET /v1/sessions/{session_id}/export)
+	ExportSession(w http.ResponseWriter, r *http.Request, sessionId string)
 	// ForkSession Fork a session copying its state and event history without duplicating artifacts
 	// (POST /v1/sessions/{session_id}/fork)
 	ForkSession(w http.ResponseWriter, r *http.Request, sessionId string)
@@ -1997,6 +2033,32 @@ func (siw *ServerInterfaceWrapper) CompactSession(w http.ResponseWriter, r *http
 	handler.ServeHTTP(w, r)
 }
 
+// ExportSession operation middleware
+func (siw *ServerInterfaceWrapper) ExportSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "session_id" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "session_id", r.PathValue("session_id"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "session_id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ExportSession(w, r, sessionId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ForkSession operation middleware
 func (siw *ServerInterfaceWrapper) ForkSession(w http.ResponseWriter, r *http.Request) {
 
@@ -2341,6 +2403,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/snapshot", wrapper.GetSessionSnapshot)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/sessions/{session_id}/compact", wrapper.CompactSession)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/sessions/{session_id}/fork", wrapper.ForkSession)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/sessions/{session_id}/export", wrapper.ExportSession)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/budgets", wrapper.GetBudgets)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/approvals/audit", wrapper.ListApprovalAudit)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/evals", wrapper.ListEvals)

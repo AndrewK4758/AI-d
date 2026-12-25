@@ -1,3 +1,5 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
 filegroup(
     name = "cassettes",
     srcs = glob(["cassettes/*.jsonl"]),
@@ -7,5 +9,29 @@ filegroup(
 filegroup(
     name = "suites",
     srcs = glob(["suites/*.yaml"]),
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "replay",
+    tests = ["//backend/evals:evals_test"],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "live_matrix",
+    srcs = ["live_matrix.sh"],
+    data = [
+        ":cassettes",
+        ":suites",
+        "//backend/cmd/aidd",
+    ],
+    env = {
+        "AIDD_BIN": "$(rootpath //backend/cmd/aidd)",
+    },
+    tags = [
+        "external",
+        "manual",
+    ],
     visibility = ["//visibility:public"],
 )

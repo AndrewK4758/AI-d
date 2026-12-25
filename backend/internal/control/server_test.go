@@ -4,14 +4,21 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +26,7 @@ import (
 	"github.com/ak/aid/backend/internal/control"
 	"github.com/ak/aid/backend/internal/control/controlapi"
 	"github.com/ak/aid/backend/internal/runtime"
+	"github.com/ak/aid/backend/internal/store"
 	"github.com/ak/aid/backend/internal/store/sqlite"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -762,5 +770,672 @@ func TestControlServerWorkspaceAndContextDirs(t *testing.T) {
 	_ = poResp.Body.Close()
 	if cfg2.Sandbox.ExtraDirs == nil || len(*cfg2.Sandbox.ExtraDirs) != 1 || !cfg2.Sandbox.AllowNetwork {
 		t.Fatalf("expected extra_dirs preserved when omitted, got %+v", cfg2.Sandbox)
+	}
+}
+
+func TestControlTCPBearerAuthAndUDSUnaffected(t *testing.T) {
+	dir := shortTempDir(t)
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	persisted := config.DefaultConfig()
+	persisted.Server.ProxyListen = "127.0.0.1:4000"
+	persisted.Server.ControlTCP = ""
+	if err := config.Save(cfgPath, persisted); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+	persistedServer := persisted.Server
+
+	runtimeCfg := persisted
+	runtimeCfg.Server.ControlTCP = "127.0.0.1:0"
+	runtimeCfg.Server.ControlTCPToken = "super-secret-tcp-token-xyz"
+
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:           "127.0.0.1:4000",
+		ControlSocket:         filepath.Join(dir, "daemon.sock"),
+		Config:                runtimeCfg,
+		PersistedServerConfig: &persistedServer,
+		ConfigPath:            cfgPath,
+		Store:                 db,
+		Broker:                control.NewEventBroker(32),
+	})
+
+	for _, badTok := range []string{"", "   ", "has space", "has\ttab", "has\nnewline"} {
+		if _, err := srv.TCPHandler(badTok); err == nil {
+			t.Fatalf("TCPHandler(%q) expected error, got nil", badTok)
+		}
+		if _, err := control.RequireBearerToken(badTok, http.NotFoundHandler()); err == nil {
+			t.Fatalf("RequireBearerToken(%q) expected error, got nil", badTok)
+		}
+	}
+
+	const validToken = "super-secret-tcp-token-xyz"
+	tcpHandler, err := srv.TCPHandler(validToken)
+	if err != nil {
+		t.Fatalf("TCPHandler valid token: %v", err)
+	}
+	tcpSrv := httptest.NewServer(tcpHandler)
+	defer tcpSrv.Close()
+
+	// Unauthenticated TCP requests must return 401 with WWW-Authenticate header.
+	authCases := []struct {
+		name   string
+		path   string
+		header string
+	}{
+		{"missing header healthz", "/healthz", ""},
+		{"missing header sessions", "/v1/sessions", ""},
+		{"missing header events", "/v1/events", ""},
+		{"wrong scheme", "/healthz", "Basic " + validToken},
+		{"empty bearer", "/healthz", "Bearer "},
+		{"wrong token", "/healthz", "Bearer wrong-token"},
+		{"query param rejected", "/healthz?token=" + validToken, ""},
+	}
+	for _, tc := range authCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodGet, tcpSrv.URL+tc.path, nil)
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s: %v", tc.path, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", resp.StatusCode)
+			}
+			if wa := resp.Header.Get("WWW-Authenticate"); !strings.Contains(wa, "Bearer") {
+				t.Fatalf("WWW-Authenticate = %q, want Bearer realm", wa)
+			}
+		})
+	}
+
+	// Valid bearer token (case-insensitive scheme) succeeds on /healthz, /v1/sessions, and /v1/events.
+	for _, tc := range []struct {
+		path   string
+		scheme string
+	}{
+		{"/healthz", "Bearer"},
+		{"/v1/sessions", "bearer"},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, tcpSrv.URL+tc.path, nil)
+		req.Header.Set("Authorization", tc.scheme+" "+validToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("auth GET %s: %v", tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("auth GET %s status = %d, want 200", tc.path, resp.StatusCode)
+		}
+	}
+
+	evCtx, evCancel := context.WithCancel(context.Background())
+	evReq, _ := http.NewRequestWithContext(evCtx, http.MethodGet, tcpSrv.URL+"/v1/events", nil)
+	evReq.Header.Set("Authorization", "Bearer "+validToken)
+	evResp, err := http.DefaultClient.Do(evReq)
+	if err != nil {
+		evCancel()
+		t.Fatalf("auth GET /v1/events: %v", err)
+	}
+	if evResp.StatusCode != http.StatusOK || !strings.HasPrefix(evResp.Header.Get("Content-Type"), "text/event-stream") {
+		evCancel()
+		_ = evResp.Body.Close()
+		t.Fatalf("auth GET /v1/events got status=%d ct=%q", evResp.StatusCode, evResp.Header.Get("Content-Type"))
+	}
+	evCancel()
+	_ = evResp.Body.Close()
+
+	// GET /v1/config must never leak ControlTCPToken, and PUT /v1/config must not persist transient CLI ControlTCP.
+	cfgReq, _ := http.NewRequest(http.MethodGet, tcpSrv.URL+"/v1/config", nil)
+	cfgReq.Header.Set("Authorization", "Bearer "+validToken)
+	cfgResp, err := http.DefaultClient.Do(cfgReq)
+	if err != nil {
+		t.Fatalf("GET /v1/config: %v", err)
+	}
+	var rawCfgBuf bytes.Buffer
+	_, _ = rawCfgBuf.ReadFrom(cfgResp.Body)
+	_ = cfgResp.Body.Close()
+	if strings.Contains(rawCfgBuf.String(), validToken) {
+		t.Fatalf("GET /v1/config leaked control_tcp_token")
+	}
+
+	putReq, _ := http.NewRequest(http.MethodPut, tcpSrv.URL+"/v1/config", strings.NewReader(`{"guardrails":{"secret_mode":"redact","reversible_memory_map":true,"max_repair_buffer_bytes":262144,"tag_lookahead_bytes":32,"retry_on_malformed_tool":false}}`))
+	putReq.Header.Set("Authorization", "Bearer "+validToken)
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /v1/config: resp=%v err=%v", putResp, err)
+	}
+	_ = putResp.Body.Close()
+	savedBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile config: %v", err)
+	}
+	savedText := string(savedBytes)
+	if strings.Contains(savedText, validToken) || strings.Contains(savedText, "control_tcp: 127.0.0.1:0") {
+		t.Fatalf("PUT /v1/config persisted transient CLI control_tcp or token:\n%s", savedText)
+	}
+
+	// UDS listener remains unaffected (no Authorization header needed).
+	sockPath := filepath.Join(dir, "daemon.sock")
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	udsSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = udsSrv.Serve(ln) }()
+	defer func() { _ = udsSrv.Close() }()
+
+	udsClient := unixHTTPClient(sockPath)
+	udsResp, err := udsClient.Get("http://unix/healthz")
+	if err != nil {
+		t.Fatalf("UDS GET /healthz: %v", err)
+	}
+	_ = udsResp.Body.Close()
+	if udsResp.StatusCode != http.StatusOK {
+		t.Fatalf("UDS GET /healthz status = %d, want 200", udsResp.StatusCode)
+	}
+}
+
+type testWSClient struct {
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+func dialWSRaw(t *testing.T, network, addr, path string, headers map[string]string, pipelined []byte) (*testWSClient, string, int, error) {
+	t.Helper()
+	conn, err := net.DialTimeout(network, addr, 3*time.Second)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	keyBytes := make([]byte, 16)
+	_, _ = rand.Read(keyBytes)
+	wsKey := base64.StdEncoding.EncodeToString(keyBytes)
+	if k, ok := headers["Sec-WebSocket-Key"]; ok {
+		wsKey = k
+	}
+	var req strings.Builder
+	req.WriteString("GET " + path + " HTTP/1.1\r\n")
+	req.WriteString("Host: localhost\r\n")
+	if _, ok := headers["Connection"]; !ok {
+		req.WriteString("Connection: Upgrade\r\n")
+	}
+	if _, ok := headers["Upgrade"]; !ok {
+		req.WriteString("Upgrade: websocket\r\n")
+	}
+	if _, ok := headers["Sec-WebSocket-Version"]; !ok {
+		req.WriteString("Sec-WebSocket-Version: 13\r\n")
+	}
+	req.WriteString("Sec-WebSocket-Key: " + wsKey + "\r\n")
+	for k, v := range headers {
+		if k == "Sec-WebSocket-Key" {
+			continue
+		}
+		req.WriteString(k + ": " + v + "\r\n")
+	}
+	req.WriteString("\r\n")
+	if len(pipelined) > 0 {
+		req.Write(pipelined)
+	}
+	if _, err := conn.Write([]byte(req.String())); err != nil {
+		_ = conn.Close()
+		return nil, "", 0, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		_ = conn.Close()
+		return nil, "", 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		_ = conn.Close()
+		return nil, string(bodyBytes), resp.StatusCode, nil
+	}
+	sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-958C-85AB70A47371"))
+	wantAccept := base64.StdEncoding.EncodeToString(sum[:])
+	if got := resp.Header.Get("Sec-WebSocket-Accept"); got != wantAccept {
+		_ = conn.Close()
+		return nil, "", resp.StatusCode, fmt.Errorf("Sec-WebSocket-Accept = %q, want %q", got, wantAccept)
+	}
+	return &testWSClient{conn: conn, br: br}, "", resp.StatusCode, nil
+}
+
+func makeClientWSFrame(fin bool, opcode byte, masked bool, payload []byte) []byte {
+	var buf bytes.Buffer
+	b0 := opcode & 0x0f
+	if fin {
+		b0 |= 0x80
+	}
+	buf.WriteByte(b0)
+	var maskBit byte
+	if masked {
+		maskBit = 0x80
+	}
+	switch {
+	case len(payload) < 126:
+		buf.WriteByte(maskBit | byte(len(payload)))
+	case len(payload) <= 65535:
+		buf.WriteByte(maskBit | 126)
+		var ext [2]byte
+		binary.BigEndian.PutUint16(ext[:], uint16(len(payload)))
+		buf.Write(ext[:])
+	default:
+		buf.WriteByte(maskBit | 127)
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(len(payload)))
+		buf.Write(ext[:])
+	}
+	if masked {
+		mask := [4]byte{0x12, 0x34, 0x56, 0x78}
+		buf.Write(mask[:])
+		for i, b := range payload {
+			buf.WriteByte(b ^ mask[i%4])
+		}
+	} else {
+		buf.Write(payload)
+	}
+	return buf.Bytes()
+}
+
+func (c *testWSClient) writeFrame(fin bool, opcode byte, masked bool, payload []byte) error {
+	_, err := c.conn.Write(makeClientWSFrame(fin, opcode, masked, payload))
+	return err
+}
+
+func (c *testWSClient) readFrame(t *testing.T) (byte, []byte) {
+	t.Helper()
+	_ = c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var hdr [2]byte
+	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+		t.Fatalf("read ws hdr: %v", err)
+	}
+	opcode := hdr[0] & 0x0f
+	if hdr[1]&0x80 != 0 {
+		t.Fatalf("server frame must not be masked")
+	}
+	length := uint64(hdr[1] & 0x7f)
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+			t.Fatalf("read ws len16: %v", err)
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+			t.Fatalf("read ws len64: %v", err)
+		}
+		length = binary.BigEndian.Uint64(ext[:])
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(c.br, payload); err != nil {
+		t.Fatalf("read ws payload: %v", err)
+	}
+	return opcode, payload
+}
+
+func TestEventsWebSocketReplayFilterControlAndSecurity(t *testing.T) {
+	dir := shortTempDir(t)
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	broker := control.NewEventBroker(64)
+	ev1 := broker.Publish("alpha.evt", "t1", "s1", "r1", map[string]any{"n": 1})
+	broker.Publish("beta.evt", "t2", "s1", "r1", map[string]any{"n": 2})
+	broker.Publish("alpha.evt", "t3", "s1", "r1", map[string]any{"n": 3})
+
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:   "127.0.0.1:4000",
+		ControlSocket: filepath.Join(dir, "daemon.sock"),
+		Store:         db,
+		Broker:        broker,
+	})
+
+	const tok = "ws-bearer-secret"
+	tcpHandler, err := srv.TCPHandler(tok)
+	if err != nil {
+		t.Fatalf("TCPHandler: %v", err)
+	}
+	tcpSrv := httptest.NewServer(tcpHandler)
+	defer tcpSrv.Close()
+	tcpAddr := strings.TrimPrefix(tcpSrv.URL, "http://")
+
+	sockPath := filepath.Join(dir, "daemon.sock")
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	udsSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = udsSrv.Serve(ln) }()
+	defer func() { _ = udsSrv.Close() }()
+
+	// 1. Handshake rejections (auth, version, key, origin, after_seq).
+	rejectCases := []struct {
+		name    string
+		path    string
+		headers map[string]string
+		want    int
+	}{
+		{"tcp missing bearer", "/v1/events", nil, http.StatusUnauthorized},
+		{"tcp wrong bearer", "/v1/events", map[string]string{"Authorization": "Bearer wrong"}, http.StatusUnauthorized},
+		{"bad ws version", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Sec-WebSocket-Version": "12"}, http.StatusUpgradeRequired},
+		{"bad ws key", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Sec-WebSocket-Key": "not-16-bytes"}, http.StatusBadRequest},
+		{"bad after_seq", "/v1/events?after_seq=abc", map[string]string{"Authorization": "Bearer " + tok}, http.StatusBadRequest},
+		{"evil origin", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Origin": "https://evil.example"}, http.StatusForbidden},
+		{"userinfo origin", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Origin": "http://user@127.0.0.1:3000"}, http.StatusForbidden},
+		{"empty origin", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Origin": ""}, http.StatusForbidden},
+		{"bad scheme origin", "/v1/events", map[string]string{"Authorization": "Bearer " + tok, "Origin": "ftp://127.0.0.1:3000"}, http.StatusForbidden},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, code, err := dialWSRaw(t, "tcp", tcpAddr, tc.path, tc.headers, nil)
+			if err != nil {
+				t.Fatalf("dialWSRaw error: %v", err)
+			}
+			if code != tc.want {
+				t.Fatalf("status = %d, want %d", code, tc.want)
+			}
+		})
+	}
+
+	// 2. TCP WS upgrade with Connection: keep-alive, Upgrade + loopback Origin + after_seq + topics replay & live stream.
+	wsTCP, _, code, err := dialWSRaw(t, "tcp", tcpAddr,
+		fmt.Sprintf("/v1/events?after_seq=%d&topics=alpha.evt", ev1.Seq),
+		map[string]string{
+			"Authorization": "Bearer " + tok,
+			"Connection":    "keep-alive, Upgrade",
+			"Origin":        "http://127.0.0.1:3000",
+		},
+		nil,
+	)
+	if err != nil || code != http.StatusSwitchingProtocols {
+		t.Fatalf("TCP WS upgrade failed: code=%d err=%v", code, err)
+	}
+	defer func() { _ = wsTCP.conn.Close() }()
+
+	op, raw := wsTCP.readFrame(t)
+	if op != 0x1 {
+		t.Fatalf("opcode = %d, want 1 (text)", op)
+	}
+	var gotEv control.Event
+	if err := json.Unmarshal(raw, &gotEv); err != nil {
+		t.Fatalf("unmarshal replay event: %v", err)
+	}
+	if gotEv.Topic != "alpha.evt" || gotEv.Seq != 3 {
+		t.Fatalf("replayed event = %+v, want seq=3 topic=alpha.evt", gotEv)
+	}
+
+	// Live publish: beta filtered out, alpha delivered.
+	broker.Publish("beta.evt", "t4", "s1", "r1", map[string]any{"n": 4})
+	broker.Publish("alpha.evt", "t5", "s1", "r1", map[string]any{"n": 5})
+	op, raw = wsTCP.readFrame(t)
+	if op != 0x1 {
+		t.Fatalf("live opcode = %d, want 1", op)
+	}
+	if err := json.Unmarshal(raw, &gotEv); err != nil {
+		t.Fatalf("unmarshal live event: %v", err)
+	}
+	if gotEv.Topic != "alpha.evt" || gotEv.Seq != 5 {
+		t.Fatalf("live event = %+v, want seq=5 topic=alpha.evt", gotEv)
+	}
+
+	// Ping -> Pong echo with identical payload.
+	if err := wsTCP.writeFrame(true, 0x9, true, []byte("ping-hi")); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	op, pong := wsTCP.readFrame(t)
+	if op != 0xA || string(pong) != "ping-hi" {
+		t.Fatalf("pong = (op=%d, %q), want (10, ping-hi)", op, string(pong))
+	}
+
+	// Client Close echoed cleanly.
+	closePayload := []byte{0x03, 0xe8} // 1000
+	if err := wsTCP.writeFrame(true, 0x8, true, closePayload); err != nil {
+		t.Fatalf("write close: %v", err)
+	}
+	op, echoed := wsTCP.readFrame(t)
+	if op != 0x8 || len(echoed) < 2 || binary.BigEndian.Uint16(echoed[:2]) != 1000 {
+		t.Fatalf("close echo = (op=%d, %v), want close 1000", op, echoed)
+	}
+
+	// 3. UDS WS upgrade with pipelined Ping frame preserved via bufio.Reader.
+	pipelinedPing := makeClientWSFrame(true, 0x9, true, []byte("pipe"))
+	wsUDS, _, code, err := dialWSRaw(t, "unix", sockPath, "/v1/events?after_seq=999", map[string]string{"Origin": "http://[::1]:5173"}, pipelinedPing)
+	if err != nil || code != http.StatusSwitchingProtocols {
+		t.Fatalf("UDS WS upgrade failed: code=%d err=%v", code, err)
+	}
+	op, pong = wsUDS.readFrame(t)
+	if op != 0xA || string(pong) != "pipe" {
+		t.Fatalf("pipelined pong = (op=%d, %q), want (10, pipe)", op, string(pong))
+	}
+
+	// Graceful CloseWebSockets sends Close 1001.
+	srv.CloseWebSockets()
+	op, payload := wsUDS.readFrame(t)
+	if op != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != 1001 {
+		t.Fatalf("shutdown close = (op=%d, %v), want close 1001", op, payload)
+	}
+	_ = wsUDS.conn.Close()
+
+	// 4. Protocol violations: unmasked frame, fragmented control frame, >125B control frame -> 1002; >64KiB -> 1009.
+	protoCases := []struct {
+		name     string
+		frame    []byte
+		wantCode uint16
+	}{
+		{"unmasked ping", makeClientWSFrame(true, 0x9, false, []byte("x")), 1002},
+		{"fragmented ping", makeClientWSFrame(false, 0x9, true, []byte("x")), 1002},
+		{"oversized ping", makeClientWSFrame(true, 0x9, true, bytes.Repeat([]byte("a"), 126)), 1002},
+		{"oversized text", makeClientWSFrame(true, 0x1, true, bytes.Repeat([]byte("a"), 65537)), 1009},
+	}
+	for _, tc := range protoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, _, code, err := dialWSRaw(t, "unix", sockPath, "/v1/events?after_seq=999", nil, nil)
+			if err != nil || code != http.StatusSwitchingProtocols {
+				t.Fatalf("upgrade failed: code=%d err=%v", code, err)
+			}
+			defer func() { _ = ws.conn.Close() }()
+			// Fast-fail servers send Close 1009 and close after reading the oversized length header,
+			// so the client's remaining payload write may legitimately hit EPIPE/ECONNRESET.
+			if _, err := ws.conn.Write(tc.frame); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
+				t.Fatalf("write frame: %v", err)
+			}
+			op, p := ws.readFrame(t)
+			if op != 0x8 || len(p) < 2 || binary.BigEndian.Uint16(p[:2]) != tc.wantCode {
+				t.Fatalf("got (op=%d, payload=%v), want close %d", op, p, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestExportSessionScrubsSecretsAndOmitsStoragePath(t *testing.T) {
+	dir := shortTempDir(t)
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	canary := "sk-proj-TestCanarySecretValue1234567890abcd"
+	ses, err := db.CreateSession(ctx, store.CreateSessionParams{
+		Title:         "Export with " + canary,
+		AgentName:     "coder",
+		WorkspaceRoot: dir,
+		PolicyProfile: "default-strict",
+		StateJSON:     `{"api_key":"` + canary + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := db.AppendADKEvent(ctx, store.ADKEventRecord{
+		SessionID:    ses.SessionID,
+		InvocationID: "inv_1",
+		Author:       "user",
+		Kind:         "message",
+		PayloadJSON:  `{"text":"token=` + canary + `"}`,
+		TokenCount:   12,
+		CreatedAtNS:  time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("AppendADKEvent: %v", err)
+	}
+	if err := db.RecordArtifact(ctx, store.ArtifactRecord{
+		ArtifactID:  "art_1",
+		SessionID:   ses.SessionID,
+		SHA256:      "deadbeef",
+		MimeType:    "text/plain",
+		ByteSize:    42,
+		StoragePath: "/secret/host/path/art_1.bin",
+		SummaryText: "summary contains " + canary,
+		CreatedAtNS: time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("RecordArtifact: %v", err)
+	}
+	if err := db.InsertApprovalAudit(ctx, store.ApprovalAuditRecord{
+		ApprovalID:     "apr_1",
+		SessionID:      ses.SessionID,
+		ToolName:       "shell_exec",
+		CapabilityTier: "exec_shell",
+		ArgsSummary:    "curl -H 'Authorization: Bearer " + canary + "'",
+		Decision:       "deny",
+		DecidedBy:      "tui",
+		Reason:         "leaked " + canary,
+		CreatedAtNS:    time.Now().UnixNano(),
+		DecidedAtNS:    time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("InsertApprovalAudit: %v", err)
+	}
+
+	// Gateway == nil exercises the fail-closed default ModeRedact scanner fallback.
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:   "127.0.0.1:4000",
+		ControlSocket: filepath.Join(dir, "daemon.sock"),
+		Store:         db,
+		Broker:        control.NewEventBroker(16),
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unknown session -> 404 session_not_found.
+	nfResp, err := http.Get(ts.URL + "/v1/sessions/does-not-exist/export")
+	if err != nil {
+		t.Fatalf("GET missing export: %v", err)
+	}
+	var nfBody controlapi.ErrorResponse
+	_ = json.NewDecoder(nfResp.Body).Decode(&nfBody)
+	_ = nfResp.Body.Close()
+	if nfResp.StatusCode != http.StatusNotFound || nfBody.Error != "session_not_found" {
+		t.Fatalf("missing export got status=%d err=%q, want 404 session_not_found", nfResp.StatusCode, nfBody.Error)
+	}
+
+	// 2. Existing session -> 200, schema_version=1, canary scrubbed across all fields, no storage_path.
+	resp, err := http.Get(ts.URL + "/v1/sessions/" + ses.SessionID + "/export")
+	if err != nil {
+		t.Fatalf("GET export: %v", err)
+	}
+	rawBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET export status=%d body=%s", resp.StatusCode, string(rawBytes))
+	}
+	rawText := string(rawBytes)
+	if strings.Contains(rawText, canary) {
+		t.Fatalf("export leaked canary secret:\n%s", rawText)
+	}
+	if strings.Contains(rawText, "storage_path") || strings.Contains(rawText, "/secret/host/path/art_1.bin") {
+		t.Fatalf("export leaked host storage_path:\n%s", rawText)
+	}
+	if !strings.Contains(rawText, "[REDACTED:") {
+		t.Fatalf("expected [REDACTED:...] markers in scrubbed export:\n%s", rawText)
+	}
+
+	var exp controlapi.SessionExportResponse
+	if err := json.Unmarshal(rawBytes, &exp); err != nil {
+		t.Fatalf("unmarshal SessionExportResponse: %v", err)
+	}
+	if exp.SchemaVersion != 1 || exp.ExportedAtNs <= 0 {
+		t.Fatalf("unexpected metadata: schema=%d exported_at=%d", exp.SchemaVersion, exp.ExportedAtNs)
+	}
+	if exp.Session.SessionId != ses.SessionID || len(exp.Events) != 1 || len(exp.Artifacts) != 1 || len(exp.Approvals) != 1 {
+		t.Fatalf("unexpected bundle counts: events=%d artifacts=%d approvals=%d", len(exp.Events), len(exp.Artifacts), len(exp.Approvals))
+	}
+	if exp.Turns == nil {
+		t.Fatalf("expected non-nil empty turns array")
+	}
+}
+
+func TestEventsWebSocketBaseContextCancelSendsClose1001WithoutDeadlock(t *testing.T) {
+	dir := shortTempDir(t)
+	db, err := sqlite.Open(context.Background(), filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:   "127.0.0.1:4000",
+		ControlSocket: filepath.Join(dir, "daemon.sock"),
+		Store:         db,
+		Broker:        control.NewEventBroker(16),
+	})
+
+	// Repeat to cover both select arms (r.Context().Done() and connCtx.Done()).
+	for i := 0; i < 20; i++ {
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		handlerDone := make(chan struct{})
+		base := srv.Handler()
+		wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			base.ServeHTTP(w, r)
+		})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			reqCancel()
+			t.Fatalf("iter %d net.Listen: %v", i, err)
+		}
+		hs := &http.Server{
+			Handler:     wrapped,
+			BaseContext: func(net.Listener) context.Context { return reqCtx },
+		}
+		go func() { _ = hs.Serve(ln) }()
+
+		ws, _, code, err := dialWSRaw(t, "tcp", ln.Addr().String(), "/v1/events?after_seq=999", nil, nil)
+		if err != nil || code != http.StatusSwitchingProtocols {
+			reqCancel()
+			_ = hs.Close()
+			t.Fatalf("iter %d dialWSRaw: code=%d err=%v", i, code, err)
+		}
+
+		// Cancel request context directly WITHOUT calling srv.CloseWebSockets().
+		reqCancel()
+		op, payload := ws.readFrame(t)
+		if op != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != 1001 {
+			_ = ws.conn.Close()
+			_ = hs.Close()
+			t.Fatalf("iter %d close frame = (op=%d, payload=%v), want close 1001", i, op, payload)
+		}
+		_ = ws.conn.Close()
+
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			_ = hs.Close()
+			t.Fatalf("iter %d handleEventsWS deadlocked after r.Context() cancel", i)
+		}
+		_ = hs.Close()
 	}
 }

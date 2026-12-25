@@ -314,6 +314,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{session_id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export a scrubbed session bundle (metadata, turns, events, artifacts, approvals) */
+        get: operations["exportSession"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/budgets": {
         parameters: {
             query?: never;
@@ -587,6 +604,40 @@ export interface components {
             queued: components["schemas"]["RunSummary"][];
             pending_approvals: components["schemas"]["ApprovalRequest"][];
             turns: components["schemas"]["SessionTurn"][];
+        };
+        SessionExportEvent: {
+            /** Format: int64 */
+            event_id: number;
+            invocation_id: string;
+            author: string;
+            kind: string;
+            payload_json: string;
+            /** Format: int64 */
+            token_count: number;
+            is_checkpoint: boolean;
+            /** Format: int64 */
+            created_at_ns: number;
+        };
+        SessionExportArtifact: {
+            artifact_id: string;
+            sha256: string;
+            mime_type: string;
+            /** Format: int64 */
+            byte_size: number;
+            summary_text: string;
+            /** Format: int64 */
+            created_at_ns: number;
+        };
+        SessionExportResponse: {
+            /** Format: int64 */
+            schema_version: number;
+            /** Format: int64 */
+            exported_at_ns: number;
+            session: components["schemas"]["Session"];
+            turns: components["schemas"]["SessionTurn"][];
+            events: components["schemas"]["SessionExportEvent"][];
+            artifacts: components["schemas"]["SessionExportArtifact"][];
+            approvals: components["schemas"]["ApprovalAuditEntry"][];
         };
         CreateSessionRequest: {
             parent_id?: string;
@@ -1844,6 +1895,46 @@ export interface operations {
             };
             /** @description Parent session not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    exportSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Scrubbed session export bundle */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionExportResponse"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal storage or redaction error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

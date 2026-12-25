@@ -134,6 +134,8 @@ func cmdServe(args []string) error {
 	suitesDir := fs.String("suites-dir", defaultSuitesDir(), "Directory for YAML eval suites")
 	sandboxMode := fs.String("sandbox-mode", "", "Override sandbox mode (strict or policy-only)")
 	proxyListen := fs.String("proxy-listen", "", "Override Plane 1 proxy listen address (empty uses config; 'none' disables)")
+	controlTCP := fs.String("control-tcp", "", "Optional authenticated TCP control-plane listen address (requires bearer token)")
+	controlTCPTokenEnv := fs.String("control-tcp-token-env", "", "Environment variable name holding the bearer token for --control-tcp")
 	a2aListen := fs.String("a2a-listen", "", "Optional TCP listen address for ADK v2 A2A server")
 	_ = fs.Bool("daemon", false, "Background spawn hint (managed by launcher)")
 	if err := fs.Parse(args); err != nil {
@@ -144,17 +146,31 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	persistedServerCfg := cfg.Server
 	if *sandboxMode != "" {
 		cfg.Sandbox.Mode = *sandboxMode
-		if err := config.Validate(cfg); err != nil {
-			return err
-		}
 	}
 	if *proxyListen != "" {
 		if *proxyListen == "none" {
 			cfg.Server.ProxyListen = ""
 		} else {
 			cfg.Server.ProxyListen = *proxyListen
+		}
+	}
+	if *controlTCP != "" {
+		cfg.Server.ControlTCP = *controlTCP
+	}
+	if *controlTCPTokenEnv != "" {
+		cfg.Server.ControlTCPTokenEnv = *controlTCPTokenEnv
+	}
+	if err := config.Validate(cfg); err != nil {
+		return err
+	}
+	var tcpToken string
+	if strings.TrimSpace(cfg.Server.ControlTCP) != "" {
+		tcpToken = cfg.Server.ResolveControlTCPToken()
+		if tcpToken == "" {
+			return errors.New("server.control_tcp requires a bearer token")
 		}
 	}
 
@@ -248,25 +264,49 @@ func cmdServe(args []string) error {
 	}
 
 	srv := control.NewServer(control.ServerConfig{
-		ProxyListen:   boundProxy,
-		ControlSocket: *socketPath,
-		Config:        cfg,
-		ConfigPath:    saveConfigPath,
-		Store:         db,
-		Broker:        broker,
-		Gateway:       gw,
-		Runtime:       rtMgr,
-		Eval:          evalEng,
-		A2AHandler:    a2aHandler,
+		ProxyListen:           boundProxy,
+		ControlSocket:         *socketPath,
+		Config:                cfg,
+		PersistedServerConfig: &persistedServerCfg,
+		ConfigPath:            saveConfigPath,
+		Store:                 db,
+		Broker:                broker,
+		Gateway:               gw,
+		Runtime:               rtMgr,
+		Eval:                  evalEng,
+		A2AHandler:            a2aHandler,
 	})
-	ctrlHTTPSrv := &http.Server{Handler: srv.Handler()}
+	baseCtx := func(net.Listener) context.Context { return ctx }
+	ctrlHTTPSrv := &http.Server{Handler: srv.Handler(), BaseContext: baseCtx}
 
-	errCh := make(chan error, 3)
+	var tcpLn net.Listener
+	var tcpHTTPSrv *http.Server
+	if strings.TrimSpace(cfg.Server.ControlTCP) != "" {
+		tcpHandler, err := srv.TCPHandler(tcpToken)
+		if err != nil {
+			return fmt.Errorf("init control tcp auth: %w", err)
+		}
+		tcpLn, err = net.Listen("tcp", cfg.Server.ControlTCP)
+		if err != nil {
+			return fmt.Errorf("listen control tcp %s: %w", cfg.Server.ControlTCP, err)
+		}
+		tcpHTTPSrv = &http.Server{Handler: tcpHandler, BaseContext: baseCtx}
+		defer func() { _ = tcpLn.Close() }()
+	}
+
+	errCh := make(chan error, 4)
 	go func() {
 		if err := ctrlHTTPSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("control server: %w", err)
 		}
 	}()
+	if tcpHTTPSrv != nil {
+		go func() {
+			if err := tcpHTTPSrv.Serve(tcpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("control tcp server: %w", err)
+			}
+		}()
+	}
 	if proxyHTTPSrv != nil {
 		go func() {
 			if err := proxyHTTPSrv.Serve(proxyLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -286,7 +326,11 @@ func cmdServe(args []string) error {
 	case err := <-errCh:
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		srv.CloseWebSockets()
 		_ = ctrlHTTPSrv.Shutdown(shutdownCtx)
+		if tcpHTTPSrv != nil {
+			_ = tcpHTTPSrv.Shutdown(shutdownCtx)
+		}
 		if proxyHTTPSrv != nil {
 			_ = proxyHTTPSrv.Shutdown(shutdownCtx)
 		}
@@ -297,12 +341,18 @@ func cmdServe(args []string) error {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		srv.CloseWebSockets()
 		if a2aHTTPSrv != nil {
 			_ = a2aHTTPSrv.Shutdown(shutdownCtx)
 		}
 		if proxyHTTPSrv != nil {
 			if err := proxyHTTPSrv.Shutdown(shutdownCtx); err != nil {
 				return fmt.Errorf("graceful proxy shutdown: %w", err)
+			}
+		}
+		if tcpHTTPSrv != nil {
+			if err := tcpHTTPSrv.Shutdown(shutdownCtx); err != nil {
+				return fmt.Errorf("graceful control tcp shutdown: %w", err)
 			}
 		}
 		if err := ctrlHTTPSrv.Shutdown(shutdownCtx); err != nil {

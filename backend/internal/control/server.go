@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,11 +14,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/control/controlapi"
 	"github.com/ak/aid/backend/internal/eval"
 	"github.com/ak/aid/backend/internal/gateway"
+	"github.com/ak/aid/backend/internal/gateway/guard"
 	"github.com/ak/aid/backend/internal/runtime"
 	"github.com/ak/aid/backend/internal/runtime/policy"
 	"github.com/ak/aid/backend/internal/runtime/tools"
@@ -27,24 +30,28 @@ import (
 const Version = "0.1.1"
 
 type ServerConfig struct {
-	ProxyListen   string
-	ControlSocket string
-	Version       string
-	Config        config.Config
-	ConfigPath    string
-	Store         store.Store
-	Broker        *EventBroker
-	Gateway       *gateway.Service
-	Runtime       *runtime.Manager
-	Eval          *eval.Engine
-	A2AHandler    http.Handler
+	ProxyListen           string
+	ControlSocket         string
+	Version               string
+	Config                config.Config
+	PersistedServerConfig *config.ServerConfig
+	ConfigPath            string
+	Store                 store.Store
+	Broker                *EventBroker
+	Gateway               *gateway.Service
+	Runtime               *runtime.Manager
+	Eval                  *eval.Engine
+	A2AHandler            http.Handler
 }
 
 type Server struct {
-	cfg       ServerConfig
-	startedAt time.Time
-	cfgMu     sync.Mutex
-	liveCfg   config.Config
+	cfg                ServerConfig
+	startedAt          time.Time
+	cfgMu              sync.Mutex
+	liveCfg            config.Config
+	persistedServerCfg config.ServerConfig
+	wsMu               sync.Mutex
+	wsConns            map[*wsConn]struct{}
 }
 
 var _ controlapi.ServerInterface = (*Server)(nil)
@@ -64,17 +71,63 @@ func NewServer(cfg ServerConfig) *Server {
 		liveCfg = config.DefaultConfig()
 		liveCfg.Server.ProxyListen = cfg.ProxyListen
 	}
-	return &Server{
-		cfg:       cfg,
-		startedAt: time.Now(),
-		liveCfg:   liveCfg,
+	persistedServerCfg := liveCfg.Server
+	if cfg.PersistedServerConfig != nil {
+		persistedServerCfg = *cfg.PersistedServerConfig
 	}
+	return &Server{
+		cfg:                cfg,
+		startedAt:          time.Now(),
+		liveCfg:            liveCfg,
+		persistedServerCfg: persistedServerCfg,
+		wsConns:            make(map[*wsConn]struct{}),
+	}
+}
+
+// RequireBearerToken enforces constant-time Bearer token authentication on next.
+// Fails loud if token is empty, contains whitespace, or next is nil.
+func RequireBearerToken(token string, next http.Handler) (http.Handler, error) {
+	if token == "" || strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+		return nil, errors.New("bearer token must be non-empty and contain no whitespace")
+	}
+	if next == nil {
+		return nil, errors.New("handler is required")
+	}
+	expected := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vals := r.Header.Values("Authorization")
+		if len(vals) != 1 {
+			writeUnauthorized(w)
+			return
+		}
+		scheme, presented, ok := strings.Cut(vals[0], " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") || presented == "" || strings.IndexFunc(presented, unicode.IsSpace) >= 0 {
+			writeUnauthorized(w)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(presented), expected) != 1 {
+			writeUnauthorized(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	}), nil
+}
+
+func writeUnauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="aid"`)
+	writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+}
+
+// TCPHandler returns the control-plane handler wrapped with mandatory
+// constant-time bearer-token authentication for TCP listeners.
+func (s *Server) TCPHandler(token string) (http.Handler, error) {
+	return RequireBearerToken(token, s.Handler())
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	controlapi.HandlerFromMux(s, mux)
-	mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
+	mux.HandleFunc("GET /v1/events", s.handleEvents)
 	if s.cfg.A2AHandler != nil {
 		mux.Handle("/.well-known/agent-card.json", s.cfg.A2AHandler)
 		mux.Handle("/a2a", s.cfg.A2AHandler)
@@ -255,6 +308,218 @@ func (s *Server) ForkSession(w http.ResponseWriter, r *http.Request, sessionId s
 		"title":      rec.Title,
 	})
 	writeJSON(w, http.StatusCreated, sessionToAPI(rec))
+}
+
+func (s *Server) exportScanner() (*guard.Scanner, error) {
+	if s.cfg.Gateway != nil {
+		if sc := s.cfg.Gateway.Scanner(); sc != nil {
+			return sc, nil
+		}
+	}
+	return guard.NewScanner(guard.ModeRedact, nil)
+}
+
+func scrubText(sc *guard.Scanner, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	out, _, err := sc.ScrubBytes([]byte(raw))
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func scrubTextPtr(sc *guard.Scanner, p *string) (*string, error) {
+	if p == nil {
+		return nil, nil
+	}
+	cleaned, err := scrubText(sc, *p)
+	if err != nil {
+		return nil, err
+	}
+	return &cleaned, nil
+}
+
+func (s *Server) ExportSession(w http.ResponseWriter, r *http.Request, sessionId string) {
+	ctx := r.Context()
+	rec, err := s.cfg.Store.GetSession(ctx, sessionId)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session_not_found", fmt.Sprintf("session %q not found", sessionId))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+
+	sc, err := s.exportScanner()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "redaction_error", fmt.Sprintf("init export scanner: %v", err))
+		return
+	}
+
+	apiSession := s.enrichSessionAPI(ctx, rec)
+	if apiSession.Title, err = scrubText(sc, apiSession.Title); err != nil {
+		writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+		return
+	}
+	if apiSession.StateJson, err = scrubText(sc, apiSession.StateJson); err != nil {
+		writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+		return
+	}
+	if apiSession.LastPrompt, err = scrubTextPtr(sc, apiSession.LastPrompt); err != nil {
+		writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+		return
+	}
+
+	turnsOut := make([]controlapi.SessionTurn, 0)
+	if s.cfg.Runtime != nil {
+		turns, terr := s.cfg.Runtime.ListSessionTurns(ctx, sessionId)
+		if terr != nil {
+			writeError(w, http.StatusInternalServerError, "storage_error", terr.Error())
+			return
+		}
+		turnsOut = make([]controlapi.SessionTurn, 0, len(turns))
+		for _, t := range turns {
+			cleanText, err := scrubText(sc, t.Text)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+				return
+			}
+			var thinkPtr, namePtr, argsPtr, statusPtr *string
+			if t.Thinking != "" {
+				v, err := scrubText(sc, t.Thinking)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+					return
+				}
+				thinkPtr = &v
+			}
+			if t.ToolName != "" {
+				v := t.ToolName
+				namePtr = &v
+			}
+			if t.ToolArgs != "" {
+				v, err := scrubText(sc, t.ToolArgs)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+					return
+				}
+				argsPtr = &v
+			}
+			if t.ToolStatus != "" {
+				v := t.ToolStatus
+				statusPtr = &v
+			}
+			turnsOut = append(turnsOut, controlapi.SessionTurn{
+				Id:          t.ID,
+				Role:        controlapi.SessionTurnRole(t.Role),
+				Text:        cleanText,
+				Thinking:    thinkPtr,
+				ToolName:    namePtr,
+				ToolArgs:    argsPtr,
+				ToolStatus:  statusPtr,
+				CreatedAtNs: t.CreatedAtNS,
+			})
+		}
+	}
+
+	rawEvents, err := s.cfg.Store.ListADKEvents(ctx, sessionId)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	eventsOut := make([]controlapi.SessionExportEvent, 0, len(rawEvents))
+	for _, ev := range rawEvents {
+		cleanPayload, err := scrubText(sc, ev.PayloadJSON)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+			return
+		}
+		eventsOut = append(eventsOut, controlapi.SessionExportEvent{
+			EventId:      ev.EventID,
+			InvocationId: ev.InvocationID,
+			Author:       ev.Author,
+			Kind:         ev.Kind,
+			PayloadJson:  cleanPayload,
+			TokenCount:   ev.TokenCount,
+			IsCheckpoint: ev.IsCheckpoint,
+			CreatedAtNs:  ev.CreatedAtNS,
+		})
+	}
+
+	rawArtifacts, err := s.cfg.Store.ListArtifacts(ctx, sessionId)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	artifactsOut := make([]controlapi.SessionExportArtifact, 0, len(rawArtifacts))
+	for _, art := range rawArtifacts {
+		cleanSummary, err := scrubText(sc, art.SummaryText)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+			return
+		}
+		artifactsOut = append(artifactsOut, controlapi.SessionExportArtifact{
+			ArtifactId:  art.ArtifactID,
+			Sha256:      art.SHA256,
+			MimeType:    art.MimeType,
+			ByteSize:    art.ByteSize,
+			SummaryText: cleanSummary,
+			CreatedAtNs: art.CreatedAtNS,
+		})
+	}
+
+	rawApprovals, err := s.cfg.Store.ListApprovalsAudit(ctx, sessionId)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		return
+	}
+	approvalsOut := make([]controlapi.ApprovalAuditEntry, 0, len(rawApprovals))
+	for _, ap := range rawApprovals {
+		cleanArgs, err := scrubText(sc, ap.ArgsSummary)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+			return
+		}
+		var reasonPtr *string
+		if ap.Reason != "" {
+			v, err := scrubText(sc, ap.Reason)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "redaction_error", err.Error())
+				return
+			}
+			reasonPtr = &v
+		}
+		var decidedPtr *int64
+		if ap.DecidedAtNS > 0 {
+			v := ap.DecidedAtNS
+			decidedPtr = &v
+		}
+		approvalsOut = append(approvalsOut, controlapi.ApprovalAuditEntry{
+			ApprovalId:     ap.ApprovalID,
+			SessionId:      ap.SessionID,
+			ToolName:       ap.ToolName,
+			CapabilityTier: ap.CapabilityTier,
+			ArgsSummary:    cleanArgs,
+			Decision:       ap.Decision,
+			DecidedBy:      ap.DecidedBy,
+			Reason:         reasonPtr,
+			CreatedAtNs:    ap.CreatedAtNS,
+			DecidedAtNs:    decidedPtr,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, controlapi.SessionExportResponse{
+		SchemaVersion: 1,
+		ExportedAtNs:  time.Now().UnixNano(),
+		Session:       apiSession,
+		Turns:         turnsOut,
+		Events:        eventsOut,
+		Artifacts:     artifactsOut,
+		Approvals:     approvalsOut,
+	})
 }
 
 func (s *Server) DeleteSession(w http.ResponseWriter, r *http.Request, sessionId string) {
@@ -1141,19 +1406,12 @@ func (s *Server) ReplayCassette(w http.ResponseWriter, r *http.Request, cassette
 	})
 }
 
-func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support flushing")
-		return
-	}
-
+func parseEventParams(r *http.Request) (uint64, map[string]bool, error) {
 	var afterSeq uint64
 	if raw := strings.TrimSpace(r.URL.Query().Get("after_seq")); raw != "" {
 		v, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_after_seq", err.Error())
-			return
+			return 0, nil, err
 		}
 		afterSeq = v
 	}
@@ -1166,6 +1424,28 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 				topics[trimmed] = true
 			}
 		}
+	}
+	return afterSeq, topics, nil
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	afterSeq, topics, err := parseEventParams(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_after_seq", err.Error())
+		return
+	}
+	if isWebSocketUpgrade(r) {
+		s.handleEventsWS(w, r, afterSeq, topics)
+		return
+	}
+	s.handleEventsSSE(w, r, afterSeq, topics)
+}
+
+func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request, afterSeq uint64, topics map[string]bool) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support flushing")
+		return
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -1653,7 +1933,9 @@ func (s *Server) configResponseLocked() controlapi.ConfigResponse {
 
 func (s *Server) persistAndReloadLocked(next config.Config) error {
 	if strings.TrimSpace(s.cfg.ConfigPath) != "" {
-		if err := config.Save(s.cfg.ConfigPath, next); err != nil {
+		saveCfg := next
+		saveCfg.Server = s.persistedServerCfg
+		if err := config.Save(s.cfg.ConfigPath, saveCfg); err != nil {
 			return fmt.Errorf("save config: %w", err)
 		}
 	}
