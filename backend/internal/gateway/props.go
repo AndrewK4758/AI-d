@@ -23,9 +23,13 @@ type cachedProps struct {
 // For llamacpp/llama-swap lanes, it probes GET /props (cached 60s), falling
 // back to route max_context_tokens or 32768.
 func (s *Service) ContextWindowFor(ctx context.Context, modelOrAlias string) int {
-	candidates := s.resolveCandidates(modelOrAlias)
+	cfg := s.configSnapshot()
+	candidates, _ := s.resolveCandidatesFor(routeContext{
+		RequestedModel:   modelOrAlias,
+		IgnorePredicates: true,
+	})
 	var fallback int
-	for _, rt := range s.cfg.Routes {
+	for _, rt := range cfg.Routes {
 		if rt.Alias == modelOrAlias && rt.Match.MaxContextTokens > 0 {
 			fallback = rt.Match.MaxContextTokens
 			break

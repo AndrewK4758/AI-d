@@ -208,21 +208,35 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 	writeProxyError(w, http.StatusBadGateway, "upstream_unreachable", lastErr)
 }
 
+func (s *Service) configSnapshot() config.Config {
+	s.mu.RLock()
+	cfg := s.cfg
+	s.mu.RUnlock()
+	return cfg
+}
+
 func (s *Service) modelsLanes() []routeCandidate {
-	snap := s.scheduler.Snapshot()
+	return s.modelsLanesFrom(s.configSnapshot())
+}
+
+func (s *Service) modelsLanesFrom(cfg config.Config) []routeCandidate {
+	s.mu.RLock()
+	sched := s.scheduler
+	s.mu.RUnlock()
+	snap := sched.Snapshot()
 	stateByName := make(map[string]scheduler.CircuitState, len(snap))
 	for _, ls := range snap {
 		stateByName[ls.Name] = ls.State
 	}
 	var names []string
-	for name, lc := range s.cfg.Lanes {
+	for name, lc := range cfg.Lanes {
 		if lc.BaseURL != "" && name != "local-gpu" {
 			names = append(names, name)
 		}
 	}
 	// Deterministic order: local-gpu first, then sorted lane names; skip open circuits first.
 	var ordered []string
-	if lc, ok := s.cfg.Lanes["local-gpu"]; ok && lc.BaseURL != "" {
+	if lc, ok := cfg.Lanes["local-gpu"]; ok && lc.BaseURL != "" {
 		ordered = append(ordered, "local-gpu")
 	}
 	for i := 0; i < len(names); i++ {
@@ -236,7 +250,7 @@ func (s *Service) modelsLanes() []routeCandidate {
 
 	var healthy, degraded []routeCandidate
 	for _, name := range ordered {
-		cand := routeCandidate{laneName: name, laneCfg: s.cfg.Lanes[name]}
+		cand := routeCandidate{laneName: name, laneCfg: cfg.Lanes[name]}
 		if stateByName[name] == scheduler.CircuitOpen {
 			degraded = append(degraded, cand)
 		} else {
@@ -247,12 +261,18 @@ func (s *Service) modelsLanes() []routeCandidate {
 }
 
 func (s *Service) defaultModelsLane() (string, config.LaneConfig, bool) {
-	lanes := s.modelsLanes()
+	return s.defaultModelsLaneFrom(s.configSnapshot())
+}
+
+func (s *Service) defaultModelsLaneFrom(cfg config.Config) (string, config.LaneConfig, bool) {
+	lanes := s.modelsLanesFrom(cfg)
 	if len(lanes) == 0 {
 		return "", config.LaneConfig{}, false
 	}
 	return lanes[0].laneName, lanes[0].laneCfg, true
 }
+
+var ErrNoMatchingRoute = errors.New("no matching route")
 
 type routeCandidate struct {
 	laneName string
@@ -260,37 +280,109 @@ type routeCandidate struct {
 	model    string
 }
 
+type routeContext struct {
+	RequestedModel   string
+	HasTools         bool
+	ContextTokens    int
+	Endpoint         string
+	RawEndpoint      string
+	IgnorePredicates bool
+}
+
+func normalizedEndpoint(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if strings.HasPrefix(trimmed, "/v1beta/models/") {
+		return "/v1beta/models"
+	}
+	return trimmed
+}
+
+func matchRoute(m config.RouteMatchConfig, rc routeContext) bool {
+	if m.RequiresTools != nil && rc.HasTools != *m.RequiresTools {
+		return false
+	}
+	if m.MaxContextTokens > 0 && (rc.ContextTokens <= 0 || rc.ContextTokens > m.MaxContextTokens) {
+		return false
+	}
+	if ep := strings.TrimSpace(m.Endpoint); ep != "" {
+		if rc.Endpoint != ep && (rc.RawEndpoint == "" || rc.RawEndpoint != ep) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) resolveCandidates(requestedModel string) []routeCandidate {
+	cands, err := s.resolveCandidatesFor(routeContext{
+		RequestedModel:   requestedModel,
+		IgnorePredicates: true,
+	})
+	if err != nil {
+		return nil
+	}
+	return cands
+}
+
+// resolveCandidatesFor evaluates route selection with deterministic 4-step
+// precedence: (1) exact alias match (failing loud if declared but predicates
+// reject), (2) direct lane/model target, (3) wildcard "*" match, and
+// (4) default lane fallback.
+func (s *Service) resolveCandidatesFor(rc routeContext) ([]routeCandidate, error) {
+	cfg := s.configSnapshot()
 	addSpec := func(out []routeCandidate, spec string) []routeCandidate {
 		ln, m, ok := config.ParseTarget(spec)
 		if !ok {
 			return out
 		}
-		if lc, exists := s.cfg.Lanes[ln]; exists {
+		if lc, exists := cfg.Lanes[ln]; exists {
 			out = append(out, routeCandidate{laneName: ln, laneCfg: lc, model: m})
 		}
 		return out
 	}
 
-	var out []routeCandidate
-	for _, rt := range s.cfg.Routes {
-		if rt.Alias == requestedModel {
+	aliasDeclared := false
+	for _, rt := range cfg.Routes {
+		if rt.Alias != rc.RequestedModel {
+			continue
+		}
+		aliasDeclared = true
+		if rc.IgnorePredicates || matchRoute(rt.Match, rc) {
+			var out []routeCandidate
 			out = addSpec(out, rt.Primary)
 			for _, fb := range rt.Fallbacks {
 				out = addSpec(out, fb)
 			}
-			return out
+			return out, nil
 		}
 	}
-	if ln, m, ok := config.ParseTarget(requestedModel); ok {
-		if lc, exists := s.cfg.Lanes[ln]; exists {
-			return []routeCandidate{{laneName: ln, laneCfg: lc, model: m}}
+	if aliasDeclared {
+		return nil, fmt.Errorf("%w: model %q did not match any configured route predicate for endpoint %q", ErrNoMatchingRoute, rc.RequestedModel, rc.Endpoint)
+	}
+
+	if ln, m, ok := config.ParseTarget(rc.RequestedModel); ok {
+		if lc, exists := cfg.Lanes[ln]; exists {
+			return []routeCandidate{{laneName: ln, laneCfg: lc, model: m}}, nil
 		}
 	}
-	if ln, lc, ok := s.defaultModelsLane(); ok {
-		return []routeCandidate{{laneName: ln, laneCfg: lc, model: requestedModel}}
+
+	for _, rt := range cfg.Routes {
+		if rt.Alias != "*" {
+			continue
+		}
+		if rc.IgnorePredicates || matchRoute(rt.Match, rc) {
+			var out []routeCandidate
+			out = addSpec(out, rt.Primary)
+			for _, fb := range rt.Fallbacks {
+				out = addSpec(out, fb)
+			}
+			return out, nil
+		}
 	}
-	return nil
+
+	if ln, lc, ok := s.defaultModelsLaneFrom(cfg); ok {
+		return []routeCandidate{{laneName: ln, laneCfg: lc, model: rc.RequestedModel}}, nil
+	}
+	return nil, nil
 }
 
 func driverDialect(driver string, ingress ir.Dialect) ir.Dialect {
@@ -419,7 +511,21 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	candidates := s.resolveCandidates(parsedReq.Model)
+	ctxTokens := len(safeReqBody) / 4
+	if ctxTokens < 1 {
+		ctxTokens = 1
+	}
+	candidates, routeErr := s.resolveCandidatesFor(routeContext{
+		RequestedModel: parsedReq.Model,
+		HasTools:       len(parsedReq.Tools) > 0,
+		ContextTokens:  ctxTokens,
+		Endpoint:       normalizedEndpoint(r.URL.Path),
+		RawEndpoint:    r.URL.Path,
+	})
+	if routeErr != nil {
+		writeProxyError(w, http.StatusBadGateway, "no_matching_route", routeErr.Error())
+		return
+	}
 	if len(candidates) == 0 {
 		writeProxyError(w, http.StatusBadGateway, "no_route", fmt.Sprintf("no route or lane for model %q", parsedReq.Model))
 		return

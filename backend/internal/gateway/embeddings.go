@@ -38,7 +38,23 @@ func (s *Service) Embed(ctx context.Context, model string, inputs []string) (Emb
 		}
 	}
 
-	candidates := s.resolveCandidates(model)
+	totalBytes := 0
+	for _, txt := range safeInputs {
+		totalBytes += len(txt)
+	}
+	ctxTokens := totalBytes / 4
+	if ctxTokens < 1 {
+		ctxTokens = 1
+	}
+	candidates, err := s.resolveCandidatesFor(routeContext{
+		RequestedModel: model,
+		HasTools:       false,
+		ContextTokens:  ctxTokens,
+		Endpoint:       "/v1/embeddings",
+	})
+	if err != nil {
+		return EmbedResult{}, err
+	}
 	if len(candidates) == 0 {
 		return EmbedResult{}, fmt.Errorf("no route or lane for embeddings model %q", model)
 	}

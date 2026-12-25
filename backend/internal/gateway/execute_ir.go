@@ -88,7 +88,20 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			return
 		}
 
-		candidates := s.resolveCandidates(clone.Model)
+		ctxTokens := len(rawIR) / 4
+		if ctxTokens < 1 {
+			ctxTokens = 1
+		}
+		candidates, routeErr := s.resolveCandidatesFor(routeContext{
+			RequestedModel: clone.Model,
+			HasTools:       len(clone.Tools) > 0,
+			ContextTokens:  ctxTokens,
+			Endpoint:       "ir",
+		})
+		if routeErr != nil {
+			yield(ir.StreamEvent{}, routeErr)
+			return
+		}
 		if len(candidates) == 0 {
 			yield(ir.StreamEvent{}, fmt.Errorf("no route or lane for model %q", clone.Model))
 			return
