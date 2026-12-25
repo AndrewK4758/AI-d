@@ -193,7 +193,7 @@ func ProbeMCPServer(ctx context.Context, sc config.MCPServerConfig) MCPProbeResu
 		return res
 	}
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "aid", Version: "0.1.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "aid", Version: "0.2.0"}, nil)
 	cs, err := client.Connect(probeCtx, transport, nil)
 	if err != nil {
 		res.Error = err.Error()

@@ -4,8 +4,8 @@ set -euo pipefail
 TARBALL=""
 INSTALLER=""
 for cand in \
-  "dist/aid-0.1.1-linux-amd64.tar.gz" \
-  "${TEST_SRCDIR:-}/_main/dist/aid-0.1.1-linux-amd64.tar.gz"; do
+  "dist/aid-0.2.0-linux-amd64.tar.gz" \
+  "${TEST_SRCDIR:-}/_main/dist/aid-0.2.0-linux-amd64.tar.gz"; do
   if [[ -f "$cand" ]]; then
     TARBALL="$cand"
     break
@@ -33,12 +33,12 @@ CFG="${WORK}/cfg"
 rm -rf "$WORK"
 mkdir -p "$SERVE"
 
-cp "$TARBALL" "${SERVE}/aid-0.1.1-linux-amd64.tar.gz"
-(cd "$SERVE" && sha256sum aid-0.1.1-linux-amd64.tar.gz > SHA256SUMS.txt)
+cp "$TARBALL" "${SERVE}/aid-0.2.0-linux-amd64.tar.gz"
+(cd "$SERVE" && sha256sum aid-0.2.0-linux-amd64.tar.gz > SHA256SUMS.txt)
 
 # 1. Clean offline install
 AID_DOWNLOAD_BASE_URL="file://${SERVE}" bash "$INSTALLER" \
-  --version v0.1.1 \
+  --version v0.2.0 \
   --install-dir "$INST" \
   --bin-dir "$BIN" \
   --config-dir "$CFG"
@@ -48,7 +48,7 @@ test -L "${BIN}/aidd"
 test -f "${CFG}/config.yaml"
 
 ver="$(PATH="/usr/bin:/bin" "${BIN}/aid" version)"
-test "$ver" = "aidd 0.1.1"
+test "$ver" = "aidd 0.2.0"
 PATH="/usr/bin:/bin" "${BIN}/aid" --help | grep -q "usage: aid"
 
 import_out="$(PATH="/usr/bin:/bin" "${INST}/share/aid/node/bin/node" -e "import('${INST}/share/aid/tui/dist/views/App.js').then(() => console.log('INSTALL_TUI_OK'))")"
@@ -57,16 +57,16 @@ test "$import_out" = "INSTALL_TUI_OK"
 # 2. Upgrade preserves existing config.yaml
 echo "# keep-this-user-config" >> "${CFG}/config.yaml"
 AID_DOWNLOAD_BASE_URL="file://${SERVE}" bash "$INSTALLER" \
-  --version v0.1.1 \
+  --version v0.2.0 \
   --install-dir "$INST" \
   --bin-dir "$BIN" \
   --config-dir "$CFG"
 grep -q "keep-this-user-config" "${CFG}/config.yaml"
 
 # 3. Corrupted checksum fails closed
-echo "0000000000000000000000000000000000000000000000000000000000000000  aid-0.1.1-linux-amd64.tar.gz" > "${SERVE}/SHA256SUMS.txt"
+echo "0000000000000000000000000000000000000000000000000000000000000000  aid-0.2.0-linux-amd64.tar.gz" > "${SERVE}/SHA256SUMS.txt"
 if AID_DOWNLOAD_BASE_URL="file://${SERVE}" bash "$INSTALLER" \
-  --version v0.1.1 \
+  --version v0.2.0 \
   --install-dir "${WORK}/opt-bad/aid" \
   --bin-dir "${WORK}/bin-bad" \
   --config-dir "${WORK}/cfg-bad" 2>/dev/null; then

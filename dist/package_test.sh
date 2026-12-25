@@ -3,8 +3,8 @@ set -euo pipefail
 
 TARBALL=""
 for cand in \
-  "dist/aid-0.1.1-linux-amd64.tar.gz" \
-  "${TEST_SRCDIR:-}/_main/dist/aid-0.1.1-linux-amd64.tar.gz"; do
+  "dist/aid-0.2.0-linux-amd64.tar.gz" \
+  "${TEST_SRCDIR:-}/_main/dist/aid-0.2.0-linux-amd64.tar.gz"; do
   if [[ -f "$cand" ]]; then
     TARBALL="$cand"
     break
@@ -73,7 +73,7 @@ test -x "$OUT/share/aid/node/bin/node"
 
 ver="$("$OUT/bin/aidd" version)"
 echo "verified package: $ver"
-test "$ver" = "aidd 0.1.1"
+test "$ver" = "aidd 0.2.0"
 
 # Verify invoking aid via symlink with minimal PATH (no system Node)
 SYM_BIN="${TEST_TMPDIR:-/tmp}/aid-pkg-symbin"
@@ -82,7 +82,7 @@ mkdir -p "$SYM_BIN"
 ln -sf "$OUT/bin/aid" "$SYM_BIN/aid"
 
 sym_ver="$(PATH="/usr/bin:/bin" "$SYM_BIN/aid" version)"
-test "$sym_ver" = "aidd 0.1.1"
+test "$sym_ver" = "aidd 0.2.0"
 PATH="/usr/bin:/bin" "$SYM_BIN/aid" --help | grep -q "usage: aid"
 
 import_out="$(PATH="/usr/bin:/bin" "$OUT/share/aid/node/bin/node" -e "import('$OUT/share/aid/tui/dist/views/App.js').then(() => console.log('TUI_IMPORT_OK'))")"

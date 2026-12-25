@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO="AndrewK4758/AI-d"
-FALLBACK_VERSION="v0.1.1"
+FALLBACK_VERSION="v0.2.0"
 
 VERSION="${AID_VERSION:-}"
 INSTALL_DIR="${AID_INSTALL_DIR:-$HOME/.local/opt/aid}"
@@ -20,7 +20,7 @@ usage() {
 usage: install.sh [options]
 
 Options:
-  --version <tag>       Release tag to install (default: latest release, fallback v0.1.1)
+  --version <tag>       Release tag to install (default: latest release, fallback v0.2.0)
   --install-dir <dir>   Runtime install root (default: ~/.local/opt/aid)
   --bin-dir <dir>       Symlink directory for aid and aidd (default: ~/.local/bin)
   --config-dir <dir>    Config directory (default: $XDG_CONFIG_HOME/aid or ~/.config/aid)
