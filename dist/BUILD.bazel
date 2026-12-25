@@ -21,7 +21,7 @@ genrule(
         "//tui:node_modules/react",
         "@rules_nodejs//nodejs:current_node_runtime",
     ],
-    outs = ["aid-0.1.1-linux-amd64.tar.gz"],
+    outs = ["aid-0.2.0-linux-amd64.tar.gz"],
     cmd = """
         set -euo pipefail
         STAGE=$$(mktemp -d)

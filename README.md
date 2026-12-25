@@ -7,7 +7,7 @@ Built as a Bazel `9.4.0` Bzlmod monorepo:
 - **Backend (`aidd`):** Zero-CGO static Go `1.27.5` daemon with SQLite state, Linux `bubblewrap` (`bwrap`) sandboxing, MCP client support, and an isolated proxy gateway (`backend/internal/gateway` has zero ADK dependencies).
 - **Terminal UI (`aid`):** Node.js `26.15.1`, Ink 8, and React 19 TUI with page routing, Kitty graphics support, formatted Markdown/diffs, and SGR mouse drag scrollbars.
 - **Contract:** Single-source OpenAPI 3.1.0 specification at [`contracts/openapi.yaml`](contracts/openapi.yaml).
-- **Pre-release:** [v0.1.1 on GitHub](https://github.com/AndrewK4758/AI-d/releases/tag/v0.1.1)
+- **Pre-release:** [v0.2.0 on GitHub](https://github.com/AndrewK4758/AI-d/releases/tag/v0.2.0)
 - **Architecture Spec:** [`docs/aid-architecture-spec.html`](docs/aid-architecture-spec.html)
 
 ---
@@ -52,10 +52,10 @@ export PATH="$HOME/.asdf/shims:$PATH"
 curl -fsSL https://raw.githubusercontent.com/AndrewK4758/AI-d/main/install.sh | bash
 ```
 
-Or pin to `v0.1.1`:
+Or pin to `v0.2.0`:
 
 ```bash
-curl -fsSL https://github.com/AndrewK4758/AI-d/releases/download/v0.1.1/install.sh | bash -s -- --version v0.1.1
+curl -fsSL https://github.com/AndrewK4758/AI-d/releases/download/v0.2.0/install.sh | bash -s -- --version v0.2.0
 ```
 
 The release tarball is self-contained (`aidd`, `aid`, compiled TUI, runtime dependencies, and bundled Node.js `26.15.1`), verifies SHA-256 before extracting, installs to `~/.local/opt/aid`, links `aid` and `aidd` into `~/.local/bin`, and creates `~/.config/aid/config.yaml` only if missing.
@@ -113,13 +113,13 @@ bazel run //:daemon -- eval run --suite tool-repair-v1 --mode replay
 
 A reference systemd user unit is included at [`dist/aid.service`](dist/aid.service), and a sample config is at [`dist/config.sample.yaml`](dist/config.sample.yaml).
 
-### 4. Manual pre-release tarball (`v0.1.1` Linux amd64)
+### 4. Manual pre-release tarball (`v0.2.0` Linux amd64)
 
-Download `aid-0.1.1-linux-amd64.tar.gz` and `SHA256SUMS.txt` from the [v0.1.1 pre-release](https://github.com/AndrewK4758/AI-d/releases/tag/v0.1.1):
+Download `aid-0.2.0-linux-amd64.tar.gz` and `SHA256SUMS.txt` from the [v0.2.0 pre-release](https://github.com/AndrewK4758/AI-d/releases/tag/v0.2.0):
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf aid-0.1.1-linux-amd64.tar.gz
+tar -xzf aid-0.2.0-linux-amd64.tar.gz
 ./bin/aid version
 ./bin/aidd doctor
 ```
@@ -588,7 +588,7 @@ bazel test --test_timeout=60 //backend/internal/config:config_test
 Option B (self-contained Linux amd64 release via installer script, no Bazel or Node required):
 
 ```bash
-curl -fsSL https://github.com/AndrewK4758/AI-d/releases/download/v0.1.1/install.sh | bash -s -- --version v0.1.1
+curl -fsSL https://github.com/AndrewK4758/AI-d/releases/download/v0.2.0/install.sh | bash -s -- --version v0.2.0
 # Installs to ~/.local/opt/aid and links ~/.local/bin/aid and ~/.local/bin/aidd
 ```
 
@@ -596,10 +596,10 @@ Option C (manual tarball download):
 
 ```bash
 mkdir -p /tmp/aid-install && cd /tmp/aid-install
-curl -fsSL -O https://github.com/AndrewK4758/AI-d/releases/download/v0.1.1/aid-0.1.1-linux-amd64.tar.gz
-curl -fsSL -O https://github.com/AndrewK4758/AI-d/releases/download/v0.1.1/SHA256SUMS.txt
+curl -fsSL -O https://github.com/AndrewK4758/AI-d/releases/download/v0.2.0/aid-0.2.0-linux-amd64.tar.gz
+curl -fsSL -O https://github.com/AndrewK4758/AI-d/releases/download/v0.2.0/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
-tar -xzf aid-0.1.1-linux-amd64.tar.gz
+tar -xzf aid-0.2.0-linux-amd64.tar.gz
 # Launchers are at ./bin/aid and ./bin/aidd
 ```
 

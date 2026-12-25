@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: aid Control Plane API
-  version: 0.1.1
+  version: 0.2.0
   description: >
     Control-plane REST API for the aid (AI Daemon) backend served over the local
     Unix Domain Socket ($XDG_RUNTIME_DIR/aid/daemon.sock) and optional authenticated TCP.
