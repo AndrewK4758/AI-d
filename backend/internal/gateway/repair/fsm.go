@@ -117,6 +117,9 @@ func (f *FSM) addRepair(tag string) {
 }
 
 func (f *FSM) Feed(chunk string) []ir.StreamEvent {
+	if f.malformedTool != nil {
+		return nil
+	}
 	var events []ir.StreamEvent
 	data := []byte(chunk)
 	i := 0
@@ -163,6 +166,9 @@ func (f *FSM) Feed(chunk string) []ir.StreamEvent {
 				f.buf = f.buf[:0]
 				f.state = StateText
 				events = append(events, f.resolveToolBlock("<tool_call>"+raw, inner, "xml_tool_call")...)
+				if f.malformedTool != nil {
+					return events
+				}
 			}
 
 		case StateToolFencedJSON:
@@ -178,6 +184,9 @@ func (f *FSM) Feed(chunk string) []ir.StreamEvent {
 				f.buf = f.buf[:0]
 				f.state = StateText
 				events = append(events, f.resolveToolBlock("```json"+raw, inner, "fenced_json_tool")...)
+				if f.malformedTool != nil {
+					return events
+				}
 			}
 
 		case StateToolBareJSON:
@@ -194,6 +203,9 @@ func (f *FSM) Feed(chunk string) []ir.StreamEvent {
 				f.buf = f.buf[:0]
 				f.state = StateText
 				events = append(events, f.resolveToolBlock(raw, raw, "bare_json_tool")...)
+				if f.malformedTool != nil {
+					return events
+				}
 			}
 
 		case StateToolGemma4:
@@ -209,6 +221,9 @@ func (f *FSM) Feed(chunk string) []ir.StreamEvent {
 				f.buf = f.buf[:0]
 				f.state = StateText
 				events = append(events, f.resolveGemma4ToolBlock("<|tool_call>"+raw, inner)...)
+				if f.malformedTool != nil {
+					return events
+				}
 			}
 		}
 	}

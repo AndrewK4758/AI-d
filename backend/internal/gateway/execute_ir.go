@@ -9,6 +9,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,8 +55,12 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 		clone.PrefixHash, clone.SystemToolsHash = ir.ComputePrefixHashes(clone.System, clone.Tools, clone.Messages)
 		kvStatus := s.prefixes.Classify(sessionID, clone.PrefixHash, clone.SystemToolsHash)
 
+		cfg := s.configSnapshot()
+		s.mu.RLock()
+		scanner := s.scanner
+		s.mu.RUnlock()
 		var revMap *guard.ReversibleMap
-		if s.cfg.Guardrails.ReversibleMemoryMap && s.cfg.Guardrails.SecretMode == "redact" {
+		if cfg.Guardrails.ReversibleMemoryMap && cfg.Guardrails.SecretMode == "redact" {
 			revMap = guard.NewReversibleMap()
 		}
 
@@ -65,7 +70,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			yield(ir.StreamEvent{}, fmt.Errorf("marshal ir request: %w", err))
 			return
 		}
-		safeStr, hits, blocked, err := s.scanner.ScanAndTransform(string(rawIR), revMap)
+		safeStr, hits, blocked, err := scanner.ScanAndTransform(string(rawIR), revMap)
 		if err != nil {
 			yield(ir.StreamEvent{}, fmt.Errorf("guardrail error: %w", err))
 			return
@@ -82,7 +87,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			yield(ir.StreamEvent{}, fmt.Errorf("unmarshal scrubbed ir request: %w", err))
 			return
 		}
-		scrubReqPreview, _, err := s.scanner.ScrubBytes([]byte(safeStr))
+		scrubReqPreview, _, err := scanner.ScrubBytes([]byte(safeStr))
 		if err != nil {
 			yield(ir.StreamEvent{}, fmt.Errorf("scrub request preview: %w", err))
 			return
@@ -122,6 +127,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 
 		var upstreamResp *http.Response
 		var chosen routeCandidate
+		var chosenBody []byte
 		var egress ir.Dialect
 		var fallbackHops int64
 		var activeLease *scheduler.Lease
@@ -218,6 +224,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				}
 				upstreamResp = resp
 				chosen = cand
+				chosenBody = upstreamBody
 				activeLease = lease
 				fallbackHops = int64(idx)
 				ok = true
@@ -253,11 +260,22 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			yield(ir.StreamEvent{}, fmt.Errorf("%s", msg))
 			return
 		}
-		defer func() { _ = upstreamResp.Body.Close() }()
-		defer func() {
-			if activeLease != nil {
-				activeLease.Release(upstreamResp.StatusCode < 500)
+		closeActiveUpstream := func(healthy bool) {
+			if upstreamResp != nil {
+				_ = upstreamResp.Body.Close()
+				upstreamResp = nil
 			}
+			if activeLease != nil {
+				activeLease.Release(healthy)
+				activeLease = nil
+			}
+		}
+		defer func() {
+			healthy := true
+			if upstreamResp != nil {
+				healthy = upstreamResp.StatusCode < 500
+			}
+			closeActiveUpstream(healthy)
 		}()
 
 		if upstreamResp.StatusCode >= 400 {
@@ -266,177 +284,524 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			return
 		}
 
-		fsm := repair.NewFSM(repair.Options{
-			MaxRepairBufferBytes: s.cfg.Guardrails.MaxRepairBufferBytes,
-			TagLookaheadBytes:    s.cfg.Guardrails.TagLookaheadBytes,
-			DeclaredTools:        clone.Tools,
-		})
-
+		retryEnabled := cfg.Guardrails.RetryOnMalformedTool && len(clone.Tools) > 0
 		var thinkingBuf, textBuf strings.Builder
 		var toolCalls []ir.ToolCall
 		var recordedChunks []cassette.SSEChunk
 		var usage ir.UsageMetrics
 		var ttftMS float64
+		var repairs []string
+		var rawPrev, repPrev string
+		var attempt0RawPrev, attempt0SourceKind, attempt0Reason string
+		var retrySkippedPublished bool
+		emittedToolCalls := 0
+		doneEmitted := false
 		stopped := false
+		finalStatusCode := upstreamResp.StatusCode
 
-		emit := func(ev ir.StreamEvent) bool {
-			if ttftMS == 0 && (ev.Type == ir.EventTextDelta || ev.Type == ir.EventThinkingDelta || ev.Type == ir.EventToolCall) {
-				ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
-			}
-			switch ev.Type {
-			case ir.EventThinkingDelta:
-				thinkingBuf.WriteString(ev.Text)
-				ev.Text = revMap.Restore(ev.Text)
-			case ir.EventTextDelta:
-				textBuf.WriteString(ev.Text)
-				ev.Text = revMap.Restore(ev.Text)
-			case ir.EventToolCall:
-				if ev.ToolCall != nil {
-					ev.ToolCall.Arguments = json.RawMessage(revMap.Restore(string(ev.ToolCall.Arguments)))
-					toolCalls = append(toolCalls, *ev.ToolCall)
-				}
-			case ir.EventUsage:
-				if ev.Usage != nil {
-					usage = *ev.Usage
-				}
-			}
-			if !yield(ev, nil) {
-				stopped = true
-				return false
-			}
-			return true
+		failRetryDouble := func(reason, sourceKind string) {
+			closeActiveUpstream(true)
+			repairs = appendUniqueTag(repairs, "malformed_tool_retry_failed")
+			repJSON, _ := json.Marshal(repairs)
+			s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+				"trace_id":    traceID,
+				"lane":        chosen.laneName,
+				"model":       chosen.model,
+				"attempt":     1,
+				"source_kind": sourceKind,
+				"reason":      reason,
+				"outcome":     "failed",
+			})
+			s.persistTrace(store.ProxyTraceRecord{
+				TraceID:        traceID,
+				SessionID:      sessionID,
+				CallerTag:      callerTag,
+				Mode:           "proxy",
+				IngressDialect: "ir",
+				EgressDialect:  string(egress),
+				Lane:           chosen.laneName,
+				ModelRequested: clone.Model,
+				ModelServed:    chosen.model,
+				PrefixHash:     clone.PrefixHash,
+				KVPrefixStatus: kvStatus,
+				StatusCode:     http.StatusBadGateway,
+				RepairsJSON:    string(repJSON),
+				RedactionCount: redactionCount,
+				FallbackHops:   fallbackHops,
+				CreatedAtNS:    started.UnixNano(),
+			}, repairs, attempt0RawPrev, "", string(scrubReqPreview), reason, nil)
+			yield(ir.StreamEvent{}, fmt.Errorf("malformed_tool_retry_failed: %s", reason))
 		}
 
 		isSSE := strings.Contains(upstreamResp.Header.Get("Content-Type"), "text/event-stream")
 		if clone.Stream && isSSE {
-			scanner := bufio.NewScanner(upstreamResp.Body)
-			scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-			oaiParser := dialect.NewOpenAIStreamParser()
-			var eventName string
-			var seq int
-			lastAt := started
-			for scanner.Scan() && !stopped {
-				line := scanner.Text()
-				if strings.HasPrefix(line, "event: ") {
-					eventName = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
-					continue
-				}
-				if !strings.HasPrefix(line, "data: ") {
-					continue
-				}
-				data := strings.TrimPrefix(line, "data: ")
-				now := time.Now()
-				recordedChunks = append(recordedChunks, cassette.SSEChunk{
-					Type:    "sse_chunk",
-					Seq:     seq,
-					DeltaMS: now.Sub(lastAt).Milliseconds(),
-					Raw:     "data: " + data + "\n\n",
+			for attempt := 0; attempt <= 1; attempt++ {
+				fsm := repair.NewFSM(repair.Options{
+					MaxRepairBufferBytes:        cfg.Guardrails.MaxRepairBufferBytes,
+					TagLookaheadBytes:           cfg.Guardrails.TagLookaheadBytes,
+					DeclaredTools:               clone.Tools,
+					CaptureMalformedOnZeroFlush: retryEnabled,
 				})
-				seq++
-				lastAt = now
+				recordedChunks = nil
+				var malformed *repair.MalformedToolAttempt
+				isStructuredFailure := false
 
-				evs := parseDialectSSEEvents(egress, eventName, data, oaiParser)
-				for _, ev := range evs {
-					if ev.Type == ir.EventTextDelta {
-						for _, pe := range fsm.Feed(ev.Text) {
-							if !emit(pe) {
-								break
+				emit := func(ev ir.StreamEvent) bool {
+					if ev.Type == ir.EventToolCall && ev.ToolCall != nil && retryEnabled {
+						repairedTC, valTags, valErr := repair.ValidateToolCall(*ev.ToolCall, clone.Tools)
+						if valErr != nil {
+							rawTC, _ := json.Marshal(ev.ToolCall)
+							if attempt == 0 && fsm.FlushedUserBytes() == 0 && emittedToolCalls == 0 && !doneEmitted {
+								malformed = &repair.MalformedToolAttempt{
+									Raw:        string(rawTC),
+									SourceKind: "structured_tool_call",
+									Reason:     valErr.Error(),
+								}
+								isStructuredFailure = true
+								return false
+							}
+							if attempt == 1 {
+								malformed = &repair.MalformedToolAttempt{
+									Raw:        string(rawTC),
+									SourceKind: "structured_tool_call",
+									Reason:     valErr.Error(),
+								}
+								return false
+							}
+							repairs = appendUniqueTag(repairs, "malformed_tool_unretryable")
+							if !retrySkippedPublished {
+								retrySkippedPublished = true
+								s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+									"trace_id":    traceID,
+									"lane":        chosen.laneName,
+									"model":       chosen.model,
+									"attempt":     0,
+									"source_kind": "structured_tool_call",
+									"reason":      valErr.Error(),
+									"outcome":     "skipped_emitted_output",
+								})
+							}
+						} else {
+							*ev.ToolCall = repairedTC
+							for _, t := range valTags {
+								repairs = appendUniqueTag(repairs, t)
 							}
 						}
-					} else if ev.Type == ir.EventDone {
-						for _, pe := range fsm.Flush() {
-							if !emit(pe) {
-								break
+					}
+					if ttftMS == 0 && (ev.Type == ir.EventTextDelta || ev.Type == ir.EventThinkingDelta || ev.Type == ir.EventToolCall) {
+						ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
+					}
+					switch ev.Type {
+					case ir.EventThinkingDelta:
+						thinkingBuf.WriteString(ev.Text)
+						ev.Text = revMap.Restore(ev.Text)
+					case ir.EventTextDelta:
+						textBuf.WriteString(ev.Text)
+						ev.Text = revMap.Restore(ev.Text)
+					case ir.EventToolCall:
+						if ev.ToolCall != nil {
+							emittedToolCalls++
+							ev.ToolCall.Arguments = json.RawMessage(revMap.Restore(string(ev.ToolCall.Arguments)))
+							toolCalls = append(toolCalls, *ev.ToolCall)
+						}
+					case ir.EventUsage:
+						if ev.Usage != nil {
+							usage = *ev.Usage
+						}
+					case ir.EventDone:
+						doneEmitted = true
+					}
+					if !yield(ev, nil) {
+						stopped = true
+						return false
+					}
+					return true
+				}
+
+				scanner := bufio.NewScanner(upstreamResp.Body)
+				scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+				oaiParser := dialect.NewOpenAIStreamParser()
+				var eventName string
+				var seq int
+				lastAt := started
+				for scanner.Scan() && !stopped && malformed == nil {
+					line := scanner.Text()
+					if strings.HasPrefix(line, "event: ") {
+						eventName = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+						continue
+					}
+					if !strings.HasPrefix(line, "data: ") {
+						continue
+					}
+					data := strings.TrimPrefix(line, "data: ")
+					now := time.Now()
+					recordedChunks = append(recordedChunks, cassette.SSEChunk{
+						Type:    "sse_chunk",
+						Seq:     seq,
+						DeltaMS: now.Sub(lastAt).Milliseconds(),
+						Raw:     "data: " + data + "\n\n",
+					})
+					seq++
+					lastAt = now
+
+					evs := parseDialectSSEEvents(egress, eventName, data, oaiParser)
+					for _, ev := range evs {
+						if ev.Type == ir.EventTextDelta {
+							for _, pe := range fsm.Feed(ev.Text) {
+								if !emit(pe) {
+									break
+								}
+							}
+							if !stopped && malformed == nil {
+								if mt, ok := fsm.MalformedTool(); ok {
+									malformed = &mt
+									break
+								}
+							}
+						} else if ev.Type == ir.EventDone {
+							for _, pe := range fsm.Flush() {
+								if !emit(pe) {
+									break
+								}
+							}
+							if !stopped && malformed == nil {
+								if mt, ok := fsm.MalformedTool(); ok {
+									malformed = &mt
+									break
+								}
+								emit(ev)
+							}
+						} else {
+							emit(ev)
+						}
+						if stopped || malformed != nil {
+							break
+						}
+					}
+					eventName = ""
+				}
+				if ctx.Err() != nil {
+					yield(ir.StreamEvent{}, ctx.Err())
+					return
+				}
+				if !stopped && malformed == nil {
+					for _, ev := range oaiParser.Flush() {
+						if ev.Type == ir.EventDone {
+							for _, pe := range fsm.Flush() {
+								if !emit(pe) {
+									break
+								}
+							}
+							if !stopped && malformed == nil {
+								if mt, ok := fsm.MalformedTool(); ok {
+									malformed = &mt
+									break
+								}
 							}
 						}
-						emit(ev)
+						if !stopped && malformed == nil {
+							emit(ev)
+						}
+						if stopped || malformed != nil {
+							break
+						}
+					}
+				}
+				if !stopped && malformed == nil {
+					for _, pe := range fsm.Flush() {
+						if !emit(pe) {
+							break
+						}
+					}
+				}
+				if !stopped && malformed == nil {
+					if mt, ok := fsm.MalformedTool(); ok {
+						malformed = &mt
+					}
+				}
+
+				for _, rTag := range fsm.Repairs() {
+					repairs = appendUniqueTag(repairs, rTag)
+				}
+				if p := fsm.Previews(); len(p) > 0 && (attempt == 1 || rawPrev == "") {
+					if attempt == 0 {
+						rawPrev = p[0].Raw
+					}
+					repPrev = p[0].Repaired
+				}
+				if !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
+					retrySkippedPublished = true
+					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+						"trace_id":    traceID,
+						"lane":        chosen.laneName,
+						"model":       chosen.model,
+						"attempt":     0,
+						"source_kind": "text_tool_call",
+						"reason":      "malformed tool call observed after user bytes flushed",
+						"outcome":     "skipped_emitted_output",
+					})
+				}
+
+				if stopped {
+					break
+				}
+				if malformed != nil {
+					if attempt == 0 {
+						if retryEnabled && fsm.FlushedUserBytes() == 0 && emittedToolCalls == 0 && !doneEmitted {
+							attempt0RawPrev = malformed.Raw
+							attempt0SourceKind = malformed.SourceKind
+							attempt0Reason = malformed.Reason
+							closeActiveUpstream(true)
+							retryBody, rbErr := dialect.BuildConstrainedRetryBody(chosenBody, &clone, egress, chosen.laneCfg.Driver, !isStructuredFailure)
+							if rbErr != nil {
+								failRetryDouble(rbErr.Error(), malformed.SourceKind)
+								return
+							}
+							retryResp, retryLease, rErr := s.acquireAndPostRetry(ctx, nil, chosen, egress, egress, retryBody, true)
+							if rErr != nil {
+								if ctx.Err() != nil {
+									yield(ir.StreamEvent{}, ctx.Err())
+									return
+								}
+								failRetryDouble(rErr.Error(), malformed.SourceKind)
+								return
+							}
+							upstreamResp = retryResp
+							activeLease = retryLease
+							finalStatusCode = retryResp.StatusCode
+							continue
+						}
+						repairs = appendUniqueTag(repairs, "malformed_tool_unretryable")
+						if !retrySkippedPublished && retryEnabled {
+							retrySkippedPublished = true
+							s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+								"trace_id":    traceID,
+								"lane":        chosen.laneName,
+								"model":       chosen.model,
+								"attempt":     0,
+								"source_kind": malformed.SourceKind,
+								"reason":      malformed.Reason,
+								"outcome":     "skipped_emitted_output",
+							})
+						}
+						emit(ir.StreamEvent{Type: ir.EventTextDelta, Text: malformed.Raw})
 					} else {
-						emit(ev)
-					}
-					if stopped {
-						break
+						failRetryDouble(malformed.Reason, attempt0SourceKind)
+						return
 					}
 				}
-				eventName = ""
-			}
-			if ctx.Err() != nil {
-				yield(ir.StreamEvent{}, ctx.Err())
-				return
-			}
-			if !stopped {
-				for _, ev := range oaiParser.Flush() {
-					if ev.Type == ir.EventDone {
-						for _, pe := range fsm.Flush() {
-							if !emit(pe) {
-								break
-							}
-						}
+				if attempt == 1 {
+					repairs = appendUniqueTag(repairs, "malformed_tool_retry")
+					rawPrev = attempt0RawPrev
+					if repPrev == "" && len(toolCalls) > 0 {
+						b, _ := json.Marshal(toolCalls[0])
+						repPrev = string(b)
 					}
-					if !stopped {
-						emit(ev)
-					}
-					if stopped {
-						break
-					}
+					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+						"trace_id":    traceID,
+						"lane":        chosen.laneName,
+						"model":       chosen.model,
+						"attempt":     1,
+						"source_kind": attempt0SourceKind,
+						"reason":      attempt0Reason,
+						"outcome":     "succeeded",
+					})
 				}
-			}
-			if !stopped {
-				for _, pe := range fsm.Flush() {
-					if !emit(pe) {
-						break
-					}
-				}
+				break
 			}
 		} else {
-			rawResp, _ := io.ReadAll(io.LimitReader(upstreamResp.Body, 16<<20))
-			if ctx.Err() != nil {
-				yield(ir.StreamEvent{}, ctx.Err())
-				return
-			}
-			recordedChunks = append(recordedChunks, cassette.SSEChunk{
-				Type:    "sse_chunk",
-				Seq:     0,
-				DeltaMS: time.Since(started).Milliseconds(),
-				Raw:     string(rawResp),
-			})
-			ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
-			res := extractNonStreamResponse(rawResp, egress)
-			usage = res.Usage
-			if res.Thinking != "" && !stopped {
-				emit(ir.StreamEvent{Type: ir.EventThinkingDelta, Text: res.Thinking})
-			}
-			for _, ev := range append(fsm.Feed(res.Text), fsm.Flush()...) {
-				if stopped {
-					break
+			for attempt := 0; attempt <= 1; attempt++ {
+				rawResp, _ := io.ReadAll(io.LimitReader(upstreamResp.Body, 16<<20))
+				if ctx.Err() != nil {
+					yield(ir.StreamEvent{}, ctx.Err())
+					return
 				}
-				if !emit(ev) {
-					break
+				recordedChunks = []cassette.SSEChunk{{
+					Type:    "sse_chunk",
+					Seq:     0,
+					DeltaMS: time.Since(started).Milliseconds(),
+					Raw:     string(rawResp),
+				}}
+				if ttftMS == 0 {
+					ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
 				}
-			}
-			for _, tc := range res.ToolCalls {
-				if stopped {
-					break
+				res := extractNonStreamResponse(rawResp, egress)
+				usage = res.Usage
+				fsm := repair.NewFSM(repair.Options{
+					MaxRepairBufferBytes:        cfg.Guardrails.MaxRepairBufferBytes,
+					TagLookaheadBytes:           cfg.Guardrails.TagLookaheadBytes,
+					DeclaredTools:               clone.Tools,
+					CaptureMalformedOnZeroFlush: retryEnabled,
+				})
+				var malformed *repair.MalformedToolAttempt
+				isStructuredFailure := false
+				var fsmEvents []ir.StreamEvent
+				var validCalls []ir.ToolCall
+				for _, ev := range append(fsm.Feed(res.Text), fsm.Flush()...) {
+					fsmEvents = append(fsmEvents, ev)
+					if ev.Type == ir.EventToolCall && ev.ToolCall != nil {
+						validCalls = append(validCalls, *ev.ToolCall)
+					}
 				}
-				tcCopy := tc
-				if !emit(ir.StreamEvent{Type: ir.EventToolCall, ToolCall: &tcCopy}) {
-					break
+				if mt, ok := fsm.MalformedTool(); ok {
+					malformed = &mt
 				}
-			}
-			if !stopped {
-				emit(ir.StreamEvent{Type: ir.EventUsage, Usage: &usage})
-				emit(ir.StreamEvent{Type: ir.EventDone, FinishReason: "stop"})
+				if retryEnabled {
+					for _, tc := range res.ToolCalls {
+						repairedTC, valTags, valErr := repair.ValidateToolCall(tc, clone.Tools)
+						if valErr != nil {
+							if malformed == nil {
+								rawTC, _ := json.Marshal(tc)
+								malformed = &repair.MalformedToolAttempt{
+									Raw:        string(rawTC),
+									SourceKind: "structured_tool_call",
+									Reason:     valErr.Error(),
+								}
+								isStructuredFailure = true
+							}
+							continue
+						}
+						for _, t := range valTags {
+							repairs = appendUniqueTag(repairs, t)
+						}
+						validCalls = append(validCalls, repairedTC)
+					}
+				} else {
+					validCalls = append(validCalls, res.ToolCalls...)
+				}
+				for _, rTag := range fsm.Repairs() {
+					repairs = appendUniqueTag(repairs, rTag)
+				}
+				if p := fsm.Previews(); len(p) > 0 {
+					if attempt == 0 {
+						rawPrev = p[0].Raw
+					}
+					repPrev = p[0].Repaired
+				}
+				if !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
+					retrySkippedPublished = true
+					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+						"trace_id":    traceID,
+						"lane":        chosen.laneName,
+						"model":       chosen.model,
+						"attempt":     0,
+						"source_kind": "text_tool_call",
+						"reason":      "malformed tool call observed after user bytes flushed",
+						"outcome":     "skipped_emitted_output",
+					})
+				}
+				if malformed != nil && retryEnabled {
+					if attempt == 0 && fsm.FlushedUserBytes() == 0 && len(validCalls) == 0 {
+						attempt0RawPrev = malformed.Raw
+						attempt0SourceKind = malformed.SourceKind
+						attempt0Reason = malformed.Reason
+						closeActiveUpstream(true)
+						retryBody, rbErr := dialect.BuildConstrainedRetryBody(chosenBody, &clone, egress, chosen.laneCfg.Driver, !isStructuredFailure)
+						if rbErr != nil {
+							failRetryDouble(rbErr.Error(), malformed.SourceKind)
+							return
+						}
+						retryResp, retryLease, rErr := s.acquireAndPostRetry(ctx, nil, chosen, egress, egress, retryBody, false)
+						if rErr != nil {
+							if ctx.Err() != nil {
+								yield(ir.StreamEvent{}, ctx.Err())
+								return
+							}
+							failRetryDouble(rErr.Error(), malformed.SourceKind)
+							return
+						}
+						upstreamResp = retryResp
+						activeLease = retryLease
+						finalStatusCode = retryResp.StatusCode
+						continue
+					}
+					if attempt == 1 {
+						failRetryDouble(malformed.Reason, attempt0SourceKind)
+						return
+					}
+					repairs = appendUniqueTag(repairs, "malformed_tool_unretryable")
+					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+						"trace_id":    traceID,
+						"lane":        chosen.laneName,
+						"model":       chosen.model,
+						"attempt":     0,
+						"source_kind": malformed.SourceKind,
+						"reason":      malformed.Reason,
+						"outcome":     "skipped_emitted_output",
+					})
+				}
+				if attempt == 1 {
+					repairs = appendUniqueTag(repairs, "malformed_tool_retry")
+					rawPrev = attempt0RawPrev
+					if repPrev == "" && len(validCalls) > 0 {
+						b, _ := json.Marshal(validCalls[0])
+						repPrev = string(b)
+					}
+					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+						"trace_id":    traceID,
+						"lane":        chosen.laneName,
+						"model":       chosen.model,
+						"attempt":     1,
+						"source_kind": attempt0SourceKind,
+						"reason":      attempt0Reason,
+						"outcome":     "succeeded",
+					})
+				}
+
+				emitNonStream := func(ev ir.StreamEvent) bool {
+					switch ev.Type {
+					case ir.EventThinkingDelta:
+						thinkingBuf.WriteString(ev.Text)
+						ev.Text = revMap.Restore(ev.Text)
+					case ir.EventTextDelta:
+						textBuf.WriteString(ev.Text)
+						ev.Text = revMap.Restore(ev.Text)
+					case ir.EventToolCall:
+						if ev.ToolCall != nil {
+							ev.ToolCall.Arguments = json.RawMessage(revMap.Restore(string(ev.ToolCall.Arguments)))
+							toolCalls = append(toolCalls, *ev.ToolCall)
+						}
+					}
+					if !yield(ev, nil) {
+						stopped = true
+						return false
+					}
+					return true
+				}
+				if res.Thinking != "" && !stopped {
+					emitNonStream(ir.StreamEvent{Type: ir.EventThinkingDelta, Text: res.Thinking})
+				}
+				for _, ev := range fsmEvents {
+					if stopped {
+						break
+					}
+					if ev.Type == ir.EventToolCall {
+						continue
+					}
+					if !emitNonStream(ev) {
+						break
+					}
+				}
+				for _, tc := range validCalls {
+					if stopped {
+						break
+					}
+					tcCopy := tc
+					if !emitNonStream(ir.StreamEvent{Type: ir.EventToolCall, ToolCall: &tcCopy}) {
+						break
+					}
+				}
+				if !stopped {
+					emitNonStream(ir.StreamEvent{Type: ir.EventUsage, Usage: &usage})
+					emitNonStream(ir.StreamEvent{Type: ir.EventDone, FinishReason: "stop"})
+				}
+				break
 			}
 		}
 
-		repairs := fsm.Repairs()
 		repJSON, _ := json.Marshal(repairs)
 		if len(repairs) == 0 {
 			repJSON = []byte("[]")
-		}
-		var rawPrev, repPrev string
-		if p := fsm.Previews(); len(p) > 0 {
-			rawPrev = p[0].Raw
-			repPrev = p[0].Repaired
 		}
 		tcJSON, _ := json.Marshal(toolCalls)
 		cass := &cassette.Cassette{
@@ -470,7 +835,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 			ModelServed:    chosen.model,
 			PrefixHash:     clone.PrefixHash,
 			KVPrefixStatus: kvStatus,
-			StatusCode:     int64(upstreamResp.StatusCode),
+			StatusCode:     int64(finalStatusCode),
 			InputTokens:    usage.InputTokens,
 			OutputTokens:   usage.OutputTokens,
 			CachedTokens:   usage.CachedInputTokens,

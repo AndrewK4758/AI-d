@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -448,11 +449,15 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 	}
 
 	// Stage 2: Input Secret Guardrail (fail-closed)
+	cfg := s.configSnapshot()
+	s.mu.RLock()
+	scanner := s.scanner
+	s.mu.RUnlock()
 	var revMap *guard.ReversibleMap
-	if s.cfg.Guardrails.ReversibleMemoryMap && s.cfg.Guardrails.SecretMode == "redact" {
+	if cfg.Guardrails.ReversibleMemoryMap && cfg.Guardrails.SecretMode == "redact" {
 		revMap = guard.NewReversibleMap()
 	}
-	transformedStr, hits, blocked, err := s.scanner.ScanAndTransform(string(rawBody), revMap)
+	transformedStr, hits, blocked, err := scanner.ScanAndTransform(string(rawBody), revMap)
 	if err != nil {
 		writeProxyError(w, http.StatusInternalServerError, "guardrail_error", err.Error())
 		return
@@ -548,6 +553,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 	// Stage 4: Lane Scheduler, retries, and ordered failover
 	var upstreamResp *http.Response
 	var chosen routeCandidate
+	var chosenBody []byte
 	var egress ir.Dialect
 	var fallbackHops int64
 	var lastErr error
@@ -607,6 +613,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 
 			upstreamResp = resp
 			chosen = cand
+			chosenBody = upstreamBody
 			activeLease = lease
 			fallbackHops = int64(idx)
 			candSucceeded = true
@@ -644,11 +651,23 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 		writeProxyError(w, http.StatusBadGateway, "upstream_failed", msg)
 		return
 	}
-	defer func() { _ = upstreamResp.Body.Close() }()
-	defer func() {
-		if activeLease != nil {
-			activeLease.Release(upstreamResp.StatusCode < 500)
+	// Managed explicitly so attempt-0 can be closed/released cleanly before retry-1.
+	closeActiveUpstream := func(healthy bool) {
+		if upstreamResp != nil {
+			_ = upstreamResp.Body.Close()
+			upstreamResp = nil
 		}
+		if activeLease != nil {
+			activeLease.Release(healthy)
+			activeLease = nil
+		}
+	}
+	activeHealthy := true
+	defer func() {
+		if upstreamResp != nil {
+			activeHealthy = upstreamResp.StatusCode < 500
+		}
+		closeActiveUpstream(activeHealthy)
 	}()
 
 	// Non-2xx client error passthrough (e.g. 400)
@@ -680,131 +699,370 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 	}
 
 	// Stage 5 & 6: Stream/process through Repair FSM + Outbound Guardrail
-	fsm := repair.NewFSM(repair.Options{
-		MaxRepairBufferBytes: s.cfg.Guardrails.MaxRepairBufferBytes,
-		TagLookaheadBytes:    s.cfg.Guardrails.TagLookaheadBytes,
-		DeclaredTools:        parsedReq.Tools,
-	})
-
+	// with single constrained retry when zero user bytes/tool calls/done flushed.
+	retryEnabled := cfg.Guardrails.RetryOnMalformedTool && len(parsedReq.Tools) > 0
 	var recordedChunks []cassette.SSEChunk
 	var thinkingBuf, textBuf strings.Builder
 	var toolCalls []ir.ToolCall
 	var usage ir.UsageMetrics
 	var ttftMS float64
+	var repairs []string
+	var rawPrev, repPrev string
+	var attempt0RawPrev, attempt0SourceKind, attempt0Reason string
+	var headersSent bool
+	var flusher http.Flusher
+	var retrySkippedPublished bool
 	lastChunkAt := started
 	isSSE := strings.Contains(upstreamResp.Header.Get("Content-Type"), "text/event-stream")
+	finalStatusCode := upstreamResp.StatusCode
+
+	failRetryDouble := func(reason, sourceKind string) {
+		closeActiveUpstream(true)
+		repairs = appendUniqueTag(repairs, "malformed_tool_retry_failed")
+		repJSON, _ := json.Marshal(repairs)
+		s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+			"trace_id":    traceID,
+			"lane":        chosen.laneName,
+			"model":       chosen.model,
+			"attempt":     1,
+			"source_kind": sourceKind,
+			"reason":      reason,
+			"outcome":     "failed",
+		})
+		s.persistTrace(store.ProxyTraceRecord{
+			TraceID:        traceID,
+			SessionID:      sessionID,
+			CallerTag:      callerTag,
+			Mode:           mode,
+			IngressDialect: string(ingress),
+			EgressDialect:  string(egress),
+			Lane:           chosen.laneName,
+			ModelRequested: parsedReq.Model,
+			ModelServed:    chosen.model,
+			PrefixHash:     parsedReq.PrefixHash,
+			KVPrefixStatus: kvStatus,
+			StatusCode:     http.StatusBadGateway,
+			RepairsJSON:    string(repJSON),
+			RedactionCount: redactionCount,
+			FallbackHops:   fallbackHops,
+			CreatedAtNS:    started.UnixNano(),
+		}, repairs, attempt0RawPrev, "", string(scrubReqPreview), reason, nil)
+		if headersSent {
+			writeDialectSSEError(w, flusher, ingress, "malformed_tool_retry_failed", reason)
+			return
+		}
+		writeProxyError(w, http.StatusBadGateway, "malformed_tool_retry_failed", reason)
+	}
 
 	if parsedReq.Stream && isSSE {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.WriteHeader(http.StatusOK)
-		flusher, _ := w.(http.Flusher)
+		writeHeaders := func() {
+			if headersSent {
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ = w.(http.Flusher)
+			headersSent = true
+		}
 
+		// Reused across attempt 0 and retry 1 so live thinking never duplicates
+		// message_start / response.created frames.
 		anthEnc := dialect.NewAnthropicStreamEncoder("msg_"+traceID, chosen.model)
 		respEnc := dialect.NewOpenAIResponsesStreamEncoder("resp_"+traceID, chosen.model)
 		toolIdx := 0
+		emittedToolCalls := 0
+		doneEmitted := false
 
-		emitNormalized := func(ev ir.StreamEvent) {
-			if ttftMS == 0 && (ev.Type == ir.EventTextDelta || ev.Type == ir.EventThinkingDelta || ev.Type == ir.EventToolCall) {
-				ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
-			}
-			switch ev.Type {
-			case ir.EventThinkingDelta:
-				thinkingBuf.WriteString(ev.Text)
-				ev.Text = revMap.Restore(ev.Text)
-			case ir.EventTextDelta:
-				textBuf.WriteString(ev.Text)
-				ev.Text = revMap.Restore(ev.Text)
-			case ir.EventToolCall:
-				if ev.ToolCall != nil {
-					restoredArgs := revMap.Restore(string(ev.ToolCall.Arguments))
-					ev.ToolCall.Arguments = json.RawMessage(restoredArgs)
-					toolCalls = append(toolCalls, *ev.ToolCall)
-				}
-			case ir.EventUsage:
-				if ev.Usage != nil {
-					usage = *ev.Usage
-				}
-			}
-
-			var outStr string
-			switch ingress {
-			case ir.DialectAnthropic:
-				outStr = anthEnc.Encode(ev)
-			case ir.DialectOpenAIResponses:
-				outStr = respEnc.Encode(ev)
-			case ir.DialectGemini:
-				outStr = dialect.EncodeGeminiSSEChunk(chosen.model, ev)
-			default:
-				outStr = dialect.EncodeOpenAISSEChunk("chatcmpl-"+traceID, chosen.model, ev, toolIdx)
-				if ev.Type == ir.EventToolCall {
-					toolIdx++
-				}
-			}
-			if outStr != "" {
-				_, _ = io.WriteString(w, outStr)
-				if flusher != nil {
-					flusher.Flush()
-				}
-			}
-		}
-
-		// Fast path: lossless pass-through when ingress == egress and no repairs needed?
-		// Still inspect raw SSE chunks for cassette recording + TTFT metrics + repair FSM.
-		reader := bufio.NewScanner(upstreamResp.Body)
-		reader.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		oaiParser := dialect.NewOpenAIStreamParser()
-		var eventName string
-		var chunkSeq int
-		for reader.Scan() {
-			line := reader.Text()
-			if strings.HasPrefix(line, "event: ") {
-				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
-				continue
-			}
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			data := strings.TrimPrefix(line, "data: ")
-			now := time.Now()
-			recordedChunks = append(recordedChunks, cassette.SSEChunk{
-				Type:    "sse_chunk",
-				Seq:     chunkSeq,
-				DeltaMS: now.Sub(lastChunkAt).Milliseconds(),
-				Raw:     "data: " + data + "\n\n",
+		for attempt := 0; attempt <= 1; attempt++ {
+			fsm := repair.NewFSM(repair.Options{
+				MaxRepairBufferBytes:        cfg.Guardrails.MaxRepairBufferBytes,
+				TagLookaheadBytes:           cfg.Guardrails.TagLookaheadBytes,
+				DeclaredTools:               parsedReq.Tools,
+				CaptureMalformedOnZeroFlush: retryEnabled,
 			})
-			chunkSeq++
-			lastChunkAt = now
+			recordedChunks = nil
+			var malformed *repair.MalformedToolAttempt
+			isStructuredFailure := false
 
-			rawEvents := parseDialectSSEEvents(egress, eventName, data, oaiParser)
-			for _, re := range rawEvents {
-				if re.Type == ir.EventTextDelta {
-					for _, pe := range fsm.Feed(re.Text) {
-						emitNormalized(pe)
+			emitNormalized := func(ev ir.StreamEvent) {
+				if ev.Type == ir.EventToolCall && ev.ToolCall != nil && retryEnabled {
+					repairedTC, valTags, valErr := repair.ValidateToolCall(*ev.ToolCall, parsedReq.Tools)
+					if valErr != nil {
+						rawTC, _ := json.Marshal(ev.ToolCall)
+						if attempt == 0 && fsm.FlushedUserBytes() == 0 && emittedToolCalls == 0 && !doneEmitted {
+							malformed = &repair.MalformedToolAttempt{
+								Raw:        string(rawTC),
+								SourceKind: "structured_tool_call",
+								Reason:     valErr.Error(),
+							}
+							isStructuredFailure = true
+							return
+						}
+						if attempt == 1 {
+							malformed = &repair.MalformedToolAttempt{
+								Raw:        string(rawTC),
+								SourceKind: "structured_tool_call",
+								Reason:     valErr.Error(),
+							}
+							return
+						}
+						repairs = appendUniqueTag(repairs, "malformed_tool_unretryable")
+						if !retrySkippedPublished {
+							retrySkippedPublished = true
+							s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+								"trace_id":    traceID,
+								"lane":        chosen.laneName,
+								"model":       chosen.model,
+								"attempt":     0,
+								"source_kind": "structured_tool_call",
+								"reason":      valErr.Error(),
+								"outcome":     "skipped_emitted_output",
+							})
+						}
+					} else {
+						*ev.ToolCall = repairedTC
+						for _, t := range valTags {
+							repairs = appendUniqueTag(repairs, t)
+						}
 					}
-				} else if re.Type == ir.EventDone {
-					for _, pe := range fsm.Flush() {
-						emitNormalized(pe)
+				}
+				if ttftMS == 0 && (ev.Type == ir.EventTextDelta || ev.Type == ir.EventThinkingDelta || ev.Type == ir.EventToolCall) {
+					ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
+				}
+				switch ev.Type {
+				case ir.EventThinkingDelta:
+					thinkingBuf.WriteString(ev.Text)
+					ev.Text = revMap.Restore(ev.Text)
+				case ir.EventTextDelta:
+					textBuf.WriteString(ev.Text)
+					ev.Text = revMap.Restore(ev.Text)
+				case ir.EventToolCall:
+					if ev.ToolCall != nil {
+						emittedToolCalls++
+						restoredArgs := revMap.Restore(string(ev.ToolCall.Arguments))
+						ev.ToolCall.Arguments = json.RawMessage(restoredArgs)
+						toolCalls = append(toolCalls, *ev.ToolCall)
 					}
-					emitNormalized(re)
-				} else {
-					emitNormalized(re)
+				case ir.EventUsage:
+					if ev.Usage != nil {
+						usage = *ev.Usage
+					}
+				case ir.EventDone:
+					doneEmitted = true
+				}
+
+				var outStr string
+				switch ingress {
+				case ir.DialectAnthropic:
+					outStr = anthEnc.Encode(ev)
+				case ir.DialectOpenAIResponses:
+					outStr = respEnc.Encode(ev)
+				case ir.DialectGemini:
+					outStr = dialect.EncodeGeminiSSEChunk(chosen.model, ev)
+				default:
+					outStr = dialect.EncodeOpenAISSEChunk("chatcmpl-"+traceID, chosen.model, ev, toolIdx)
+					if ev.Type == ir.EventToolCall {
+						toolIdx++
+					}
+				}
+				if outStr != "" {
+					writeHeaders()
+					_, _ = io.WriteString(w, outStr)
+					if flusher != nil {
+						flusher.Flush()
+					}
 				}
 			}
-			eventName = ""
-		}
-		for _, re := range oaiParser.Flush() {
-			if re.Type == ir.EventDone {
+
+			reader := bufio.NewScanner(upstreamResp.Body)
+			reader.Buffer(make([]byte, 64*1024), 4*1024*1024)
+			oaiParser := dialect.NewOpenAIStreamParser()
+			var eventName string
+			var chunkSeq int
+			for reader.Scan() && malformed == nil {
+				line := reader.Text()
+				if strings.HasPrefix(line, "event: ") {
+					eventName = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+					continue
+				}
+				if !strings.HasPrefix(line, "data: ") {
+					continue
+				}
+				data := strings.TrimPrefix(line, "data: ")
+				now := time.Now()
+				recordedChunks = append(recordedChunks, cassette.SSEChunk{
+					Type:    "sse_chunk",
+					Seq:     chunkSeq,
+					DeltaMS: now.Sub(lastChunkAt).Milliseconds(),
+					Raw:     "data: " + data + "\n\n",
+				})
+				chunkSeq++
+				lastChunkAt = now
+
+				rawEvents := parseDialectSSEEvents(egress, eventName, data, oaiParser)
+				for _, re := range rawEvents {
+					if re.Type == ir.EventTextDelta {
+						for _, pe := range fsm.Feed(re.Text) {
+							emitNormalized(pe)
+							if malformed != nil {
+								break
+							}
+						}
+						if malformed == nil {
+							if mt, ok := fsm.MalformedTool(); ok {
+								malformed = &mt
+								break
+							}
+						}
+					} else if re.Type == ir.EventDone {
+						for _, pe := range fsm.Flush() {
+							emitNormalized(pe)
+							if malformed != nil {
+								break
+							}
+						}
+						if malformed == nil {
+							if mt, ok := fsm.MalformedTool(); ok {
+								malformed = &mt
+								break
+							}
+							emitNormalized(re)
+						}
+					} else {
+						emitNormalized(re)
+					}
+					if malformed != nil {
+						break
+					}
+				}
+				eventName = ""
+			}
+			if malformed == nil {
+				for _, re := range oaiParser.Flush() {
+					if re.Type == ir.EventDone {
+						for _, pe := range fsm.Flush() {
+							emitNormalized(pe)
+							if malformed != nil {
+								break
+							}
+						}
+						if malformed == nil {
+							if mt, ok := fsm.MalformedTool(); ok {
+								malformed = &mt
+								break
+							}
+						}
+					}
+					if malformed != nil {
+						break
+					}
+					emitNormalized(re)
+					if malformed != nil {
+						break
+					}
+				}
+			}
+			if malformed == nil {
 				for _, pe := range fsm.Flush() {
 					emitNormalized(pe)
+					if malformed != nil {
+						break
+					}
 				}
 			}
-			emitNormalized(re)
+			if malformed == nil {
+				if mt, ok := fsm.MalformedTool(); ok {
+					malformed = &mt
+				}
+			}
+
+			for _, rTag := range fsm.Repairs() {
+				repairs = appendUniqueTag(repairs, rTag)
+			}
+			if p := fsm.Previews(); len(p) > 0 && (attempt == 1 || rawPrev == "") {
+				if attempt == 0 {
+					rawPrev = p[0].Raw
+				}
+				repPrev = p[0].Repaired
+			}
+			if !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
+				retrySkippedPublished = true
+				s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+					"trace_id":    traceID,
+					"lane":        chosen.laneName,
+					"model":       chosen.model,
+					"attempt":     0,
+					"source_kind": "text_tool_call",
+					"reason":      "malformed tool call observed after user bytes flushed",
+					"outcome":     "skipped_emitted_output",
+				})
+			}
+
+			if malformed != nil {
+				if attempt == 0 {
+					if retryEnabled && fsm.FlushedUserBytes() == 0 && emittedToolCalls == 0 && !doneEmitted {
+						attempt0RawPrev = malformed.Raw
+						attempt0SourceKind = malformed.SourceKind
+						attempt0Reason = malformed.Reason
+						closeActiveUpstream(true)
+						retryBody, rbErr := dialect.BuildConstrainedRetryBody(chosenBody, parsedReq, egress, chosen.laneCfg.Driver, !isStructuredFailure)
+						if rbErr != nil {
+							failRetryDouble(rbErr.Error(), malformed.SourceKind)
+							return
+						}
+						retryResp, retryLease, rErr := s.acquireAndPostRetry(r.Context(), r, chosen, ingress, egress, retryBody, true)
+						if rErr != nil {
+							failRetryDouble(rErr.Error(), malformed.SourceKind)
+							return
+						}
+						upstreamResp = retryResp
+						activeLease = retryLease
+						finalStatusCode = retryResp.StatusCode
+						continue
+					}
+					repairs = appendUniqueTag(repairs, "malformed_tool_unretryable")
+					if !retrySkippedPublished && retryEnabled {
+						retrySkippedPublished = true
+						s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+							"trace_id":    traceID,
+							"lane":        chosen.laneName,
+							"model":       chosen.model,
+							"attempt":     0,
+							"source_kind": malformed.SourceKind,
+							"reason":      malformed.Reason,
+							"outcome":     "skipped_emitted_output",
+						})
+					}
+					emitNormalized(ir.StreamEvent{Type: ir.EventTextDelta, Text: malformed.Raw})
+				} else {
+					failRetryDouble(malformed.Reason, attempt0SourceKind)
+					return
+				}
+			}
+
+			if attempt == 1 {
+				repairs = appendUniqueTag(repairs, "malformed_tool_retry")
+				rawPrev = attempt0RawPrev
+				if repPrev == "" && len(toolCalls) > 0 {
+					b, _ := json.Marshal(toolCalls[0])
+					repPrev = string(b)
+				}
+				s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+					"trace_id":    traceID,
+					"lane":        chosen.laneName,
+					"model":       chosen.model,
+					"attempt":     1,
+					"source_kind": attempt0SourceKind,
+					"reason":      attempt0Reason,
+					"outcome":     "succeeded",
+				})
+			}
+			break
 		}
-		for _, pe := range fsm.Flush() {
-			emitNormalized(pe)
-		}
+
+		writeHeaders()
 		if ingress == ir.DialectOpenAIChat {
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			if flusher != nil {
@@ -812,76 +1070,193 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 			}
 		}
 	} else {
-		rawResp, _ := io.ReadAll(io.LimitReader(upstreamResp.Body, 16<<20))
-		recordedChunks = append(recordedChunks, cassette.SSEChunk{
-			Type:    "sse_chunk",
-			Seq:     0,
-			DeltaMS: time.Since(started).Milliseconds(),
-			Raw:     string(rawResp),
-		})
-		ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
+		for attempt := 0; attempt <= 1; attempt++ {
+			rawResp, _ := io.ReadAll(io.LimitReader(upstreamResp.Body, 16<<20))
+			recordedChunks = []cassette.SSEChunk{{
+				Type:    "sse_chunk",
+				Seq:     0,
+				DeltaMS: time.Since(started).Milliseconds(),
+				Raw:     string(rawResp),
+			}}
+			if ttftMS == 0 {
+				ttftMS = float64(time.Since(started).Microseconds()) / 1000.0
+			}
 
-		if ingress == egress {
-			// Lossless byte-preserving response pass-through for non-streaming same-dialect calls.
-			usage = extractNonStreamResponse(rawResp, egress).Usage
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(upstreamResp.StatusCode)
-			_, _ = w.Write([]byte(revMap.Restore(string(rawResp))))
-			textBuf.Write(rawResp)
-		} else {
-			// Extract text/reasoning/tools from non-stream upstream JSON and feed repair FSM.
 			res := extractNonStreamResponse(rawResp, egress)
 			usage = res.Usage
+			fsm := repair.NewFSM(repair.Options{
+				MaxRepairBufferBytes:        cfg.Guardrails.MaxRepairBufferBytes,
+				TagLookaheadBytes:           cfg.Guardrails.TagLookaheadBytes,
+				DeclaredTools:               parsedReq.Tools,
+				CaptureMalformedOnZeroFlush: retryEnabled,
+			})
+			var malformed *repair.MalformedToolAttempt
+			isStructuredFailure := false
+			var validCalls []ir.ToolCall
+			var fsmText strings.Builder
+			var fsmThinking strings.Builder
 			if res.Thinking != "" {
-				thinkingBuf.WriteString(res.Thinking)
+				fsmThinking.WriteString(res.Thinking)
 			}
+
 			for _, ev := range append(fsm.Feed(res.Text), fsm.Flush()...) {
 				switch ev.Type {
 				case ir.EventThinkingDelta:
-					thinkingBuf.WriteString(ev.Text)
+					fsmThinking.WriteString(ev.Text)
 				case ir.EventTextDelta:
-					textBuf.WriteString(ev.Text)
+					fsmText.WriteString(ev.Text)
 				case ir.EventToolCall:
 					if ev.ToolCall != nil {
-						ev.ToolCall.Arguments = json.RawMessage(revMap.Restore(string(ev.ToolCall.Arguments)))
-						toolCalls = append(toolCalls, *ev.ToolCall)
+						validCalls = append(validCalls, *ev.ToolCall)
 					}
 				}
 			}
-			for _, tc := range res.ToolCalls {
-				tc.Arguments = json.RawMessage(revMap.Restore(string(tc.Arguments)))
-				toolCalls = append(toolCalls, tc)
+			if mt, ok := fsm.MalformedTool(); ok {
+				malformed = &mt
 			}
-			restoredText := revMap.Restore(textBuf.String())
-			restoredThinking := revMap.Restore(thinkingBuf.String())
-			var encoded []byte
-			switch ingress {
-			case ir.DialectAnthropic:
-				encoded = dialect.EncodeAnthropicJSON("msg_"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
-			case ir.DialectOpenAIResponses:
-				encoded = dialect.EncodeOpenAIResponsesJSON("resp_"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
-			case ir.DialectGemini:
-				encoded = dialect.EncodeGeminiJSON(chosen.model, restoredThinking, restoredText, toolCalls, usage)
-			default:
-				encoded = dialect.EncodeOpenAICompletionJSON("chatcmpl-"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
+
+			if retryEnabled {
+				for _, tc := range res.ToolCalls {
+					repairedTC, valTags, valErr := repair.ValidateToolCall(tc, parsedReq.Tools)
+					if valErr != nil {
+						if malformed == nil {
+							rawTC, _ := json.Marshal(tc)
+							malformed = &repair.MalformedToolAttempt{
+								Raw:        string(rawTC),
+								SourceKind: "structured_tool_call",
+								Reason:     valErr.Error(),
+							}
+							isStructuredFailure = true
+						}
+						continue
+					}
+					for _, t := range valTags {
+						repairs = appendUniqueTag(repairs, t)
+					}
+					validCalls = append(validCalls, repairedTC)
+				}
+			} else {
+				validCalls = append(validCalls, res.ToolCalls...)
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(encoded)
+
+			for _, rTag := range fsm.Repairs() {
+				repairs = appendUniqueTag(repairs, rTag)
+			}
+			if p := fsm.Previews(); len(p) > 0 {
+				if attempt == 0 {
+					rawPrev = p[0].Raw
+				}
+				repPrev = p[0].Repaired
+			}
+			if !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
+				retrySkippedPublished = true
+				s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+					"trace_id":    traceID,
+					"lane":        chosen.laneName,
+					"model":       chosen.model,
+					"attempt":     0,
+					"source_kind": "text_tool_call",
+					"reason":      "malformed tool call observed after user bytes flushed",
+					"outcome":     "skipped_emitted_output",
+				})
+			}
+
+			if malformed != nil && retryEnabled {
+				if attempt == 0 && fsm.FlushedUserBytes() == 0 && len(validCalls) == 0 {
+					attempt0RawPrev = malformed.Raw
+					attempt0SourceKind = malformed.SourceKind
+					attempt0Reason = malformed.Reason
+					closeActiveUpstream(true)
+					retryBody, rbErr := dialect.BuildConstrainedRetryBody(chosenBody, parsedReq, egress, chosen.laneCfg.Driver, !isStructuredFailure)
+					if rbErr != nil {
+						failRetryDouble(rbErr.Error(), malformed.SourceKind)
+						return
+					}
+					retryResp, retryLease, rErr := s.acquireAndPostRetry(r.Context(), r, chosen, ingress, egress, retryBody, false)
+					if rErr != nil {
+						failRetryDouble(rErr.Error(), malformed.SourceKind)
+						return
+					}
+					upstreamResp = retryResp
+					activeLease = retryLease
+					finalStatusCode = retryResp.StatusCode
+					continue
+				}
+				if attempt == 1 {
+					failRetryDouble(malformed.Reason, attempt0SourceKind)
+					return
+				}
+				repairs = appendUniqueTag(repairs, "malformed_tool_unretryable")
+				s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+					"trace_id":    traceID,
+					"lane":        chosen.laneName,
+					"model":       chosen.model,
+					"attempt":     0,
+					"source_kind": malformed.SourceKind,
+					"reason":      malformed.Reason,
+					"outcome":     "skipped_emitted_output",
+				})
+			}
+
+			if attempt == 1 {
+				repairs = appendUniqueTag(repairs, "malformed_tool_retry")
+				rawPrev = attempt0RawPrev
+				if repPrev == "" && len(validCalls) > 0 {
+					b, _ := json.Marshal(validCalls[0])
+					repPrev = string(b)
+				}
+				s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+					"trace_id":    traceID,
+					"lane":        chosen.laneName,
+					"model":       chosen.model,
+					"attempt":     1,
+					"source_kind": attempt0SourceKind,
+					"reason":      attempt0Reason,
+					"outcome":     "succeeded",
+				})
+			}
+
+			retryUsedFSMRepair := len(fsm.Previews()) > 0
+			if ingress == egress && !retryUsedFSMRepair {
+				// Lossless byte-preserving response pass-through for non-streaming same-dialect calls.
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(finalStatusCode)
+				_, _ = w.Write([]byte(revMap.Restore(string(rawResp))))
+				textBuf.Write(rawResp)
+				toolCalls = validCalls
+				thinkingBuf.WriteString(fsmThinking.String())
+			} else {
+				thinkingBuf.WriteString(fsmThinking.String())
+				textBuf.WriteString(fsmText.String())
+				for i := range validCalls {
+					validCalls[i].Arguments = json.RawMessage(revMap.Restore(string(validCalls[i].Arguments)))
+				}
+				toolCalls = validCalls
+				restoredText := revMap.Restore(textBuf.String())
+				restoredThinking := revMap.Restore(thinkingBuf.String())
+				var encoded []byte
+				switch ingress {
+				case ir.DialectAnthropic:
+					encoded = dialect.EncodeAnthropicJSON("msg_"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
+				case ir.DialectOpenAIResponses:
+					encoded = dialect.EncodeOpenAIResponsesJSON("resp_"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
+				case ir.DialectGemini:
+					encoded = dialect.EncodeGeminiJSON(chosen.model, restoredThinking, restoredText, toolCalls, usage)
+				default:
+					encoded = dialect.EncodeOpenAICompletionJSON("chatcmpl-"+traceID, chosen.model, restoredThinking, restoredText, toolCalls, usage)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(encoded)
+			}
+			break
 		}
 	}
 
 	// Stage 7: Scrubbed Telemetry, SQLite persistence & Cassette save
-	repairs := fsm.Repairs()
 	repairsJSONBytes, _ := json.Marshal(repairs)
 	if len(repairs) == 0 {
 		repairsJSONBytes = []byte("[]")
-	}
-
-	var rawPrev, repPrev string
-	if p := fsm.Previews(); len(p) > 0 {
-		rawPrev = p[0].Raw
-		repPrev = p[0].Repaired
 	}
 	tcJSON, _ := json.Marshal(toolCalls)
 	cass := &cassette.Cassette{
@@ -924,7 +1299,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 		ModelServed:    chosen.model,
 		PrefixHash:     parsedReq.PrefixHash,
 		KVPrefixStatus: kvStatus,
-		StatusCode:     int64(upstreamResp.StatusCode),
+		StatusCode:     int64(finalStatusCode),
 		InputTokens:    usage.InputTokens,
 		OutputTokens:   usage.OutputTokens,
 		CachedTokens:   usage.CachedInputTokens,
@@ -1438,30 +1813,108 @@ func applyAuthHeader(req *http.Request, lane config.LaneConfig) {
 }
 
 func extractNonStreamResponse(raw []byte, d ir.Dialect) dialect.OpenAINonStreamResult {
-	if d == ir.DialectAnthropic {
-		var u ir.UsageMetrics
-		var r struct {
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-			Usage struct {
-				InputTokens  int64 `json:"input_tokens"`
-				OutputTokens int64 `json:"output_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal(raw, &r); err == nil {
-			u.InputTokens = r.Usage.InputTokens
-			u.OutputTokens = r.Usage.OutputTokens
-			var sb strings.Builder
-			for _, c := range r.Content {
-				sb.WriteString(c.Text)
-			}
-			return dialect.OpenAINonStreamResult{Text: sb.String(), Usage: u}
-		}
-		return dialect.OpenAINonStreamResult{Text: string(raw), Usage: u}
+	switch d {
+	case ir.DialectAnthropic:
+		return dialect.ExtractAnthropicNonStream(raw)
+	case ir.DialectOpenAIResponses:
+		return dialect.ExtractOpenAIResponsesNonStream(raw)
+	case ir.DialectGemini:
+		return dialect.ExtractGeminiNonStream(raw)
+	default:
+		return dialect.ExtractOpenAINonStream(raw)
 	}
-	return dialect.ExtractOpenAINonStream(raw)
+}
+
+func appendUniqueTag(dst []string, tag string) []string {
+	if tag == "" || slices.Contains(dst, tag) {
+		return dst
+	}
+	return append(dst, tag)
+}
+
+func (s *Service) acquireAndPostRetry(
+	ctx context.Context,
+	origReq *http.Request,
+	chosen routeCandidate,
+	ingress, egress ir.Dialect,
+	retryBody []byte,
+	stream bool,
+) (*http.Response, *scheduler.Lease, error) {
+	lease, acqErr := s.scheduler.Acquire(ctx, chosen.laneName, chosen.model)
+	if acqErr != nil {
+		return nil, nil, acqErr
+	}
+	endpoint := strings.TrimRight(chosen.laneCfg.BaseURL, "/") + egressPath(egress, chosen.model, stream)
+	upReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(retryBody))
+	if reqErr != nil {
+		lease.Release(false)
+		return nil, nil, reqErr
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	applyAuthHeader(upReq, chosen.laneCfg)
+	if origReq != nil && ingress == egress {
+		if beta := origReq.Header.Get("anthropic-beta"); beta != "" {
+			upReq.Header.Set("anthropic-beta", beta)
+		}
+		if ver := origReq.Header.Get("anthropic-version"); ver != "" {
+			upReq.Header.Set("anthropic-version", ver)
+		}
+	}
+	resp, doErr := s.httpClient.Do(upReq)
+	if ctx.Err() != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		lease.Release(true)
+		return nil, nil, ctx.Err()
+	}
+	if doErr != nil {
+		lease.Release(false)
+		return nil, nil, doErr
+	}
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		lease.Release(resp.StatusCode < 500)
+		return nil, nil, fmt.Errorf("retry upstream status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return resp, lease, nil
+}
+
+func writeDialectSSEError(w http.ResponseWriter, flusher http.Flusher, ingress ir.Dialect, code, msg string) {
+	var payload []byte
+	switch ingress {
+	case ir.DialectAnthropic:
+		payload, _ = json.Marshal(map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": code, "message": msg},
+		})
+		_, _ = io.WriteString(w, "event: error\ndata: "+string(payload)+"\n\n")
+	case ir.DialectOpenAIResponses:
+		payload, _ = json.Marshal(map[string]any{
+			"type":    "error",
+			"code":    code,
+			"message": msg,
+		})
+		_, _ = io.WriteString(w, "event: error\ndata: "+string(payload)+"\n\n")
+	case ir.DialectGemini:
+		payload, _ = json.Marshal(map[string]any{
+			"error": map[string]any{
+				"code":    http.StatusBadGateway,
+				"status":  "BAD_GATEWAY",
+				"message": code + ": " + msg,
+			},
+		})
+		_, _ = io.WriteString(w, "data: "+string(payload)+"\n\n")
+	default:
+		payload, _ = json.Marshal(map[string]any{
+			"error": map[string]any{"type": code, "message": msg},
+		})
+		_, _ = io.WriteString(w, "data: "+string(payload)+"\n\ndata: [DONE]\n\n")
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
 }
 
 func truncate(s string, n int) string {

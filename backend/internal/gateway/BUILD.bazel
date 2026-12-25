@@ -27,6 +27,7 @@ go_test(
     name = "gateway_test",
     srcs = [
         "gateway_test.go",
+        "retry_malformed_test.go",
         "route_match_test.go",
     ],
     deps = [
