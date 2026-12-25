@@ -764,3 +764,174 @@ func TestControlServerWorkspaceAndContextDirs(t *testing.T) {
 		t.Fatalf("expected extra_dirs preserved when omitted, got %+v", cfg2.Sandbox)
 	}
 }
+
+func TestControlTCPBearerAuthAndUDSUnaffected(t *testing.T) {
+	dir := shortTempDir(t)
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	persisted := config.DefaultConfig()
+	persisted.Server.ProxyListen = "127.0.0.1:4000"
+	persisted.Server.ControlTCP = ""
+	if err := config.Save(cfgPath, persisted); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+	persistedServer := persisted.Server
+
+	runtimeCfg := persisted
+	runtimeCfg.Server.ControlTCP = "127.0.0.1:0"
+	runtimeCfg.Server.ControlTCPToken = "super-secret-tcp-token-xyz"
+
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:           "127.0.0.1:4000",
+		ControlSocket:         filepath.Join(dir, "daemon.sock"),
+		Config:                runtimeCfg,
+		PersistedServerConfig: &persistedServer,
+		ConfigPath:            cfgPath,
+		Store:                 db,
+		Broker:                control.NewEventBroker(32),
+	})
+
+	for _, badTok := range []string{"", "   ", "has space", "has\ttab", "has\nnewline"} {
+		if _, err := srv.TCPHandler(badTok); err == nil {
+			t.Fatalf("TCPHandler(%q) expected error, got nil", badTok)
+		}
+		if _, err := control.RequireBearerToken(badTok, http.NotFoundHandler()); err == nil {
+			t.Fatalf("RequireBearerToken(%q) expected error, got nil", badTok)
+		}
+	}
+
+	const validToken = "super-secret-tcp-token-xyz"
+	tcpHandler, err := srv.TCPHandler(validToken)
+	if err != nil {
+		t.Fatalf("TCPHandler valid token: %v", err)
+	}
+	tcpSrv := httptest.NewServer(tcpHandler)
+	defer tcpSrv.Close()
+
+	// Unauthenticated TCP requests must return 401 with WWW-Authenticate header.
+	authCases := []struct {
+		name   string
+		path   string
+		header string
+	}{
+		{"missing header healthz", "/healthz", ""},
+		{"missing header sessions", "/v1/sessions", ""},
+		{"missing header events", "/v1/events", ""},
+		{"wrong scheme", "/healthz", "Basic " + validToken},
+		{"empty bearer", "/healthz", "Bearer "},
+		{"wrong token", "/healthz", "Bearer wrong-token"},
+		{"query param rejected", "/healthz?token=" + validToken, ""},
+	}
+	for _, tc := range authCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodGet, tcpSrv.URL+tc.path, nil)
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s: %v", tc.path, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", resp.StatusCode)
+			}
+			if wa := resp.Header.Get("WWW-Authenticate"); !strings.Contains(wa, "Bearer") {
+				t.Fatalf("WWW-Authenticate = %q, want Bearer realm", wa)
+			}
+		})
+	}
+
+	// Valid bearer token (case-insensitive scheme) succeeds on /healthz, /v1/sessions, and /v1/events.
+	for _, tc := range []struct {
+		path   string
+		scheme string
+	}{
+		{"/healthz", "Bearer"},
+		{"/v1/sessions", "bearer"},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, tcpSrv.URL+tc.path, nil)
+		req.Header.Set("Authorization", tc.scheme+" "+validToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("auth GET %s: %v", tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("auth GET %s status = %d, want 200", tc.path, resp.StatusCode)
+		}
+	}
+
+	evCtx, evCancel := context.WithCancel(context.Background())
+	evReq, _ := http.NewRequestWithContext(evCtx, http.MethodGet, tcpSrv.URL+"/v1/events", nil)
+	evReq.Header.Set("Authorization", "Bearer "+validToken)
+	evResp, err := http.DefaultClient.Do(evReq)
+	if err != nil {
+		evCancel()
+		t.Fatalf("auth GET /v1/events: %v", err)
+	}
+	if evResp.StatusCode != http.StatusOK || !strings.HasPrefix(evResp.Header.Get("Content-Type"), "text/event-stream") {
+		evCancel()
+		_ = evResp.Body.Close()
+		t.Fatalf("auth GET /v1/events got status=%d ct=%q", evResp.StatusCode, evResp.Header.Get("Content-Type"))
+	}
+	evCancel()
+	_ = evResp.Body.Close()
+
+	// GET /v1/config must never leak ControlTCPToken, and PUT /v1/config must not persist transient CLI ControlTCP.
+	cfgReq, _ := http.NewRequest(http.MethodGet, tcpSrv.URL+"/v1/config", nil)
+	cfgReq.Header.Set("Authorization", "Bearer "+validToken)
+	cfgResp, err := http.DefaultClient.Do(cfgReq)
+	if err != nil {
+		t.Fatalf("GET /v1/config: %v", err)
+	}
+	var rawCfgBuf bytes.Buffer
+	_, _ = rawCfgBuf.ReadFrom(cfgResp.Body)
+	_ = cfgResp.Body.Close()
+	if strings.Contains(rawCfgBuf.String(), validToken) {
+		t.Fatalf("GET /v1/config leaked control_tcp_token")
+	}
+
+	putReq, _ := http.NewRequest(http.MethodPut, tcpSrv.URL+"/v1/config", strings.NewReader(`{"guardrails":{"secret_mode":"redact","reversible_memory_map":true,"max_repair_buffer_bytes":262144,"tag_lookahead_bytes":32,"retry_on_malformed_tool":false}}`))
+	putReq.Header.Set("Authorization", "Bearer "+validToken)
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /v1/config: resp=%v err=%v", putResp, err)
+	}
+	_ = putResp.Body.Close()
+	savedBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile config: %v", err)
+	}
+	savedText := string(savedBytes)
+	if strings.Contains(savedText, validToken) || strings.Contains(savedText, "control_tcp: 127.0.0.1:0") {
+		t.Fatalf("PUT /v1/config persisted transient CLI control_tcp or token:\n%s", savedText)
+	}
+
+	// UDS listener remains unaffected (no Authorization header needed).
+	sockPath := filepath.Join(dir, "daemon.sock")
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	udsSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = udsSrv.Serve(ln) }()
+	defer func() { _ = udsSrv.Close() }()
+
+	udsClient := unixHTTPClient(sockPath)
+	udsResp, err := udsClient.Get("http://unix/healthz")
+	if err != nil {
+		t.Fatalf("UDS GET /healthz: %v", err)
+	}
+	_ = udsResp.Body.Close()
+	if udsResp.StatusCode != http.StatusOK {
+		t.Fatalf("UDS GET /healthz status = %d, want 200", udsResp.StatusCode)
+	}
+}

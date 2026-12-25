@@ -3,11 +3,14 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -63,9 +66,25 @@ func (m MCPServerConfig) IsEnabled() bool {
 }
 
 type ServerConfig struct {
-	ProxyListen   string `yaml:"proxy_listen"`
-	ControlSocket string `yaml:"control_socket"`
-	CassettesDir  string `yaml:"cassettes_dir"`
+	ProxyListen        string `yaml:"proxy_listen"`
+	ControlSocket      string `yaml:"control_socket"`
+	ControlTCP         string `yaml:"control_tcp,omitempty"`
+	ControlTCPToken    string `yaml:"control_tcp_token,omitempty"`
+	ControlTCPTokenEnv string `yaml:"control_tcp_token_env,omitempty"`
+	CassettesDir       string `yaml:"cassettes_dir"`
+}
+
+// ResolveControlTCPToken resolves the bearer token for server.control_tcp.
+// When control_tcp_token_env is explicitly configured, only that environment
+// variable is consulted (empty/unset fails closed without falling back).
+func (s ServerConfig) ResolveControlTCPToken() string {
+	if envName := strings.TrimSpace(s.ControlTCPTokenEnv); envName != "" {
+		return strings.TrimSpace(os.Getenv(envName))
+	}
+	if tok := strings.TrimSpace(s.ControlTCPToken); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(os.Getenv("AID_CONTROL_TCP_TOKEN"))
 }
 
 type CustomRedactRule struct {
@@ -376,6 +395,26 @@ func applyDefaults(cfg *Config) {
 }
 
 func Validate(cfg Config) error {
+	if addr := strings.TrimSpace(cfg.Server.ControlTCP); addr != "" {
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil || strings.TrimSpace(host) == "" {
+			return fmt.Errorf("invalid server.control_tcp %q (expected host:port)", cfg.Server.ControlTCP)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 0 || port > 65535 {
+			return fmt.Errorf("invalid server.control_tcp port %q in %q", portStr, cfg.Server.ControlTCP)
+		}
+		tok := cfg.Server.ResolveControlTCPToken()
+		if tok == "" {
+			if envName := strings.TrimSpace(cfg.Server.ControlTCPTokenEnv); envName != "" {
+				return fmt.Errorf("server.control_tcp requires bearer token, but env %q is unset or empty", envName)
+			}
+			return errors.New("server.control_tcp requires a bearer token (set control_tcp_token_env, control_tcp_token, or AID_CONTROL_TCP_TOKEN)")
+		}
+		if strings.IndexFunc(tok, unicode.IsSpace) >= 0 {
+			return errors.New("server.control_tcp bearer token must not contain whitespace")
+		}
+	}
 	if !validSecretModes[cfg.Guardrails.SecretMode] {
 		return fmt.Errorf("invalid guardrails.secret_mode %q (expected redact, block, or warn)", cfg.Guardrails.SecretMode)
 	}

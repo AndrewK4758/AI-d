@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/control/controlapi"
@@ -27,24 +29,26 @@ import (
 const Version = "0.1.1"
 
 type ServerConfig struct {
-	ProxyListen   string
-	ControlSocket string
-	Version       string
-	Config        config.Config
-	ConfigPath    string
-	Store         store.Store
-	Broker        *EventBroker
-	Gateway       *gateway.Service
-	Runtime       *runtime.Manager
-	Eval          *eval.Engine
-	A2AHandler    http.Handler
+	ProxyListen           string
+	ControlSocket         string
+	Version               string
+	Config                config.Config
+	PersistedServerConfig *config.ServerConfig
+	ConfigPath            string
+	Store                 store.Store
+	Broker                *EventBroker
+	Gateway               *gateway.Service
+	Runtime               *runtime.Manager
+	Eval                  *eval.Engine
+	A2AHandler            http.Handler
 }
 
 type Server struct {
-	cfg       ServerConfig
-	startedAt time.Time
-	cfgMu     sync.Mutex
-	liveCfg   config.Config
+	cfg                ServerConfig
+	startedAt          time.Time
+	cfgMu              sync.Mutex
+	liveCfg            config.Config
+	persistedServerCfg config.ServerConfig
 }
 
 var _ controlapi.ServerInterface = (*Server)(nil)
@@ -64,11 +68,56 @@ func NewServer(cfg ServerConfig) *Server {
 		liveCfg = config.DefaultConfig()
 		liveCfg.Server.ProxyListen = cfg.ProxyListen
 	}
-	return &Server{
-		cfg:       cfg,
-		startedAt: time.Now(),
-		liveCfg:   liveCfg,
+	persistedServerCfg := liveCfg.Server
+	if cfg.PersistedServerConfig != nil {
+		persistedServerCfg = *cfg.PersistedServerConfig
 	}
+	return &Server{
+		cfg:                cfg,
+		startedAt:          time.Now(),
+		liveCfg:            liveCfg,
+		persistedServerCfg: persistedServerCfg,
+	}
+}
+
+// RequireBearerToken enforces constant-time Bearer token authentication on next.
+// Fails loud if token is empty, contains whitespace, or next is nil.
+func RequireBearerToken(token string, next http.Handler) (http.Handler, error) {
+	if token == "" || strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+		return nil, errors.New("bearer token must be non-empty and contain no whitespace")
+	}
+	if next == nil {
+		return nil, errors.New("handler is required")
+	}
+	expected := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vals := r.Header.Values("Authorization")
+		if len(vals) != 1 {
+			writeUnauthorized(w)
+			return
+		}
+		scheme, presented, ok := strings.Cut(vals[0], " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") || presented == "" || strings.IndexFunc(presented, unicode.IsSpace) >= 0 {
+			writeUnauthorized(w)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(presented), expected) != 1 {
+			writeUnauthorized(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	}), nil
+}
+
+func writeUnauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="aid"`)
+	writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+}
+
+// TCPHandler returns the control-plane handler wrapped with mandatory
+// constant-time bearer-token authentication for TCP listeners.
+func (s *Server) TCPHandler(token string) (http.Handler, error) {
+	return RequireBearerToken(token, s.Handler())
 }
 
 func (s *Server) Handler() http.Handler {
@@ -1653,7 +1702,9 @@ func (s *Server) configResponseLocked() controlapi.ConfigResponse {
 
 func (s *Server) persistAndReloadLocked(next config.Config) error {
 	if strings.TrimSpace(s.cfg.ConfigPath) != "" {
-		if err := config.Save(s.cfg.ConfigPath, next); err != nil {
+		saveCfg := next
+		saveCfg.Server = s.persistedServerCfg
+		if err := config.Save(s.cfg.ConfigPath, saveCfg); err != nil {
 			return fmt.Errorf("save config: %w", err)
 		}
 	}
