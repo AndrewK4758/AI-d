@@ -61,7 +61,7 @@ type ApprovalBroker struct {
 
 	mu      sync.Mutex
 	pending map[string]*pendingWaiter
-	grants  map[string]map[string]bool // sessionID -> toolName -> granted
+	grants  map[string]map[string]map[Tier]bool // sessionID -> toolName -> tier -> granted
 }
 
 func NewApprovalBroker(st store.Store, scanner *guard.Scanner, pub EventPublisher, sandboxProfile string, timeout time.Duration) *ApprovalBroker {
@@ -78,7 +78,7 @@ func NewApprovalBroker(st store.Store, scanner *guard.Scanner, pub EventPublishe
 		sandboxProfile: sandboxProfile,
 		timeout:        timeout,
 		pending:        make(map[string]*pendingWaiter),
-		grants:         make(map[string]map[string]bool),
+		grants:         make(map[string]map[string]map[Tier]bool),
 	}
 }
 
@@ -96,7 +96,22 @@ func (b *ApprovalBroker) HasSessionGrant(sessionID, toolName string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if m, ok := b.grants[sessionID]; ok {
-		return m[toolName]
+		for _, granted := range m[toolName] {
+			if granted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasSessionGrantForTier checks whether sessionID holds a session-scoped grant
+// specifically for (toolName, tier), preventing cross-tier escalation.
+func (b *ApprovalBroker) HasSessionGrantForTier(sessionID, toolName string, tier Tier) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if m, ok := b.grants[sessionID]; ok {
+		return m[toolName][tier]
 	}
 	return false
 }
@@ -114,9 +129,12 @@ func (b *ApprovalBroker) Decide(ctx context.Context, approvalID, decision, reaso
 	delete(b.pending, approvalID)
 	if decision == "approve_session" {
 		if b.grants[pw.approval.SessionID] == nil {
-			b.grants[pw.approval.SessionID] = make(map[string]bool)
+			b.grants[pw.approval.SessionID] = make(map[string]map[Tier]bool)
 		}
-		b.grants[pw.approval.SessionID][pw.approval.ToolName] = true
+		if b.grants[pw.approval.SessionID][pw.approval.ToolName] == nil {
+			b.grants[pw.approval.SessionID][pw.approval.ToolName] = make(map[Tier]bool)
+		}
+		b.grants[pw.approval.SessionID][pw.approval.ToolName][pw.approval.CapabilityTier] = true
 	}
 	b.mu.Unlock()
 
@@ -202,7 +220,7 @@ func (b *ApprovalBroker) CancelRun(ctx context.Context, runID, reason string) {
 }
 
 func (b *ApprovalBroker) RequestAndWait(ctx context.Context, sessionID, runID, toolName string, tier Tier, args map[string]any) (ApprovalResolution, error) {
-	if b.HasSessionGrant(sessionID, toolName) {
+	if b.HasSessionGrantForTier(sessionID, toolName, tier) {
 		return ApprovalResolution{Decision: "approve_session", DecidedAtNS: time.Now().UnixNano()}, nil
 	}
 
@@ -309,26 +327,36 @@ func (b *ApprovalBroker) summarizeArgs(toolName string, args map[string]any) (st
 }
 
 // PluginOffloadConfig optionally configures automatic >8 KiB artifact offloading
-// for any built-in or MCP tool result inside AfterToolCallback.
+// and per-call network grant issuance for built-in and MCP tools.
 type PluginOffloadConfig struct {
-	Artifacts artifact.Service
-	AppName   string
-	UserID    string
+	Artifacts     artifact.Service
+	AppName       string
+	UserID        string
+	NetworkGrants *tools.NetworkGrantStore
 }
 
 // NewPlugin creates the unified ADK v2 plugin enforcing capability-tier policy
 // and HITL approvals across all built-in and MCP tools.
 func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, onStateChange func(status string), offload ...PluginOffloadConfig) (*plugin.Plugin, error) {
 	var offCfg *PluginOffloadConfig
-	if len(offload) > 0 && offload[0].Artifacts != nil {
+	if len(offload) > 0 && (offload[0].Artifacts != nil || offload[0].NetworkGrants != nil) {
 		c := offload[0]
 		offCfg = &c
+	}
+	grantIfNetwork := func(ctx agent.Context, tier Tier) (map[string]any, error) {
+		if tier != TierNetwork || offCfg == nil || offCfg.NetworkGrants == nil {
+			return nil, nil
+		}
+		if ctx == nil || !offCfg.NetworkGrants.Grant(ctx.FunctionCallID()) {
+			return map[string]any{"denied": true, "error": "network_grant_failed", "reason": "missing function call ID for network grant (fail closed)"}, nil
+		}
+		return nil, nil
 	}
 	return plugin.New(plugin.Config{
 		Name: "aid-policy",
 		BeforeToolCallback: func(ctx agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
 			name := t.Name()
-			dec := engine.Classify(name)
+			dec := engine.ClassifyToolCall(name, args)
 			if broker != nil && broker.pub != nil {
 				argsPreview, _ := broker.summarizeArgs(name, args)
 				broker.pub.PublishEvent("run.tool.called", "", sessionID, runID, map[string]any{
@@ -340,7 +368,7 @@ func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, 
 
 			switch dec.Action {
 			case ActionAllow:
-				return nil, nil
+				return grantIfNetwork(ctx, dec.Tier)
 			case ActionDeny:
 				if broker != nil && broker.store != nil {
 					argsSummary, _ := broker.summarizeArgs(name, args)
@@ -374,7 +402,7 @@ func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, 
 					return map[string]any{"denied": true, "error": err.Error()}, nil
 				}
 				if res.Decision == "approve_once" || res.Decision == "approve_session" {
-					return nil, nil
+					return grantIfNetwork(ctx, dec.Tier)
 				}
 				reason := res.Reason
 				if strings.TrimSpace(reason) == "" {
@@ -386,8 +414,11 @@ func NewPlugin(engine *Engine, broker *ApprovalBroker, sessionID, runID string, 
 			}
 		},
 		AfterToolCallback: func(ctx agent.Context, t tool.Tool, _, result map[string]any, toolErr error) (map[string]any, error) {
+			if offCfg != nil && offCfg.NetworkGrants != nil && ctx != nil {
+				offCfg.NetworkGrants.Revoke(ctx.FunctionCallID())
+			}
 			var replacement map[string]any
-			if toolErr == nil && offCfg != nil && result != nil {
+			if toolErr == nil && offCfg != nil && offCfg.Artifacts != nil && result != nil {
 				rawRes, err := json.Marshal(result)
 				if err == nil && len(rawRes) > tools.OffloadThresholdBytes {
 					var sc *guard.Scanner

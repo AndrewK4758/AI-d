@@ -1145,10 +1145,12 @@ func (m *Manager) executeRun(qr *queuedRun) {
 		effectiveSessionDirs = sesRec.ContextDirs
 	}
 	effectiveContextDirs := mergeContextDirs(effectiveWS, cfg.Sandbox.ExtraDirs, effectiveSessionDirs)
+	netGrants := tools.NewNetworkGrantStore()
 	builtInTools, err := tools.BuildWorkspaceTools(tools.PackOptions{
 		WorkspaceRoot:   effectiveWS,
 		ContextDirs:     effectiveContextDirs,
 		Sandbox:         activeSandbox,
+		NetworkGrants:   netGrants,
 		ArtifactService: m.artifacts,
 		MemoryService:   m.memory,
 		Scanner:         m.scanner,
@@ -1198,9 +1200,10 @@ func (m *Manager) executeRun(qr *queuedRun) {
 		entry.rec.RunID,
 		func(st string) { setStatus(RunStatus(st), "") },
 		policy.PluginOffloadConfig{
-			Artifacts: m.artifacts,
-			AppName:   qr.agentName,
-			UserID:    defaultUserID,
+			Artifacts:     m.artifacts,
+			AppName:       qr.agentName,
+			UserID:        defaultUserID,
+			NetworkGrants: netGrants,
 		},
 	)
 	if err != nil {
