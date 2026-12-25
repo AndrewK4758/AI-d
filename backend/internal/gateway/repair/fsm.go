@@ -58,6 +58,7 @@ type FSM struct {
 	toolCounter      int
 	previews         []ToolPreview
 	overflowed       bool
+	outputEmitted    bool
 	malformedTool    *MalformedToolAttempt
 }
 
@@ -91,6 +92,7 @@ func NewFSM(opts Options) *FSM {
 func (f *FSM) State() State          { return f.state }
 func (f *FSM) FlushedUserBytes() int { return f.flushedUserBytes }
 func (f *FSM) Overflowed() bool      { return f.overflowed }
+func (f *FSM) MarkOutputEmitted()    { f.outputEmitted = true }
 func (f *FSM) MalformedTool() (MalformedToolAttempt, bool) {
 	if f.malformedTool == nil {
 		return MalformedToolAttempt{}, false
@@ -456,7 +458,7 @@ func (f *FSM) trackBraces(ch byte) {
 
 func (f *FSM) handleMalformedToolBlock(rawDisplay, sourceKind, reason string) []ir.StreamEvent {
 	if f.captureMalformed {
-		if f.flushedUserBytes == 0 && !f.overflowed {
+		if f.flushedUserBytes == 0 && f.toolCounter == 0 && !f.outputEmitted && !f.overflowed {
 			if f.malformedTool == nil {
 				f.malformedTool = &MalformedToolAttempt{
 					Raw:        truncateMalformedPreview(rawDisplay, 4096),

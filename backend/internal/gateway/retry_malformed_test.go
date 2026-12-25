@@ -361,10 +361,17 @@ func TestRetrySkippedAfterValidToolCallEmitted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST: %v", err)
 	}
-	_, _ = io.ReadAll(resp.Body)
+	outBytes, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	outStr := string(outBytes)
 	if calls.Load() != 1 {
 		t.Fatalf("must NOT retry after valid tool_call #0 was emitted; got %d calls", calls.Load())
+	}
+	if strings.Contains(outStr, `"id":"bad_1"`) {
+		t.Fatalf("must NOT emit invalid structured tool_call #1 as tool_calls frame:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, `"finish_reason":"tool_calls"`) || !strings.Contains(outStr, "data: [DONE]") || !strings.Contains(outStr, "{broken") {
+		t.Fatalf("expected fallback text + preserved finish_reason/[DONE]:\n%s", outStr)
 	}
 	traces, _ := db.ListProxyTraces(context.Background(), store.TraceFilter{})
 	if len(traces) != 1 || !strings.Contains(traces[0].RepairsJSON, "malformed_tool_unretryable") {
@@ -659,4 +666,166 @@ func TestRetryNonStreamSameDialectRetryAndHealthyPassthrough(t *testing.T) {
 			t.Fatalf("expected verbatim passthrough:\n got: %s\nwant: %s", string(b), rawOK)
 		}
 	})
+
+	t.Run("same_dialect_repairable_structured_reencodes", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"rep-1","object":"chat.completion","model":"qwen3","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"fs.read","arguments":"{'path':'fixed.go',}"}}]}}],"usage":{"prompt_tokens":4,"completion_tokens":4}}`)
+		}))
+		defer upstream.Close()
+		gw, db, _ := newRetryGateway(t, upstream.URL, "llamacpp", true)
+		proxy := httptest.NewServer(gw.ProxyHandler())
+		defer proxy.Close()
+
+		resp, err := http.Post(proxy.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, string(b))
+		}
+		var parsed struct {
+			Choices []struct {
+				Message struct {
+					ToolCalls []struct {
+						Function struct {
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(b, &parsed); err != nil || len(parsed.Choices) != 1 || len(parsed.Choices[0].Message.ToolCalls) != 1 {
+			t.Fatalf("unexpected response json %s err=%v", string(b), err)
+		}
+		gotArgs := parsed.Choices[0].Message.ToolCalls[0].Function.Arguments
+		if gotArgs != `{"path":"fixed.go"}` {
+			t.Fatalf("expected repaired JSON args, got %q (raw=%s)", gotArgs, string(b))
+		}
+		traces, _ := db.ListProxyTraces(context.Background(), store.TraceFilter{})
+		if len(traces) != 1 || !strings.Contains(traces[0].RepairsJSON, "trailing_comma_quotes") {
+			t.Fatalf("expected trailing_comma_quotes repair tag, got %+v", traces)
+		}
+	})
+}
+
+func TestRetryOneProsePlusMalformedFailsDouble(t *testing.T) {
+	reqBody := `{
+		"model":"local-gpu/qwen3",
+		"stream":true,
+		"tools":[{"type":"function","function":{"name":"fs.read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],
+		"messages":[{"role":"user","content":"read a.go"}]
+	}`
+	t.Run("stream_proxy", func(t *testing.T) {
+		var calls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>{bad</tool_call>\"}}]}\n\n")
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Sure! <tool_call>{still_bad</tool_call>\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer upstream.Close()
+		gw, db, pub := newRetryGateway(t, upstream.URL, "llamacpp", true)
+		proxy := httptest.NewServer(gw.ProxyHandler())
+		defer proxy.Close()
+
+		resp, err := http.Post(proxy.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if calls.Load() != 2 || !strings.Contains(string(b), "malformed_tool_retry_failed") {
+			t.Fatalf("expected double-fail error on retry 1 prose+malformed, calls=%d body=%s", calls.Load(), string(b))
+		}
+		traces, _ := db.ListProxyTraces(context.Background(), store.TraceFilter{})
+		if len(traces) != 1 || traces[0].StatusCode != http.StatusBadGateway || !strings.Contains(traces[0].RepairsJSON, "malformed_tool_retry_failed") {
+			t.Fatalf("expected 502 malformed_tool_retry_failed trace, got %+v", traces)
+		}
+		evs := pub.retryEvents()
+		if len(evs) != 1 || evs[0].payload["outcome"] != "failed" {
+			t.Fatalf("expected single outcome=failed event, got %+v", evs)
+		}
+	})
+
+	t.Run("execute_ir_stream", func(t *testing.T) {
+		var calls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>{bad</tool_call>\"}}]}\n\n")
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Sure! <tool_call>{still_bad</tool_call>\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer upstream.Close()
+		gw, _, pub := newRetryGateway(t, upstream.URL, "llamacpp", true)
+		var gotErr error
+		for _, err := range gw.ExecuteIR(context.Background(), &ir.Request{
+			Model: "local-gpu/qwen3", Stream: true,
+			Tools:    []ir.ToolDef{{Name: "fs.read", SchemaJSON: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`)}},
+			Messages: []ir.Message{{Role: "user", Content: []ir.ContentBlock{{Type: "text", Text: "read"}}}},
+		}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+		}
+		if calls.Load() != 2 || gotErr == nil || !strings.Contains(gotErr.Error(), "malformed_tool_retry_failed") {
+			t.Fatalf("expected ExecuteIR double-fail error, calls=%d err=%v", calls.Load(), gotErr)
+		}
+		if evs := pub.retryEvents(); len(evs) != 1 || evs[0].payload["outcome"] != "failed" {
+			t.Fatalf("expected single outcome=failed event, got %+v", evs)
+		}
+	})
+}
+
+func TestStreamValidTextToolFollowedByMalformedDrainsDone(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>{\\\"name\\\":\\\"fs.read\\\",\\\"arguments\\\":{\\\"path\\\":\\\"first.go\\\"}}</tool_call>\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>{broken</tool_call>\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	gw, db, pub := newRetryGateway(t, upstream.URL, "llamacpp", true)
+	proxy := httptest.NewServer(gw.ProxyHandler())
+	defer proxy.Close()
+
+	resp, err := http.Post(proxy.URL+"/v1/messages", "application/json", strings.NewReader(`{
+		"model":"local-gpu/qwen3",
+		"stream":true,
+		"max_tokens":128,
+		"tools":[{"name":"fs.read","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}],
+		"messages":[{"role":"user","content":"read"}]
+	}`))
+	if err != nil {
+		t.Fatalf("POST /v1/messages: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	out := string(b)
+	if calls.Load() != 1 || !strings.Contains(out, "first.go") || !strings.Contains(out, "{broken") || !strings.Contains(out, "event: message_stop") {
+		t.Fatalf("expected single call with valid tool + broken text + message_stop, calls=%d out:\n%s", calls.Load(), out)
+	}
+	traces, _ := db.ListProxyTraces(context.Background(), store.TraceFilter{})
+	if len(traces) != 1 || !strings.Contains(traces[0].RepairsJSON, "malformed_tool_unretryable") {
+		t.Fatalf("expected malformed_tool_unretryable, got %+v", traces)
+	}
+	if evs := pub.retryEvents(); len(evs) != 1 || evs[0].payload["outcome"] != "skipped_emitted_output" {
+		t.Fatalf("expected skipped_emitted_output, got %+v", evs)
+	}
 }

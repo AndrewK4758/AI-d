@@ -350,10 +350,10 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 					if ev.Type == ir.EventToolCall && ev.ToolCall != nil && retryEnabled {
 						repairedTC, valTags, valErr := repair.ValidateToolCall(*ev.ToolCall, clone.Tools)
 						if valErr != nil {
-							rawTC, _ := json.Marshal(ev.ToolCall)
+							rawTC := formatRawToolCall(ev.ToolCall)
 							if attempt == 0 && fsm.FlushedUserBytes() == 0 && emittedToolCalls == 0 && !doneEmitted {
 								malformed = &repair.MalformedToolAttempt{
-									Raw:        string(rawTC),
+									Raw:        rawTC,
 									SourceKind: "structured_tool_call",
 									Reason:     valErr.Error(),
 								}
@@ -362,7 +362,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 							}
 							if attempt == 1 {
 								malformed = &repair.MalformedToolAttempt{
-									Raw:        string(rawTC),
+									Raw:        rawTC,
 									SourceKind: "structured_tool_call",
 									Reason:     valErr.Error(),
 								}
@@ -381,6 +381,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 									"outcome":     "skipped_emitted_output",
 								})
 							}
+							ev = ir.StreamEvent{Type: ir.EventTextDelta, Text: rawTC}
 						} else {
 							*ev.ToolCall = repairedTC
 							for _, t := range valTags {
@@ -401,6 +402,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 					case ir.EventToolCall:
 						if ev.ToolCall != nil {
 							emittedToolCalls++
+							fsm.MarkOutputEmitted()
 							ev.ToolCall.Arguments = json.RawMessage(revMap.Restore(string(ev.ToolCall.Arguments)))
 							toolCalls = append(toolCalls, *ev.ToolCall)
 						}
@@ -529,7 +531,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 					}
 					repPrev = p[0].Repaired
 				}
-				if !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
+				if attempt == 0 && !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
 					retrySkippedPublished = true
 					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
 						"trace_id":    traceID,
@@ -544,6 +546,14 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 
 				if stopped {
 					break
+				}
+				if attempt == 1 && (malformed != nil || slices.Contains(fsm.Repairs(), "malformed_tool_unretryable")) {
+					reason := "malformed tool call on retry"
+					if malformed != nil {
+						reason = malformed.Reason
+					}
+					failRetryDouble(reason, attempt0SourceKind)
+					return
 				}
 				if malformed != nil {
 					if attempt == 0 {
@@ -585,9 +595,6 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 							})
 						}
 						emit(ir.StreamEvent{Type: ir.EventTextDelta, Text: malformed.Raw})
-					} else {
-						failRetryDouble(malformed.Reason, attempt0SourceKind)
-						return
 					}
 				}
 				if attempt == 1 {
@@ -637,6 +644,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 				isStructuredFailure := false
 				var fsmEvents []ir.StreamEvent
 				var validCalls []ir.ToolCall
+				var invalidStructuredRaw []string
 				for _, ev := range append(fsm.Feed(res.Text), fsm.Flush()...) {
 					fsmEvents = append(fsmEvents, ev)
 					if ev.Type == ir.EventToolCall && ev.ToolCall != nil {
@@ -650,10 +658,11 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 					for _, tc := range res.ToolCalls {
 						repairedTC, valTags, valErr := repair.ValidateToolCall(tc, clone.Tools)
 						if valErr != nil {
+							rawTC := formatRawToolCall(&tc)
+							invalidStructuredRaw = append(invalidStructuredRaw, rawTC)
 							if malformed == nil {
-								rawTC, _ := json.Marshal(tc)
 								malformed = &repair.MalformedToolAttempt{
-									Raw:        string(rawTC),
+									Raw:        rawTC,
 									SourceKind: "structured_tool_call",
 									Reason:     valErr.Error(),
 								}
@@ -678,7 +687,7 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 					}
 					repPrev = p[0].Repaired
 				}
-				if !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
+				if attempt == 0 && !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
 					retrySkippedPublished = true
 					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
 						"trace_id":    traceID,
@@ -689,6 +698,14 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 						"reason":      "malformed tool call observed after user bytes flushed",
 						"outcome":     "skipped_emitted_output",
 					})
+				}
+				if attempt == 1 && retryEnabled && (malformed != nil || slices.Contains(fsm.Repairs(), "malformed_tool_unretryable")) {
+					reason := "malformed tool call on retry"
+					if malformed != nil {
+						reason = malformed.Reason
+					}
+					failRetryDouble(reason, attempt0SourceKind)
+					return
 				}
 				if malformed != nil && retryEnabled {
 					if attempt == 0 && fsm.FlushedUserBytes() == 0 && len(validCalls) == 0 {
@@ -715,20 +732,26 @@ func (s *Service) ExecuteIR(ctx context.Context, req *ir.Request) iter.Seq2[ir.S
 						finalStatusCode = retryResp.StatusCode
 						continue
 					}
-					if attempt == 1 {
-						failRetryDouble(malformed.Reason, attempt0SourceKind)
-						return
-					}
 					repairs = appendUniqueTag(repairs, "malformed_tool_unretryable")
-					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
-						"trace_id":    traceID,
-						"lane":        chosen.laneName,
-						"model":       chosen.model,
-						"attempt":     0,
-						"source_kind": malformed.SourceKind,
-						"reason":      malformed.Reason,
-						"outcome":     "skipped_emitted_output",
-					})
+					if !retrySkippedPublished {
+						retrySkippedPublished = true
+						s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+							"trace_id":    traceID,
+							"lane":        chosen.laneName,
+							"model":       chosen.model,
+							"attempt":     0,
+							"source_kind": malformed.SourceKind,
+							"reason":      malformed.Reason,
+							"outcome":     "skipped_emitted_output",
+						})
+					}
+					if len(invalidStructuredRaw) > 0 {
+						for _, rawInv := range invalidStructuredRaw {
+							fsmEvents = append(fsmEvents, ir.StreamEvent{Type: ir.EventTextDelta, Text: rawInv})
+						}
+					} else if malformed.Raw != "" {
+						fsmEvents = append(fsmEvents, ir.StreamEvent{Type: ir.EventTextDelta, Text: malformed.Raw})
+					}
 				}
 				if attempt == 1 {
 					repairs = appendUniqueTag(repairs, "malformed_tool_retry")

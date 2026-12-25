@@ -496,7 +496,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 	}
 	kvStatus := s.prefixes.Classify(sessionID, parsedReq.PrefixHash, parsedReq.SystemToolsHash)
 
-	scrubReqPreview, _, err := s.scanner.ScrubBytes(safeReqBody)
+	scrubReqPreview, _, err := scanner.ScrubBytes(safeReqBody)
 	if err != nil {
 		writeProxyError(w, http.StatusInternalServerError, "guardrail_error", err.Error())
 		return
@@ -790,10 +790,10 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 				if ev.Type == ir.EventToolCall && ev.ToolCall != nil && retryEnabled {
 					repairedTC, valTags, valErr := repair.ValidateToolCall(*ev.ToolCall, parsedReq.Tools)
 					if valErr != nil {
-						rawTC, _ := json.Marshal(ev.ToolCall)
+						rawTC := formatRawToolCall(ev.ToolCall)
 						if attempt == 0 && fsm.FlushedUserBytes() == 0 && emittedToolCalls == 0 && !doneEmitted {
 							malformed = &repair.MalformedToolAttempt{
-								Raw:        string(rawTC),
+								Raw:        rawTC,
 								SourceKind: "structured_tool_call",
 								Reason:     valErr.Error(),
 							}
@@ -802,7 +802,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 						}
 						if attempt == 1 {
 							malformed = &repair.MalformedToolAttempt{
-								Raw:        string(rawTC),
+								Raw:        rawTC,
 								SourceKind: "structured_tool_call",
 								Reason:     valErr.Error(),
 							}
@@ -821,6 +821,9 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 								"outcome":     "skipped_emitted_output",
 							})
 						}
+						// Never emit an invalid structured tool_call; degrade to plain text
+						// while draining the remainder of the stream and EventDone cleanly.
+						ev = ir.StreamEvent{Type: ir.EventTextDelta, Text: rawTC}
 					} else {
 						*ev.ToolCall = repairedTC
 						for _, t := range valTags {
@@ -841,6 +844,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 				case ir.EventToolCall:
 					if ev.ToolCall != nil {
 						emittedToolCalls++
+						fsm.MarkOutputEmitted()
 						restoredArgs := revMap.Restore(string(ev.ToolCall.Arguments))
 						ev.ToolCall.Arguments = json.RawMessage(restoredArgs)
 						toolCalls = append(toolCalls, *ev.ToolCall)
@@ -987,7 +991,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 				}
 				repPrev = p[0].Repaired
 			}
-			if !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
+			if attempt == 0 && !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
 				retrySkippedPublished = true
 				s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
 					"trace_id":    traceID,
@@ -998,6 +1002,15 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 					"reason":      "malformed tool call observed after user bytes flushed",
 					"outcome":     "skipped_emitted_output",
 				})
+			}
+
+			if attempt == 1 && (malformed != nil || slices.Contains(fsm.Repairs(), "malformed_tool_unretryable")) {
+				reason := "malformed tool call on retry"
+				if malformed != nil {
+					reason = malformed.Reason
+				}
+				failRetryDouble(reason, attempt0SourceKind)
+				return
 			}
 
 			if malformed != nil {
@@ -1036,9 +1049,6 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 						})
 					}
 					emitNormalized(ir.StreamEvent{Type: ir.EventTextDelta, Text: malformed.Raw})
-				} else {
-					failRetryDouble(malformed.Reason, attempt0SourceKind)
-					return
 				}
 			}
 
@@ -1092,7 +1102,9 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 			})
 			var malformed *repair.MalformedToolAttempt
 			isStructuredFailure := false
+			structuredRepaired := false
 			var validCalls []ir.ToolCall
+			var invalidStructuredRaw []string
 			var fsmText strings.Builder
 			var fsmThinking strings.Builder
 			if res.Thinking != "" {
@@ -1119,10 +1131,11 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 				for _, tc := range res.ToolCalls {
 					repairedTC, valTags, valErr := repair.ValidateToolCall(tc, parsedReq.Tools)
 					if valErr != nil {
+						rawTC := formatRawToolCall(&tc)
+						invalidStructuredRaw = append(invalidStructuredRaw, rawTC)
 						if malformed == nil {
-							rawTC, _ := json.Marshal(tc)
 							malformed = &repair.MalformedToolAttempt{
-								Raw:        string(rawTC),
+								Raw:        rawTC,
 								SourceKind: "structured_tool_call",
 								Reason:     valErr.Error(),
 							}
@@ -1130,8 +1143,11 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 						}
 						continue
 					}
-					for _, t := range valTags {
-						repairs = appendUniqueTag(repairs, t)
+					if len(valTags) > 0 {
+						structuredRepaired = true
+						for _, t := range valTags {
+							repairs = appendUniqueTag(repairs, t)
+						}
 					}
 					validCalls = append(validCalls, repairedTC)
 				}
@@ -1148,7 +1164,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 				}
 				repPrev = p[0].Repaired
 			}
-			if !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
+			if attempt == 0 && !retrySkippedPublished && retryEnabled && slices.Contains(fsm.Repairs(), "malformed_tool_unretryable") {
 				retrySkippedPublished = true
 				s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
 					"trace_id":    traceID,
@@ -1159,6 +1175,15 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 					"reason":      "malformed tool call observed after user bytes flushed",
 					"outcome":     "skipped_emitted_output",
 				})
+			}
+
+			if attempt == 1 && retryEnabled && (malformed != nil || slices.Contains(fsm.Repairs(), "malformed_tool_unretryable")) {
+				reason := "malformed tool call on retry"
+				if malformed != nil {
+					reason = malformed.Reason
+				}
+				failRetryDouble(reason, attempt0SourceKind)
+				return
 			}
 
 			if malformed != nil && retryEnabled {
@@ -1182,20 +1207,26 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 					finalStatusCode = retryResp.StatusCode
 					continue
 				}
-				if attempt == 1 {
-					failRetryDouble(malformed.Reason, attempt0SourceKind)
-					return
-				}
 				repairs = appendUniqueTag(repairs, "malformed_tool_unretryable")
-				s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
-					"trace_id":    traceID,
-					"lane":        chosen.laneName,
-					"model":       chosen.model,
-					"attempt":     0,
-					"source_kind": malformed.SourceKind,
-					"reason":      malformed.Reason,
-					"outcome":     "skipped_emitted_output",
-				})
+				if !retrySkippedPublished {
+					retrySkippedPublished = true
+					s.publish("proxy.tool.retry", traceID, sessionID, "", map[string]any{
+						"trace_id":    traceID,
+						"lane":        chosen.laneName,
+						"model":       chosen.model,
+						"attempt":     0,
+						"source_kind": malformed.SourceKind,
+						"reason":      malformed.Reason,
+						"outcome":     "skipped_emitted_output",
+					})
+				}
+				if len(invalidStructuredRaw) > 0 {
+					for _, rawInv := range invalidStructuredRaw {
+						fsmText.WriteString(rawInv)
+					}
+				} else if malformed.Raw != "" {
+					fsmText.WriteString(malformed.Raw)
+				}
 			}
 
 			if attempt == 1 {
@@ -1217,7 +1248,7 @@ func (s *Service) handleInferenceWithOverride(w http.ResponseWriter, r *http.Req
 			}
 
 			retryUsedFSMRepair := len(fsm.Previews()) > 0
-			if ingress == egress && !retryUsedFSMRepair {
+			if ingress == egress && !retryUsedFSMRepair && !structuredRepaired && len(invalidStructuredRaw) == 0 {
 				// Lossless byte-preserving response pass-through for non-streaming same-dialect calls.
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(finalStatusCode)
@@ -1825,6 +1856,25 @@ func extractNonStreamResponse(raw []byte, d ir.Dialect) dialect.OpenAINonStreamR
 	}
 }
 
+func formatRawToolCall(tc *ir.ToolCall) string {
+	if tc == nil {
+		return ""
+	}
+	b, err := json.Marshal(struct {
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}{
+		ID:        tc.ID,
+		Name:      tc.Name,
+		Arguments: string(tc.Arguments),
+	})
+	if err != nil {
+		return fmt.Sprintf(`{"id":%q,"name":%q,"arguments":%q}`, tc.ID, tc.Name, string(tc.Arguments))
+	}
+	return string(b)
+}
+
 func appendUniqueTag(dst []string, tag string) []string {
 	if tag == "" || slices.Contains(dst, tag) {
 		return dst
@@ -1840,7 +1890,10 @@ func (s *Service) acquireAndPostRetry(
 	retryBody []byte,
 	stream bool,
 ) (*http.Response, *scheduler.Lease, error) {
-	lease, acqErr := s.scheduler.Acquire(ctx, chosen.laneName, chosen.model)
+	s.mu.RLock()
+	sched := s.scheduler
+	s.mu.RUnlock()
+	lease, acqErr := sched.Acquire(ctx, chosen.laneName, chosen.model)
 	if acqErr != nil {
 		return nil, nil, acqErr
 	}

@@ -60,6 +60,34 @@ func TestCaptureMalformedOnZeroFlush(t *testing.T) {
 	if !ok3 || mt3.SourceKind != "gemma4_tool_call" || mt3.Reason == "" {
 		t.Fatalf("unexpected gemma4 MalformedTool: ok=%v mt=%+v", ok3, mt3)
 	}
+
+	// Valid tool_call #0 followed by malformed tool_call #1 and trailing prose must NOT capture or halt Feed.
+	fsm4 := repair.NewFSM(repair.Options{
+		DeclaredTools:               declaredTools(),
+		CaptureMalformedOnZeroFlush: true,
+	})
+	evs4 := feedChunked(fsm4, `<tool_call>{"name":"fs.read","arguments":{"path":"ok.go"}}</tool_call><tool_call>{broken</tool_call>TAIL`, 11)
+	if _, ok := fsm4.MalformedTool(); ok {
+		t.Fatalf("must not capture malformed tool after valid tool call #0")
+	}
+	if !slices.Contains(fsm4.Repairs(), "malformed_tool_unretryable") {
+		t.Fatalf("expected malformed_tool_unretryable tag, got %v", fsm4.Repairs())
+	}
+	var sawTool, sawBroken, sawTail bool
+	for _, ev := range evs4 {
+		if ev.Type == ir.EventToolCall && ev.ToolCall != nil && ev.ToolCall.Name == "fs.read" {
+			sawTool = true
+		}
+		if ev.Type == ir.EventTextDelta && strings.Contains(ev.Text, "{broken") {
+			sawBroken = true
+		}
+		if ev.Type == ir.EventTextDelta && strings.Contains(ev.Text, "TAIL") {
+			sawTail = true
+		}
+	}
+	if !sawTool || !sawBroken || !sawTail {
+		t.Fatalf("expected valid tool + broken fallback + trailing text, got tool=%v broken=%v tail=%v evs=%+v", sawTool, sawBroken, sawTail, evs4)
+	}
 }
 
 func TestValidateToolCallRepairsAndRejects(t *testing.T) {
