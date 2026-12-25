@@ -4,14 +4,20 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "sandbox",
-    srcs = ["sandbox.go"],
+    srcs = [
+        "docker.go",
+        "sandbox.go",
+    ],
     importpath = "github.com/ak/aid/backend/internal/runtime/sandbox",
     visibility = ["//backend:__subpackages__"],
 )
 
 go_test(
     name = "sandbox_test",
-    srcs = ["sandbox_test.go"],
+    srcs = [
+        "docker_test.go",
+        "sandbox_test.go",
+    ],
     deps = [":sandbox"],
 )
 
