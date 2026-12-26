@@ -16,6 +16,7 @@ import {
   deleteSession,
   discoverJetBrains,
   ensureDaemon,
+  exportSession,
   forkSession,
   getBudgets,
   getConfig,
@@ -1245,6 +1246,37 @@ function LiveShell({
     [socketPath, activeModel, hydrateSession, refreshSessionsList, emitStatus],
   );
 
+  const handleExportSession = useCallback(
+    (sessionId: string | undefined, outputPath: string) => {
+      if (!sessionId) {
+        emitStatus("Start or open a session before exporting", "info", "reply");
+        return;
+      }
+      const activeSes = sessions.find((s) => s.session_id === sessionId);
+      const baseDir = activeSes?.workspace_root || defaultWorkspace || process.cwd();
+      const defaultFile = `${sessionId}-export.json`;
+      exportSession(socketPath, sessionId)
+        .then((exported) => {
+          let raw = outputPath.trim();
+          if (raw === "~") raw = os.homedir();
+          else if (raw.startsWith("~/")) raw = path.join(os.homedir(), raw.slice(2));
+          let dest = raw ? (path.isAbsolute(raw) ? raw : path.resolve(baseDir, raw)) : path.join(baseDir, defaultFile);
+          if (fs.existsSync(dest) && fs.statSync(dest).isDirectory()) {
+            dest = path.join(dest, defaultFile);
+          }
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, JSON.stringify(exported, null, 2) + "\n", { mode: 0o600 });
+          emitStatus(
+            `Exported session (${exported.turns.length} turns, ${exported.events.length} events) -> ${dest}`,
+            "info",
+            "news",
+          );
+        })
+        .catch((err) => emitStatus(`Export failed: ${String(err)}`, "error", "news"));
+    },
+    [socketPath, sessions, defaultWorkspace, emitStatus],
+  );
+
   const handleRefreshModels = useCallback(() => {
     listProxyModels(initialHealth.proxy_listen)
       .then((list) => {
@@ -1674,6 +1706,7 @@ function LiveShell({
       onSavePreferences={handleSavePreferences}
       onChangeTranscriptMode={handleChangeTranscriptMode}
       onCompactSession={handleCompactSession}
+      onExportSession={handleExportSession}
       onUpdateSampling={handleUpdateSampling}
       onRefreshConfig={handleRefreshConfig}
       onSaveDaemonConfig={handleSaveDaemonConfig}

@@ -1192,6 +1192,48 @@ func (m *Manager) executeRun(qr *queuedRun) {
 		return
 	}
 
+	rootBudget, err := NewBudgetTracker(cfg.Budgets.PerSessionUSD, cfg.Budgets.PerSessionMaxTokens)
+	if err != nil {
+		setStatus(RunStatusFailed, err.Error())
+		m.emitFailure(entry.rec.SessionID, entry.rec.RunID, err.Error())
+		return
+	}
+	if m.gw != nil && cfg.Budgets.PerSessionUSD > 0 {
+		if snap, berr := m.gw.BudgetSnapshot(ctx, entry.rec.SessionID); berr == nil && snap.SessionUSD > 0 {
+			_ = rootBudget.Charge(snap.SessionUSD, 0)
+		}
+	}
+	allowedTiers := map[policy.Tier]bool{
+		policy.TierReadOnly: true,
+	}
+	if qr.policyProfile != "plan-readonly" {
+		allowedTiers[policy.TierWorkspaceWrite] = true
+		allowedTiers[policy.TierExecShell] = true
+		allowedTiers[policy.TierDestructive] = true
+		if cfg.Sandbox.AllowNetwork {
+			allowedTiers[policy.TierNetwork] = true
+		}
+	}
+	parentScope := AgentScope{
+		WorkspaceRoot: effectiveWS,
+		ContextDirs:   effectiveContextDirs,
+		AllowedTiers:  allowedTiers,
+		AllowNetwork:  cfg.Sandbox.AllowNetwork,
+		PolicyProfile: qr.policyProfile,
+		MaxBudgetUSD:  cfg.Budgets.PerSessionUSD,
+		MaxTokens:     cfg.Budgets.PerSessionMaxTokens,
+		Depth:         0,
+		MaxDepth:      DefaultMaxDelegationDepth,
+		Budget:        rootBudget,
+	}
+	delTool, err := BuildDelegateSubagentTool(m, entry.rec.SessionID, parentScope)
+	if err != nil {
+		setStatus(RunStatusFailed, err.Error())
+		m.emitFailure(entry.rec.SessionID, entry.rec.RunID, err.Error())
+		return
+	}
+	builtInTools = append(builtInTools, delTool)
+
 	mcpSets, mcpWarns := tools.BuildMCPToolsetsResilient(cfg.MCPServers)
 	defer tools.CloseToolsets(mcpSets)
 	for _, w := range mcpWarns {

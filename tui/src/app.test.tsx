@@ -69,7 +69,7 @@ const nowNs = nowMs * 1_000_000;
 
 const sampleHealth: HealthResponse = {
   status: "ok",
-  version: "0.2.0",
+  version: "0.2.1",
   pid: 4242,
   uptime_ms: 120,
   db_schema_version: 1,
@@ -985,22 +985,22 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
     );
     try {
       await sleep(20);
-      // Open full / menu -> starts at 1/42 (/agents)
+      // Open full / menu -> starts at 1/43 (/agents)
       inst.stdin.write("/");
       await sleep(20);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/42/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /1\/43/);
 
-      // Down arrow 5 times -> 6/42 (/steer, expects argument -> Enter fills "/steer ")
+      // Down arrow 5 times -> 6/43 (/steer, expects argument -> Enter fills "/steer ")
       for (let i = 0; i < 5; i++) {
         inst.stdin.write("\x1b[B");
         await sleep(10);
       }
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/42/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /6\/43/);
       inst.stdin.write("\r");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/steer /);
 
-      // Clear and scroll past 6 items down to /models (index 11 -> 12/42), Tab completes highlighted item
+      // Clear and scroll past 6 items down to /models (index 11 -> 12/43), Tab completes highlighted item
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
@@ -1010,20 +1010,20 @@ describe("Antigravity keybinds, mouse actions, responsive layout & AI-d Home", (
         await sleep(10);
       }
       const midFrame = stripAnsi(inst.lastFrame() ?? "");
-      assert.match(midFrame, /12\/42/);
+      assert.match(midFrame, /12\/43/);
       assert.match(midFrame, /▸ \/models/);
       inst.stdin.write("\t");
       await sleep(20);
       assert.match(stripAnsi(inst.lastFrame() ?? ""), /❯ \/models/);
 
-      // Up arrow wraps around from 1/42 -> 42/42 (/quit) and navigate /c -> /config to execute on Enter
+      // Up arrow wraps around from 1/43 -> 43/43 (/quit) and navigate /c -> /config to execute on Enter
       inst.stdin.write("\x15");
       await sleep(15);
       inst.stdin.write("/");
       await sleep(15);
       inst.stdin.write("\x1b[A");
       await sleep(15);
-      assert.match(stripAnsi(inst.lastFrame() ?? ""), /42\/42/);
+      assert.match(stripAnsi(inst.lastFrame() ?? ""), /43\/43/);
 
       inst.stdin.write("\x15");
       await sleep(15);
@@ -2230,6 +2230,165 @@ describe("ProxyInspector TraceDetailModal", () => {
         (f) => f.includes("Trace tr_1") && f.includes("[REDACTED:bearer_token:1]"),
       );
       assert.match(reopenedAfterFilter, /Trace tr_1/);
+    } finally {
+      inst.unmount();
+    }
+  });
+
+  it("supports /export command, command palette entry, and Settings Tab 4 sandbox driver + docker image editing", async () => {
+    const exports: Array<[string | undefined, string]> = [];
+    const savedDaemon: UpdateConfigRequest[] = [];
+    const baseCfg: ConfigResponse = {
+      config_path: "/tmp/aid-cfg.yaml",
+      writable: true,
+      proxy_listen: "127.0.0.1:4000",
+      guardrails: {
+        secret_mode: "redact",
+        reversible_memory_map: true,
+        max_repair_buffer_bytes: 262144,
+        tag_lookahead_bytes: 32,
+        retry_on_malformed_tool: true,
+      },
+      sandbox: {
+        mode: "strict",
+        driver: "bwrap",
+        bwrap_path: "/usr/bin/bwrap",
+        allow_network: false,
+      },
+      budgets: {
+        per_session_usd: 2,
+        daily_usd: 15,
+        monthly_usd: 120,
+        per_session_max_tokens: 500000,
+        on_exceed: "deny_cloud_allow_local",
+      },
+      mcp_servers: [],
+      lane_count: 1,
+      route_count: 1,
+      policy_rule_count: 4,
+    };
+
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        models: sampleModels,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        daemonConfig: baseCfg,
+        socketPath: sampleHealth.control_socket,
+        onExportSession: (sid, p) => exports.push([sid, p]),
+        onSaveDaemonConfig: (patch) => savedDaemon.push(patch),
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 120, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 30, configurable: true });
+      tty.emit("resize");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("ses_run"));
+
+      // /export and /export /tmp/out.json
+      inst.stdin.write("/export");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await waitForFrame(() => inst.lastFrame() ?? "", () => exports.length >= 1);
+      inst.stdin.write("/export /tmp/out.json");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await waitForFrame(() => inst.lastFrame() ?? "", () => exports.length >= 2);
+      assert.deepEqual(exports, [
+        ["ses_run", ""],
+        ["ses_run", "/tmp/out.json"],
+      ]);
+
+      // Command palette includes Export session JSON (filter to bring into view)
+      inst.stdin.write("\x1bp"); // Alt+P
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("Commands"));
+      inst.stdin.write("export");
+      const paletteFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Export session JSON"),
+      );
+      assert.match(paletteFrame, /Export session JSON/);
+      inst.stdin.write("\x1b");
+      await sleep(20);
+
+      // Open Settings directly to Daemon Config tab
+      inst.stdin.write("/config daemon");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("4 Daemon Config") && f.includes("Sandbox driver"),
+      );
+
+      // Move to row 4 (Sandbox driver) and cycle bwrap -> docker
+      for (let i = 0; i < 4; i++) {
+        inst.stdin.write("\x1b[B");
+        await sleep(10);
+      }
+      inst.stdin.write("l");
+      await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Sandbox driver") && f.includes("docker"),
+      );
+
+      // Move to row 5 (Docker image), press Enter to edit, test invalid leading '-' and whitespace
+      inst.stdin.write("\x1b[B");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("Enter apply"));
+
+      inst.stdin.write("-bad");
+      await sleep(10);
+      inst.stdin.write("\r");
+      const dashErrFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("must not start with '-'"),
+      );
+      assert.match(dashErrFrame, /must not start with '-'/);
+
+      // Clear with Ctrl+U, test whitespace error
+      inst.stdin.write("\x15");
+      await sleep(10);
+      inst.stdin.write("bad image");
+      await sleep(10);
+      inst.stdin.write("\r");
+      const wsErrFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("must not contain whitespace"),
+      );
+      assert.match(wsErrFrame, /must not contain whitespace/);
+
+      // Esc cancels edit without closing Settings
+      inst.stdin.write("\x1b");
+      const afterCancelFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("4 Daemon Config") && f.includes("Enter edit image"),
+      );
+      assert.match(afterCancelFrame, /4 Daemon Config/);
+      assert.doesNotMatch(afterCancelFrame, /must not contain whitespace/);
+
+      // Re-open edit, type alpine:3.21 (digits 3, 2, 1 MUST NOT switch tabs!), Enter, then Ctrl+Enter to save
+      inst.stdin.write("\r");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("Enter apply"));
+      inst.stdin.write("alpine:3.21");
+      const typedFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("alpine:3.21") && f.includes("Enter apply"),
+      );
+      assert.match(typedFrame, /alpine:3\.21/);
+      assert.match(typedFrame, /Docker image/);
+      inst.stdin.write("\r");
+      await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("alpine:3.21") && f.includes("Enter edit image"),
+      );
+
+      inst.stdin.write("\x1b[13;5u"); // Ctrl+Enter save & reload
+      await waitForFrame(() => inst.lastFrame() ?? "", () => savedDaemon.length >= 1);
+      assert.equal(savedDaemon[0]?.sandbox?.driver, "docker");
+      assert.equal(savedDaemon[0]?.sandbox?.docker_image, "alpine:3.21");
     } finally {
       inst.unmount();
     }

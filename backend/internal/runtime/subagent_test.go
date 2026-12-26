@@ -456,3 +456,166 @@ func TestNarrowScopeNestedLockedOverlayAndPolicyProfileMonotonicity(t *testing.T
 		t.Fatalf("expected child to inherit plan-readonly from parent session, got prof=%q err=%v", okRec.PolicyProfile, err)
 	}
 }
+
+type interactiveDelegateModel struct {
+	childWS    string
+	outsideDir string
+	parentTurn atomic.Int32
+}
+
+func (m *interactiveDelegateModel) Name() string                  { return "interactive-delegate" }
+func (m *interactiveDelegateModel) Capabilities() model.Capabilities { return model.Capabilities{AcceptsOutputSchemaAndTools: true} }
+
+func (m *interactiveDelegateModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		isChild := false
+		for _, c := range req.Contents {
+			for _, p := range c.Parts {
+				if strings.Contains(p.Text, "child-marker-xyz") {
+					isChild = true
+				}
+			}
+		}
+		if isChild {
+			yield(&model.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "child-delegated-ok"}}},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		turn := m.parentTurn.Add(1)
+		if turn == 1 {
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{FunctionCall: &genai.FunctionCall{
+							ID:   "del_ok",
+							Name: "delegate_subagent",
+							Args: map[string]any{
+								"name":           "helper",
+								"prompt":         "child-marker-xyz",
+								"workspace_root": m.childWS,
+								"allowed_tiers":  []any{"read_only"},
+							},
+						}},
+						{FunctionCall: &genai.FunctionCall{
+							ID:   "del_esc",
+							Name: "delegate_subagent",
+							Args: map[string]any{
+								"name":           "escape",
+								"prompt":         "should-fail",
+								"workspace_root": m.outsideDir,
+								"allowed_tiers":  []any{"read_only"},
+							},
+						}},
+					},
+				},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		var sawChildOK, sawEscapeErr bool
+		for _, c := range req.Contents {
+			for _, p := range c.Parts {
+				if p.FunctionResponse == nil {
+					continue
+				}
+				if p.FunctionResponse.ID == "del_ok" {
+					if rt, _ := p.FunctionResponse.Response["response_text"].(string); strings.Contains(rt, "child-delegated-ok") {
+						sawChildOK = true
+					}
+				}
+				if p.FunctionResponse.ID == "del_esc" {
+					if _, hasErr := p.FunctionResponse.Response["error"]; hasErr {
+						sawEscapeErr = true
+					}
+				}
+			}
+		}
+		reply := "delegation-failed"
+		if sawChildOK && sawEscapeErr {
+			reply = "interactive-delegation-verified"
+		}
+		yield(&model.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: reply}}},
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestInteractiveRunInvokesDelegateSubagentTool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	parentWS := t.TempDir()
+	childWS := filepath.Join(parentWS, "sub")
+	outsideDir := t.TempDir()
+	if err := os.MkdirAll(childWS, 0o755); err != nil {
+		t.Fatalf("mkdir childWS: %v", err)
+	}
+
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "interactive-del.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.Mode = "policy-only"
+	llm := &interactiveDelegateModel{childWS: childWS, outsideDir: outsideDir}
+	mgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       cfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return llm },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	rec, err := mgr.StartRun(ctx, runtime.StartRunParams{
+		SessionID:     "ses_interactive_parent",
+		Prompt:        "delegate this task",
+		WorkspaceRoot: parentWS,
+		PolicyProfile: "default-strict",
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, gerr := mgr.GetRun(rec.RunID)
+		if gerr != nil {
+			t.Fatalf("GetRun(%s): %v", rec.RunID, gerr)
+		}
+		if cur.Status == runtime.RunStatusCompleted || cur.Status == runtime.RunStatusFailed || cur.Status == runtime.RunStatusCancelled {
+			if cur.Status != runtime.RunStatusCompleted {
+				t.Fatalf("parent run ended %s: %s", cur.Status, cur.Error)
+			}
+			if !strings.Contains(cur.ResponseText, "interactive-delegation-verified") {
+				t.Fatalf("unexpected parent response: %q", cur.ResponseText)
+			}
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	sessions, err := db.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	foundChild := false
+	for _, s := range sessions {
+		if s.ParentID != nil && *s.ParentID == "ses_interactive_parent" {
+			foundChild = true
+			if s.WorkspaceRoot != childWS {
+				t.Fatalf("child workspace = %q, want %q", s.WorkspaceRoot, childWS)
+			}
+		}
+	}
+	if !foundChild {
+		t.Fatalf("expected child session with ParentID=ses_interactive_parent; got %+v", sessions)
+	}
+}

@@ -187,6 +187,7 @@ export interface AppProps {
   ) => void;
   onChangeTranscriptMode?: (mode: TranscriptViewMode) => void;
   onCompactSession?: (sessionId: string | undefined, instructions: string) => void;
+  onExportSession?: (sessionId: string | undefined, outputPath: string) => void;
   onUpdateSampling?: (next: ModelSamplingPrefs) => void;
   onRefreshConfig?: () => void;
   onSaveDaemonConfig?: (patch: UpdateConfigRequest) => void;
@@ -353,6 +354,7 @@ export function App({
   onSavePreferences,
   onChangeTranscriptMode,
   onCompactSession,
+  onExportSession,
   onUpdateSampling,
   onRefreshConfig,
   onSaveDaemonConfig,
@@ -668,6 +670,7 @@ export function App({
         keys: "Ctrl+O / /view",
       });
       cmds.push({ id: "compact_context", label: "Compact context", keys: "/compact" });
+      cmds.push({ id: "export_session", label: "Export session JSON", keys: "/export" });
       cmds.push({ id: "tune_params", label: "Model & context settings", keys: "/params" });
       cmds.push({ id: "rename_instance", label: "Rename instance", keys: "/rename" });
       cmds.push({ id: "copy_last", label: "Copy last reply", keys: "Alt+C / /copy" });
@@ -825,6 +828,10 @@ export function App({
           if (onCompactSession) onCompactSession(route.page === "agent" ? route.sessionId : undefined, "");
           else addMessage("reply", "info", "Compacting context");
           break;
+        case "export_session":
+          if (onExportSession) onExportSession(route.page === "agent" ? route.sessionId : undefined, "");
+          else addMessage("reply", "info", "Export session unavailable");
+          break;
         case "refresh_sessions":
           onRefreshSessions?.();
           addMessage("reply", "info", "Refreshed instances");
@@ -867,6 +874,7 @@ export function App({
       onClearQueue,
       onClearTurns,
       onCompactSession,
+      onExportSession,
       onCyclePolicyProfile,
       onDiscoverJetBrains,
       onRefreshConfig,
@@ -910,6 +918,15 @@ export function App({
           onCompactSession(sessionId, focus);
         } else {
           addMessage("reply", "info", focus ? `Compacting context (${focus})` : "Compacting context");
+        }
+        return;
+      }
+      if (lower === "/export" || lower.startsWith("/export ")) {
+        const targetPath = trimmed.slice(7).trim();
+        if (onExportSession) {
+          onExportSession(sessionId, targetPath);
+        } else {
+          addMessage("reply", "info", "Export session unavailable");
         }
         return;
       }
@@ -1369,6 +1386,7 @@ export function App({
       onClearTurns,
       onChangeTranscriptMode,
       onCompactSession,
+      onExportSession,
       onConnectJetBrains,
       onDeleteMCPServer,
       onDiscoverJetBrains,

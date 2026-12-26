@@ -7,7 +7,7 @@ Built as a Bazel `9.4.0` Bzlmod monorepo:
 - **Backend (`aidd`):** Zero-CGO static Go `1.27.5` daemon with SQLite state, Linux `bubblewrap` (`bwrap`) sandboxing, MCP client support, and an isolated proxy gateway (`backend/internal/gateway` has zero ADK dependencies).
 - **Terminal UI (`aid`):** Node.js `26.15.1`, Ink 8, and React 19 TUI with page routing, Kitty graphics support, formatted Markdown/diffs, and SGR mouse drag scrollbars.
 - **Contract:** Single-source OpenAPI 3.1.0 specification at [`contracts/openapi.yaml`](contracts/openapi.yaml).
-- **Pre-release:** [v0.2.0 on GitHub](https://github.com/AndrewK4758/AI-d/releases/tag/v0.2.0)
+- **Pre-release:** [v0.2.1 on GitHub](https://github.com/AndrewK4758/AI-d/releases/tag/v0.2.1)
 - **Architecture Spec:** [`docs/aid-architecture-spec.html`](docs/aid-architecture-spec.html)
 
 ---
@@ -21,9 +21,9 @@ Built as a Bazel `9.4.0` Bzlmod monorepo:
   - `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages)
   - `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` (Gemini REST)
   - `POST /v1/embeddings`
-- **Streaming tool-call repair & guardrails:** Repairs malformed/DSL tool calls mid-stream (including Gemma 4 DSL output), redacts/blocks/warns on secrets (`redact`, `block`, `warn`) with optional reversible memory mapping, tracks KV prefix hashes and `llama.cpp` slot affinity, applies per-lane circuit breakers/retries, and enforces session/daily/monthly budgets.
-- **Sandboxed local agent runtime:** SQLite-backed session history, per-session run queueing with cooperative (`inject`) and interrupting (`interrupt`) steering, policy profiles (`default-strict`, `auto-edit`, `plan-readonly`), Linux `bwrap` sandbox with multi-directory mounts (`--workspace`, `--add-dir`), MCP server management, JetBrains IDE discovery/connection, context compaction, A2A server endpoint, and replay/live cassette evaluations.
-- **Interactive terminal UI (`aid`):** Centered responsive layout with `Instances`, `Agent`, `Proxy`, and `Evals` pages; compact vs expanded model thoughts and tool turns (`Ctrl+O` / `/view` / `Ctrl+T`); click-and-drag mouse scrollbars (SGR `1002`/`1006`, preserving Ghostty `Shift+Drag` text selection); clipboard copy/paste; session rename/fork/delete; and a 4-tab `/config` dialog.
+- **Streaming tool-call repair, route matching & guardrails:** Repairs malformed/DSL tool calls mid-stream (including Gemma 4 DSL output), supports one-shot constrained retry via `retry_on_malformed_tool` when zero user bytes or tool calls have flushed, evaluates `routes[].match` predicates (`requires_tools`, `max_context_tokens`, `endpoint` including `/v1/embeddings`), redacts/blocks/warns on secrets (`redact`, `block`, `warn`) with optional reversible memory mapping, tracks KV prefix hashes and `llama.cpp` slot affinity, applies per-lane circuit breakers/retries, and enforces session/daily/monthly budgets.
+- **Sandboxed local agent runtime & control plane:** SQLite-backed session history, per-session run queueing with cooperative (`inject`) and interrupting (`interrupt`) steering, policy profiles (`default-strict`, `auto-edit`, `plan-readonly`), Linux `bwrap` or hardened Docker (`sandbox.driver: "docker"`, `sandbox.docker_image`) sandboxes with multi-directory mounts (`--workspace`, `--add-dir`) and per-call network grants (`tier: "network"`), default `delegate_subagent` tool with monotonically scoped child workspaces/tiers/budgets and ADK v2 directed graph workflows, optional authenticated `server.control_tcp` with constant-time bearer auth, resumable SSE and zero-dep WebSocket `/v1/events`, scrubbed session export (`GET /v1/sessions/{id}/export`), MCP server management, JetBrains IDE discovery/connection, context compaction, A2A server endpoint, and replay/live cassette evaluations.
+- **Interactive terminal UI (`aid`):** Centered responsive layout with `Instances`, `Agent`, `Proxy` (with `[Enter]` scrubbed request/response modal), and `Evals` pages; compact vs expanded model thoughts and tool turns (`Ctrl+O` / `/view` / `Ctrl+T`); click-and-drag mouse scrollbars (SGR `1002`/`1006`, preserving Ghostty `Shift+Drag` text selection); clipboard copy/paste; `/export [path]`; session rename/fork/delete; and a 4-tab `/config` dialog including sandbox driver and Docker image controls.
 
 ---
 
@@ -52,10 +52,10 @@ export PATH="$HOME/.asdf/shims:$PATH"
 curl -fsSL https://raw.githubusercontent.com/AndrewK4758/AI-d/main/install.sh | bash
 ```
 
-Or pin to `v0.2.0`:
+Or pin to `v0.2.1`:
 
 ```bash
-curl -fsSL https://github.com/AndrewK4758/AI-d/releases/download/v0.2.0/install.sh | bash -s -- --version v0.2.0
+curl -fsSL https://github.com/AndrewK4758/AI-d/releases/download/v0.2.1/install.sh | bash -s -- --version v0.2.1
 ```
 
 The release tarball is self-contained (`aidd`, `aid`, compiled TUI, runtime dependencies, and bundled Node.js `26.15.1`), verifies SHA-256 before extracting, installs to `~/.local/opt/aid`, links `aid` and `aidd` into `~/.local/bin`, and creates `~/.config/aid/config.yaml` only if missing.
@@ -97,10 +97,14 @@ bazel run //:aid -- \
 ### 3. Standalone daemon and CLI commands
 
 ```bash
-# Run daemon directly
-bazel run //:daemon -- serve --config "$HOME/.config/aid/config.yaml"
+# Run daemon directly (with optional authenticated TCP control plane alongside UDS)
+AID_CONTROL_TCP_TOKEN="replace-with-your-secret" \
+  bazel run //:daemon -- serve \
+  --config "$HOME/.config/aid/config.yaml" \
+  --control-tcp 127.0.0.1:4100 \
+  --control-tcp-token-env AID_CONTROL_TCP_TOKEN
 
-# Check daemon health and environment diagnostics
+# Check daemon health and environment diagnostics (reports live control_socket, bwrap, docker, SQLite)
 bazel run //:daemon -- status
 bazel run //:daemon -- doctor
 
@@ -113,13 +117,13 @@ bazel run //:daemon -- eval run --suite tool-repair-v1 --mode replay
 
 A reference systemd user unit is included at [`dist/aid.service`](dist/aid.service), and a sample config is at [`dist/config.sample.yaml`](dist/config.sample.yaml).
 
-### 4. Manual pre-release tarball (`v0.2.0` Linux amd64)
+### 4. Manual pre-release tarball (`v0.2.1` Linux amd64)
 
-Download `aid-0.2.0-linux-amd64.tar.gz` and `SHA256SUMS.txt` from the [v0.2.0 pre-release](https://github.com/AndrewK4758/AI-d/releases/tag/v0.2.0):
+Download `aid-0.2.1-linux-amd64.tar.gz` and `SHA256SUMS.txt` from the [v0.2.1 pre-release](https://github.com/AndrewK4758/AI-d/releases/tag/v0.2.1):
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf aid-0.2.0-linux-amd64.tar.gz
+tar -xzf aid-0.2.1-linux-amd64.tar.gz
 ./bin/aid version
 ./bin/aidd doctor
 ```
@@ -460,6 +464,7 @@ curl -sS http://127.0.0.1:4000/v1/chat/completions \
 | `Alt+C` / `Ctrl+Y` | Copy last reply |
 | `Ctrl+V` | Paste clipboard into prompt |
 | `Esc` | Stop active run (or clear draft / go back) |
+| `Enter` (on `Proxy` page) | Open scrubbed request/response trace modal (`Tab` switches Request/Response, `Esc` closes) |
 | `Alt+H` / `?` / `/help` | Toggle contextual help |
 | `Ctrl+C` (x2) | Detach TUI (keeps `aidd` daemon running) |
 | Click / Drag / Wheel | Navigate tabs, click `▲`/`▼` or track, drag scrollbar thumb (`█`), scroll lists |
@@ -472,7 +477,8 @@ curl -sS http://127.0.0.1:4000/v1/chat/completions \
 | `/view [compact\|expanded]`, `/expand`, `/collapse`, `/thoughts` | Switch transcript detail level |
 | `/dirs`, `/context`, `/workspace`, `/cd <path>` | Manage primary workspace and extra context dirs |
 | `/add-dir <path> [ro\|rw]`, `/rm-dir <path>` | Add or remove sandboxed context dirs live |
-| `/config`, `/settings` | Open 4-tab Settings dialog (Appearance, Model & Context, MCP & JetBrains, Daemon Config) |
+| `/config`, `/settings` | Open 4-tab Settings dialog (Appearance, Model & Context, MCP & JetBrains, Daemon Config incl. sandbox driver & Docker image) |
+| `/export [path]` | Export scrubbed session JSON to a file (defaults to `<session>-export.json` in workspace) |
 | `/mcp`, `/jetbrains` | Manage MCP servers and discover/connect JetBrains IDEs |
 | `/compact [focus]`, `/autocompact [on\|off\|30%-95%]` | Compact conversation context |
 | `/params`, `/set <param> <value>` | Tune sampling parameters (`temperature`, `top_p`, `top_k`, etc.) |
@@ -485,8 +491,12 @@ curl -sS http://127.0.0.1:4000/v1/chat/completions \
 ```bash
 export PATH="$HOME/.asdf/shims:$PATH"
 bazel build //... //dist:package
-bazel test --test_timeout=60 //...
+bazel test --test_timeout=60 //:check    # All 24 hermetic test targets
+bazel test --test_timeout=60 //...        # Includes local bwrap_live_test
 ! bazel query 'deps(//backend/internal/gateway/...)' | grep -qi adk && echo "INV-1: PASS"
+
+# Optional manual live eval matrix against running inference servers
+AID_EVAL_MODELS="default-code" bazel test //evals:live_matrix
 ```
 
 ---
@@ -588,7 +598,7 @@ bazel test --test_timeout=60 //backend/internal/config:config_test
 Option B (self-contained Linux amd64 release via installer script, no Bazel or Node required):
 
 ```bash
-curl -fsSL https://github.com/AndrewK4758/AI-d/releases/download/v0.2.0/install.sh | bash -s -- --version v0.2.0
+curl -fsSL https://github.com/AndrewK4758/AI-d/releases/download/v0.2.1/install.sh | bash -s -- --version v0.2.1
 # Installs to ~/.local/opt/aid and links ~/.local/bin/aid and ~/.local/bin/aidd
 ```
 
@@ -596,10 +606,10 @@ Option C (manual tarball download):
 
 ```bash
 mkdir -p /tmp/aid-install && cd /tmp/aid-install
-curl -fsSL -O https://github.com/AndrewK4758/AI-d/releases/download/v0.2.0/aid-0.2.0-linux-amd64.tar.gz
-curl -fsSL -O https://github.com/AndrewK4758/AI-d/releases/download/v0.2.0/SHA256SUMS.txt
+curl -fsSL -O https://github.com/AndrewK4758/AI-d/releases/download/v0.2.1/aid-0.2.1-linux-amd64.tar.gz
+curl -fsSL -O https://github.com/AndrewK4758/AI-d/releases/download/v0.2.1/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
-tar -xzf aid-0.2.0-linux-amd64.tar.gz
+tar -xzf aid-0.2.1-linux-amd64.tar.gz
 # Launchers are at ./bin/aid and ./bin/aidd
 ```
 
@@ -610,15 +620,19 @@ Schema contract (enforced by `backend/internal/config/config.go`):
 - `lanes.<name>.base_url` MUST NOT end with `/v1` (exception: OpenRouter uses `https://openrouter.ai/api`).
 - Name the primary local lane `local-gpu` so `/v1/models` and default unprefixed routing select it first.
 - `guardrails.secret_mode` MUST be one of: `redact`, `block`, `warn`.
-- `sandbox.mode` MUST be `strict` (requires `/usr/bin/bwrap`) or `policy-only`.
+- `sandbox.mode` MUST be `strict` (requires `/usr/bin/bwrap` or Docker) or `policy-only`.
+- `sandbox.driver` is optional (`bwrap` default, or `docker` with optional `sandbox.docker_image`).
+- `server.control_tcp` is optional; when set, `server.control_tcp_token_env` (or `AID_CONTROL_TCP_TOKEN`) MUST supply a non-empty bearer token with no whitespace.
 - `budgets.on_exceed` MUST be one of: `deny`, `deny_cloud_allow_local`, `warn`.
-- Never write raw secrets into YAML; use `api_key_env` only.
+- Never write raw secrets into YAML; use `api_key_env` and `control_tcp_token_env` only.
 
 Template (replace `<SANDBOX_MODE>`, `<DRIVER>`, `<BASE_URL>`, `<MAX_CONCURRENT>`, `<MODEL_ID>`):
 
 ```yaml
 server:
   proxy_listen: "127.0.0.1:4000"
+  # control_tcp: "127.0.0.1:4100"
+  # control_tcp_token_env: "AID_CONTROL_TCP_TOKEN"
   cassettes_dir: ""
 
 guardrails:
@@ -630,7 +644,9 @@ guardrails:
 
 sandbox:
   mode: "<SANDBOX_MODE>"
+  driver: "bwrap" # or "docker"
   bwrap_path: "/usr/bin/bwrap"
+  # docker_image: "debian:bookworm-slim"
   allow_network: false
   extra_dirs: []
 
@@ -659,6 +675,11 @@ routes:
       requires_tools: true
       max_context_tokens: 32768
     primary: "local-gpu/<MODEL_ID>"
+  # Optional embeddings route predicate:
+  # - alias: "*"
+  #   match:
+  #     endpoint: "/v1/embeddings"
+  #   primary: "local-gpu/<EMBED_MODEL_ID>"
 
 budgets:
   per_session_usd: 2.00

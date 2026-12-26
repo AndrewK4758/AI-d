@@ -703,6 +703,19 @@ func (m *Manager) RunSubagent(ctx context.Context, parentSessionID string, paren
 		return cloneRunRecord(entry.rec), err
 	}
 
+	maxDepth := childScope.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxDelegationDepth
+	}
+	if childScope.Depth < maxDepth {
+		delTool, derr := BuildDelegateSubagentTool(m, childSessionID, childScope)
+		if derr != nil {
+			setStatus(RunStatusFailed, derr.Error())
+			return cloneRunRecord(entry.rec), derr
+		}
+		childTools = append(childTools, delTool)
+	}
+
 	childEngine := policy.NewEngineForProfile(effectivePolicyRules(cfg), policyProfile).WithAllowedTiers(childScope.AllowedTiers)
 	polPlugin, err := policy.NewPlugin(
 		childEngine,
