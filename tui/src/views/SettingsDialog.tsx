@@ -50,6 +50,7 @@ const TRANSCRIPT_OPTIONS: Array<{ id: TranscriptViewMode; label: string }> = [
 
 const SECRET_MODES: Array<GuardrailsSettings["secret_mode"]> = ["redact", "block", "warn"];
 const SANDBOX_MODES: Array<SandboxSettings["mode"]> = ["strict", "policy-only"];
+const SANDBOX_DRIVERS: Array<"bwrap" | "docker"> = ["bwrap", "docker"];
 const BUDGET_ACTIONS: Array<BudgetsSettings["on_exceed"]> = [
   "deny_cloud_allow_local",
   "deny",
@@ -90,14 +91,23 @@ const MODEL_KEEP_IDX = 1 + MODEL_NUMERIC_ROWS.length; // 10
 const MODEL_CANCEL_IDX = MODEL_KEEP_IDX + 1; // 11
 const MODEL_FOCUS_COUNT = MODEL_CANCEL_IDX + 1; // 12
 
-const DAEMON_KEEP_IDX = 9;
-const DAEMON_CANCEL_IDX = 10;
-const DAEMON_FOCUS_COUNT = 11;
+const DAEMON_KEEP_IDX = 11;
+const DAEMON_CANCEL_IDX = 12;
+const DAEMON_FOCUS_COUNT = 13;
 
 interface DaemonDraft {
   guardrails: GuardrailsSettings;
   sandbox: SandboxSettings;
   budgets: BudgetsSettings;
+}
+
+function validateDockerImageInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("-")) return "Docker image must not start with '-'";
+  if (/\s/.test(trimmed)) return "Docker image must not contain whitespace";
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return "Docker image must not contain control characters";
+  return null;
 }
 
 function defaultDaemonDraft(cfg?: ConfigResponse | null): DaemonDraft {
@@ -112,10 +122,16 @@ function defaultDaemonDraft(cfg?: ConfigResponse | null): DaemonDraft {
           retry_on_malformed_tool: true,
         },
     sandbox: cfg?.sandbox
-      ? { ...cfg.sandbox }
+      ? {
+          ...cfg.sandbox,
+          driver: cfg.sandbox.driver ?? "bwrap",
+          docker_image: cfg.sandbox.docker_image ?? "",
+        }
       : {
           mode: "strict",
+          driver: "bwrap",
           bwrap_path: "/usr/bin/bwrap",
+          docker_image: "",
           allow_network: false,
         },
     budgets: cfg?.budgets
@@ -136,6 +152,8 @@ function daemonDraftEqual(a: DaemonDraft, b: DaemonDraft): boolean {
     a.guardrails.reversible_memory_map === b.guardrails.reversible_memory_map &&
     a.guardrails.retry_on_malformed_tool === b.guardrails.retry_on_malformed_tool &&
     a.sandbox.mode === b.sandbox.mode &&
+    (a.sandbox.driver ?? "bwrap") === (b.sandbox.driver ?? "bwrap") &&
+    (a.sandbox.docker_image ?? "") === (b.sandbox.docker_image ?? "") &&
     a.sandbox.allow_network === b.sandbox.allow_network &&
     a.budgets.on_exceed === b.budgets.on_exceed &&
     a.budgets.per_session_usd === b.budgets.per_session_usd &&
@@ -293,6 +311,7 @@ export function SettingsDialog({
   const [focusIdx, setFocusIdx] = useState(0);
   const [mcpIdx, setMcpIdx] = useState(0);
   const [addForm, setAddForm] = useState<AddMCPFormState | null>(null);
+  const [dockerImageEdit, setDockerImageEdit] = useState<{ value: string; error: string } | null>(null);
 
   const daemonDirty = !daemonDraftEqual(draftDaemon, baselineDaemon);
   const appearanceDirty =
@@ -335,15 +354,34 @@ export function SettingsDialog({
 
   const switchTab = (next: SettingsTab) => {
     setAddForm(null);
+    setDockerImageEdit(null);
     setTab(next);
     setFocusIdx(0);
+  };
+
+  const applyDockerImageEdit = (state: { value: string; error: string }) => {
+    const err = validateDockerImageInput(state.value);
+    if (err) {
+      setDockerImageEdit({ ...state, error: err });
+      return;
+    }
+    const trimmed = state.value.trim();
+    setDraftDaemon((prev) => ({
+      ...prev,
+      sandbox: { ...prev.sandbox, docker_image: trimmed || undefined },
+    }));
+    setDockerImageEdit(null);
   };
 
   const commitAll = () => {
     if (daemonDirty && onSaveDaemonConfig) {
       onSaveDaemonConfig({
         guardrails: draftDaemon.guardrails,
-        sandbox: draftDaemon.sandbox,
+        sandbox: {
+          ...draftDaemon.sandbox,
+          driver: draftDaemon.sandbox.driver ?? "bwrap",
+          docker_image: draftDaemon.sandbox.docker_image?.trim() || undefined,
+        },
         budgets: draftDaemon.budgets,
       });
     }
@@ -398,6 +436,10 @@ export function SettingsDialog({
     onCtrlEnter: () => {
       if (addForm) {
         submitAddForm(addForm);
+        return;
+      }
+      if (dockerImageEdit) {
+        applyDockerImageEdit(dockerImageEdit);
         return;
       }
       commitAll();
@@ -464,6 +506,32 @@ export function SettingsDialog({
         return;
       }
 
+      if (dockerImageEdit) {
+        if (key.escape) {
+          setDockerImageEdit(null);
+          return;
+        }
+        if (isCtrlEnterKey(input, key) || key.return) {
+          applyDockerImageEdit(dockerImageEdit);
+          return;
+        }
+        if (key.ctrl && input === "u") {
+          setDockerImageEdit({ value: "", error: "" });
+          return;
+        }
+        if (key.backspace || key.delete) {
+          setDockerImageEdit({ value: dockerImageEdit.value.slice(0, -1), error: "" });
+          return;
+        }
+        if (input && !key.ctrl && !key.meta) {
+          const clean = stripMouseSequences(input).replace(/[\r\n]/g, "");
+          if (clean) {
+            setDockerImageEdit({ value: dockerImageEdit.value + clean, error: "" });
+          }
+        }
+        return;
+      }
+
       if (key.escape) {
         onCancel(baselineTheme, baselineIcons, baselineGraphics, baselineSampling, baselineTranscriptMode);
         return;
@@ -473,6 +541,9 @@ export function SettingsDialog({
         return;
       }
       if (key.return) {
+        if (tab === "daemon" && focusIdx === 5) {
+          setDockerImageEdit({ value: draftDaemon.sandbox.docker_image ?? "", error: "" });
+        }
         return;
       }
       if (input === "1") {
@@ -693,17 +764,25 @@ export function SettingsDialog({
           sandbox: { ...prev.sandbox, mode: cycleItem(SANDBOX_MODES, prev.sandbox.mode, d) },
         }));
       } else if (focusIdx === 4 && (dir !== 0 || input === " ")) {
+        const d: -1 | 1 = dir === 0 ? 1 : dir;
+        setDraftDaemon((prev) => ({
+          ...prev,
+          sandbox: { ...prev.sandbox, driver: cycleItem(SANDBOX_DRIVERS, prev.sandbox.driver ?? "bwrap", d) },
+        }));
+      } else if (focusIdx === 5 && (input === " " || input === "e")) {
+        setDockerImageEdit({ value: draftDaemon.sandbox.docker_image ?? "", error: "" });
+      } else if (focusIdx === 6 && (dir !== 0 || input === " ")) {
         setDraftDaemon((prev) => ({
           ...prev,
           sandbox: { ...prev.sandbox, allow_network: !prev.sandbox.allow_network },
         }));
-      } else if (focusIdx === 5 && (dir !== 0 || input === " ")) {
+      } else if (focusIdx === 7 && (dir !== 0 || input === " ")) {
         const d: -1 | 1 = dir === 0 ? 1 : dir;
         setDraftDaemon((prev) => ({
           ...prev,
           budgets: { ...prev.budgets, on_exceed: cycleItem(BUDGET_ACTIONS, prev.budgets.on_exceed, d) },
         }));
-      } else if (focusIdx === 6 && dir !== 0) {
+      } else if (focusIdx === 8 && dir !== 0) {
         setDraftDaemon((prev) => ({
           ...prev,
           budgets: {
@@ -711,7 +790,7 @@ export function SettingsDialog({
             per_session_usd: Number(Math.max(0, Math.min(100, prev.budgets.per_session_usd + dir * 0.5)).toFixed(2)),
           },
         }));
-      } else if (focusIdx === 7 && dir !== 0) {
+      } else if (focusIdx === 9 && dir !== 0) {
         setDraftDaemon((prev) => ({
           ...prev,
           budgets: {
@@ -719,7 +798,7 @@ export function SettingsDialog({
             daily_usd: Number(Math.max(0, Math.min(500, prev.budgets.daily_usd + dir)).toFixed(2)),
           },
         }));
-      } else if (focusIdx === 8 && dir !== 0) {
+      } else if (focusIdx === 10 && dir !== 0) {
         setDraftDaemon((prev) => ({
           ...prev,
           budgets: {
@@ -743,6 +822,12 @@ export function SettingsDialog({
     { label: "Reversible map", value: draftDaemon.guardrails.reversible_memory_map ? "on" : "off", color: draftDaemon.guardrails.reversible_memory_map ? th.success : th.warning },
     { label: "Retry bad tools", value: draftDaemon.guardrails.retry_on_malformed_tool ? "on" : "off", color: draftDaemon.guardrails.retry_on_malformed_tool ? th.success : th.warning },
     { label: "Sandbox mode", value: draftDaemon.sandbox.mode, color: draftDaemon.sandbox.mode === "strict" ? th.success : th.warning },
+    { label: "Sandbox driver", value: draftDaemon.sandbox.driver ?? "bwrap", color: (draftDaemon.sandbox.driver ?? "bwrap") === "docker" ? th.info : th.success },
+    {
+      label: "Docker image",
+      value: dockerImageEdit ? `${dockerImageEdit.value}█` : draftDaemon.sandbox.docker_image || "debian:bookworm-slim (default)",
+      color: dockerImageEdit ? th.gold : draftDaemon.sandbox.docker_image ? th.text : th.readOnly,
+    },
     { label: "Sandbox network", value: draftDaemon.sandbox.allow_network ? "on" : "off", color: draftDaemon.sandbox.allow_network ? th.warning : th.success },
     { label: "On budget cap", value: draftDaemon.budgets.on_exceed, color: th.info },
     { label: "Session cap ($)", value: `$${draftDaemon.budgets.per_session_usd.toFixed(2)}` },
@@ -1058,13 +1143,16 @@ export function SettingsDialog({
                   {active ? "▸ " : "  "}
                   {row.label.padEnd(18, " ")}
                   <Text color={row.color ?? th.text}>
-                    {active ? "‹ " : "  "}
+                    {active && idx !== 5 ? "‹ " : "  "}
                     {row.value}
-                    {active ? " ›" : ""}
+                    {active && idx !== 5 ? " ›" : ""}
                   </Text>
                 </Text>
               );
             })}
+            {dockerImageEdit?.error && (
+              <Text color={th.error}>{`  ${dockerImageEdit.error}`}</Text>
+            )}
             <Box marginTop={1} flexDirection="column">
               <Text color={th.readOnly}>
                 {`  Global extra dirs: ${daemonConfig?.sandbox.extra_dirs?.length ?? 0} (manage via /dirs)`}
@@ -1075,7 +1163,11 @@ export function SettingsDialog({
                   Math.max(20, contentWidth - 2),
                 )}
               </Text>
-              <Text color={th.readOnly}>{"  h/l tweak · Ctrl+Enter save & reload"}</Text>
+              <Text color={th.readOnly}>
+                {dockerImageEdit
+                  ? "  Enter apply · Ctrl+U clear · Esc cancel"
+                  : "  h/l tweak · Enter edit image · Ctrl+Enter save & reload"}
+              </Text>
             </Box>
           </Box>
         )}
@@ -1083,10 +1175,10 @@ export function SettingsDialog({
 
       <Box marginTop={1} justifyContent="flex-end" gap={2} flexWrap="wrap">
         <AppButton
-          label={addForm ? "Ctrl+Enter Add" : "Ctrl+Enter Keep"}
+          label={addForm ? "Ctrl+Enter Add" : dockerImageEdit ? "Enter Apply" : "Ctrl+Enter Keep"}
           variant="primary"
           focused={
-            addForm
+            addForm || dockerImageEdit
               ? false
               : tab === "appearance"
                 ? focusIdx === 4
@@ -1101,7 +1193,7 @@ export function SettingsDialog({
           label="Esc Cancel"
           variant="secondary"
           focused={
-            addForm
+            addForm || dockerImageEdit
               ? false
               : tab === "appearance"
                 ? focusIdx === 5

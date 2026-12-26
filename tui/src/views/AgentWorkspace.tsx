@@ -122,6 +122,7 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string; complete: string }> = [
   { cmd: "/clear", desc: "Clear visible transcript", complete: "/clear" },
   { cmd: "/help", desc: "Show shortcuts & mouse", complete: "/help" },
   { cmd: "/compact", desc: "Compact context (/compact [focus])", complete: "/compact" },
+  { cmd: "/export", desc: "Export scrubbed session JSON (/export [path])", complete: "/export" },
   { cmd: "/autocompact", desc: "Auto-compact (on | off | 75%)", complete: "/autocompact " },
   { cmd: "/params", desc: "Model & context settings", complete: "/params" },
   { cmd: "/set", desc: "Set param (/set temp 0.3 | default)", complete: "/set " },
