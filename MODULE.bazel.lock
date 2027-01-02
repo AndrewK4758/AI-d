@@ -708,6 +708,11 @@
           "version": "v4.0.0"
         },
         {
+          "importpath": "golang.org/x/net",
+          "sha256": "37a1bbb96716ed4d2710d97e0b0009c1811a5fd00ac732bf3adb737840383e74",
+          "version": "v0.65.0"
+        },
+        {
           "importpath": "google.golang.org/adk/v2",
           "sha256": "cea991ebe597e260d1a811a935b86b1f895a95984a4569e3267da845fa2aee95",
           "version": "v2.11.0"
@@ -911,11 +916,6 @@
           "importpath": "golang.org/x/mod",
           "sha256": "5d7532210906b985f7a3eb81f3f1ee248aa7e7cf1e179fdd8c2b7715671e522c",
           "version": "v0.43.0"
-        },
-        {
-          "importpath": "golang.org/x/net",
-          "sha256": "37a1bbb96716ed4d2710d97e0b0009c1811a5fd00ac732bf3adb737840383e74",
-          "version": "v0.65.0"
         },
         {
           "importpath": "golang.org/x/oauth2",

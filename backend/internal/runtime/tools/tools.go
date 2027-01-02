@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/gateway/guard"
 	"github.com/ak/aid/backend/internal/runtime/sandbox"
 	"google.golang.org/adk/v2/agent"
@@ -252,6 +254,8 @@ type PackOptions struct {
 	AppName         string
 	UserID          string
 	SessionID       string
+	WebSearch       config.WebSearchConfig
+	WebHTTPClient   *http.Client
 	OnStepsUpdated  func(steps []StepItem)
 }
 
@@ -670,5 +674,12 @@ func BuildWorkspaceTools(opts PackOptions) ([]tool.Tool, error) {
 		return nil, err
 	}
 	out = append(out, stepsTool)
+	if opts.WebSearch.Enabled {
+		webTools, err := buildWebTools(opts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, webTools...)
+	}
 	return out, nil
 }

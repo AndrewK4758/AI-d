@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ak/aid/backend/internal/config"
 	"github.com/ak/aid/backend/internal/runtime/policy"
 	"github.com/ak/aid/backend/internal/runtime/sandbox"
 	"github.com/ak/aid/backend/internal/runtime/tools"
@@ -686,6 +687,11 @@ func (m *Manager) RunSubagent(ctx context.Context, parentSessionID string, paren
 	childSandbox := deriveChildSandbox(baseSandbox, childScope.AllowNetwork)
 	netGrants := tools.NewNetworkGrantStore()
 
+	var childWebSearch config.WebSearchConfig
+	if cfg.WebSearch.Enabled && childScope.AllowNetwork && childScope.AllowedTiers[policy.TierNetwork] {
+		childWebSearch = cfg.WebSearch
+	}
+
 	childTools, err := tools.BuildWorkspaceTools(tools.PackOptions{
 		WorkspaceRoot:   childScope.WorkspaceRoot,
 		ContextDirs:     childScope.ContextDirs,
@@ -697,6 +703,7 @@ func (m *Manager) RunSubagent(ctx context.Context, parentSessionID string, paren
 		AppName:         name,
 		UserID:          defaultUserID,
 		SessionID:       childSessionID,
+		WebSearch:       childWebSearch,
 	})
 	if err != nil {
 		setStatus(RunStatusFailed, err.Error())
@@ -796,7 +803,7 @@ func (m *Manager) RunSubagent(ctx context.Context, parentSessionID string, paren
 	ag, err := llmagent.New(llmagent.Config{
 		Name:        name,
 		Description: "Scoped aid subagent",
-		Instruction: buildAgentInstruction(childScope.WorkspaceRoot, childScope.ContextDirs),
+		Instruction: buildAgentInstruction(childScope.WorkspaceRoot, childScope.ContextDirs, childWebSearch.Enabled),
 		Model:       modelLLM,
 		Tools:       childTools,
 	})

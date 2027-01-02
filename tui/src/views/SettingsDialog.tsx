@@ -9,6 +9,7 @@ import type {
   MCPServerSpec,
   SandboxSettings,
   UpdateConfigRequest,
+  WebSearchSettings,
 } from "../client/uds-client.js";
 import {
   DEFAULT_SAMPLING_PREFS,
@@ -51,6 +52,11 @@ const TRANSCRIPT_OPTIONS: Array<{ id: TranscriptViewMode; label: string }> = [
 const SECRET_MODES: Array<GuardrailsSettings["secret_mode"]> = ["redact", "block", "warn"];
 const SANDBOX_MODES: Array<SandboxSettings["mode"]> = ["strict", "policy-only"];
 const SANDBOX_DRIVERS: Array<"bwrap" | "docker"> = ["bwrap", "docker"];
+const WEB_SEARCH_PROVIDERS: Array<NonNullable<WebSearchSettings["provider"]>> = [
+  "searxng",
+  "brave",
+  "tavily",
+];
 const BUDGET_ACTIONS: Array<BudgetsSettings["on_exceed"]> = [
   "deny_cloud_allow_local",
   "deny",
@@ -91,13 +97,16 @@ const MODEL_KEEP_IDX = 1 + MODEL_NUMERIC_ROWS.length; // 10
 const MODEL_CANCEL_IDX = MODEL_KEEP_IDX + 1; // 11
 const MODEL_FOCUS_COUNT = MODEL_CANCEL_IDX + 1; // 12
 
-const DAEMON_KEEP_IDX = 11;
-const DAEMON_CANCEL_IDX = 12;
-const DAEMON_FOCUS_COUNT = 13;
+const DAEMON_KEEP_IDX = 15;
+const DAEMON_CANCEL_IDX = 16;
+const DAEMON_FOCUS_COUNT = 17;
+
+type DaemonTextField = "docker_image" | "web_base_url" | "web_api_key_env";
 
 interface DaemonDraft {
   guardrails: GuardrailsSettings;
   sandbox: SandboxSettings;
+  web_search: WebSearchSettings;
   budgets: BudgetsSettings;
 }
 
@@ -107,6 +116,32 @@ function validateDockerImageInput(raw: string): string | null {
   if (trimmed.startsWith("-")) return "Docker image must not start with '-'";
   if (/\s/.test(trimmed)) return "Docker image must not contain whitespace";
   if (/[\x00-\x1f\x7f]/.test(trimmed)) return "Docker image must not contain control characters";
+  return null;
+}
+
+function validateWebBaseURLInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return "Search URL must not contain whitespace or control chars";
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      return "Search URL must start with http:// or https://";
+    }
+    if (!u.host) return "Search URL host is required";
+    if (u.username || u.password) return "Search URL must not include userinfo";
+  } catch {
+    return "Search URL must be a valid http:// or https:// URL";
+  }
+  return null;
+}
+
+function validateWebAPIKeyEnvInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
+    return "Env var name must match [A-Za-z_][A-Za-z0-9_]*";
+  }
   return null;
 }
 
@@ -134,6 +169,20 @@ function defaultDaemonDraft(cfg?: ConfigResponse | null): DaemonDraft {
           docker_image: "",
           allow_network: false,
         },
+    web_search: cfg?.web_search
+      ? {
+          ...cfg.web_search,
+          base_url: cfg.web_search.base_url ?? "",
+          api_key_env: cfg.web_search.api_key_env ?? "",
+        }
+      : {
+          enabled: false,
+          base_url: "",
+          api_key_env: "",
+          max_results: 8,
+          timeout_ms: 10000,
+          fetch_max_bytes: 131072,
+        },
     budgets: cfg?.budgets
       ? { ...cfg.budgets }
       : {
@@ -155,6 +204,13 @@ function daemonDraftEqual(a: DaemonDraft, b: DaemonDraft): boolean {
     (a.sandbox.driver ?? "bwrap") === (b.sandbox.driver ?? "bwrap") &&
     (a.sandbox.docker_image ?? "") === (b.sandbox.docker_image ?? "") &&
     a.sandbox.allow_network === b.sandbox.allow_network &&
+    a.web_search.enabled === b.web_search.enabled &&
+    (a.web_search.provider ?? "") === (b.web_search.provider ?? "") &&
+    (a.web_search.base_url ?? "") === (b.web_search.base_url ?? "") &&
+    (a.web_search.api_key_env ?? "") === (b.web_search.api_key_env ?? "") &&
+    a.web_search.max_results === b.web_search.max_results &&
+    a.web_search.timeout_ms === b.web_search.timeout_ms &&
+    a.web_search.fetch_max_bytes === b.web_search.fetch_max_bytes &&
     a.budgets.on_exceed === b.budgets.on_exceed &&
     a.budgets.per_session_usd === b.budgets.per_session_usd &&
     a.budgets.daily_usd === b.budgets.daily_usd &&
@@ -311,7 +367,11 @@ export function SettingsDialog({
   const [focusIdx, setFocusIdx] = useState(0);
   const [mcpIdx, setMcpIdx] = useState(0);
   const [addForm, setAddForm] = useState<AddMCPFormState | null>(null);
-  const [dockerImageEdit, setDockerImageEdit] = useState<{ value: string; error: string } | null>(null);
+  const [daemonTextEdit, setDaemonTextEdit] = useState<{
+    field: DaemonTextField;
+    value: string;
+    error: string;
+  } | null>(null);
 
   const daemonDirty = !daemonDraftEqual(draftDaemon, baselineDaemon);
   const appearanceDirty =
@@ -354,23 +414,40 @@ export function SettingsDialog({
 
   const switchTab = (next: SettingsTab) => {
     setAddForm(null);
-    setDockerImageEdit(null);
+    setDaemonTextEdit(null);
     setTab(next);
     setFocusIdx(0);
   };
 
-  const applyDockerImageEdit = (state: { value: string; error: string }) => {
-    const err = validateDockerImageInput(state.value);
+  const applyDaemonTextEdit = (state: { field: DaemonTextField; value: string; error: string }) => {
+    const err =
+      state.field === "docker_image"
+        ? validateDockerImageInput(state.value)
+        : state.field === "web_base_url"
+          ? validateWebBaseURLInput(state.value)
+          : validateWebAPIKeyEnvInput(state.value);
     if (err) {
-      setDockerImageEdit({ ...state, error: err });
+      setDaemonTextEdit({ ...state, error: err });
       return;
     }
     const trimmed = state.value.trim();
-    setDraftDaemon((prev) => ({
-      ...prev,
-      sandbox: { ...prev.sandbox, docker_image: trimmed || undefined },
-    }));
-    setDockerImageEdit(null);
+    if (state.field === "docker_image") {
+      setDraftDaemon((prev) => ({
+        ...prev,
+        sandbox: { ...prev.sandbox, docker_image: trimmed || undefined },
+      }));
+    } else if (state.field === "web_base_url") {
+      setDraftDaemon((prev) => ({
+        ...prev,
+        web_search: { ...prev.web_search, base_url: trimmed },
+      }));
+    } else {
+      setDraftDaemon((prev) => ({
+        ...prev,
+        web_search: { ...prev.web_search, api_key_env: trimmed },
+      }));
+    }
+    setDaemonTextEdit(null);
   };
 
   const commitAll = () => {
@@ -381,6 +458,12 @@ export function SettingsDialog({
           ...draftDaemon.sandbox,
           driver: draftDaemon.sandbox.driver ?? "bwrap",
           docker_image: draftDaemon.sandbox.docker_image?.trim() || undefined,
+        },
+        web_search: {
+          ...draftDaemon.web_search,
+          provider: draftDaemon.web_search.provider || undefined,
+          base_url: draftDaemon.web_search.base_url?.trim() ?? "",
+          api_key_env: draftDaemon.web_search.api_key_env?.trim() ?? "",
         },
         budgets: draftDaemon.budgets,
       });
@@ -438,8 +521,8 @@ export function SettingsDialog({
         submitAddForm(addForm);
         return;
       }
-      if (dockerImageEdit) {
-        applyDockerImageEdit(dockerImageEdit);
+      if (daemonTextEdit) {
+        applyDaemonTextEdit(daemonTextEdit);
         return;
       }
       commitAll();
@@ -506,27 +589,27 @@ export function SettingsDialog({
         return;
       }
 
-      if (dockerImageEdit) {
+      if (daemonTextEdit) {
         if (key.escape) {
-          setDockerImageEdit(null);
+          setDaemonTextEdit(null);
           return;
         }
         if (isCtrlEnterKey(input, key) || key.return) {
-          applyDockerImageEdit(dockerImageEdit);
+          applyDaemonTextEdit(daemonTextEdit);
           return;
         }
         if (key.ctrl && input === "u") {
-          setDockerImageEdit({ value: "", error: "" });
+          setDaemonTextEdit({ ...daemonTextEdit, value: "", error: "" });
           return;
         }
         if (key.backspace || key.delete) {
-          setDockerImageEdit({ value: dockerImageEdit.value.slice(0, -1), error: "" });
+          setDaemonTextEdit({ ...daemonTextEdit, value: daemonTextEdit.value.slice(0, -1), error: "" });
           return;
         }
         if (input && !key.ctrl && !key.meta) {
           const clean = stripMouseSequences(input).replace(/[\r\n]/g, "");
           if (clean) {
-            setDockerImageEdit({ value: dockerImageEdit.value + clean, error: "" });
+            setDaemonTextEdit({ ...daemonTextEdit, value: daemonTextEdit.value + clean, error: "" });
           }
         }
         return;
@@ -541,8 +624,14 @@ export function SettingsDialog({
         return;
       }
       if (key.return) {
-        if (tab === "daemon" && focusIdx === 5) {
-          setDockerImageEdit({ value: draftDaemon.sandbox.docker_image ?? "", error: "" });
+        if (tab === "daemon") {
+          if (focusIdx === 5) {
+            setDaemonTextEdit({ field: "docker_image", value: draftDaemon.sandbox.docker_image ?? "", error: "" });
+          } else if (focusIdx === 13) {
+            setDaemonTextEdit({ field: "web_base_url", value: draftDaemon.web_search.base_url ?? "", error: "" });
+          } else if (focusIdx === 14) {
+            setDaemonTextEdit({ field: "web_api_key_env", value: draftDaemon.web_search.api_key_env ?? "", error: "" });
+          }
         }
         return;
       }
@@ -770,7 +859,7 @@ export function SettingsDialog({
           sandbox: { ...prev.sandbox, driver: cycleItem(SANDBOX_DRIVERS, prev.sandbox.driver ?? "bwrap", d) },
         }));
       } else if (focusIdx === 5 && (input === " " || input === "e")) {
-        setDockerImageEdit({ value: draftDaemon.sandbox.docker_image ?? "", error: "" });
+        setDaemonTextEdit({ field: "docker_image", value: draftDaemon.sandbox.docker_image ?? "", error: "" });
       } else if (focusIdx === 6 && (dir !== 0 || input === " ")) {
         setDraftDaemon((prev) => ({
           ...prev,
@@ -806,6 +895,31 @@ export function SettingsDialog({
             monthly_usd: Number(Math.max(0, Math.min(2000, prev.budgets.monthly_usd + dir * 10)).toFixed(2)),
           },
         }));
+      } else if (focusIdx === 11 && (dir !== 0 || input === " ")) {
+        setDraftDaemon((prev) => {
+          const nextEnabled = !prev.web_search.enabled;
+          return {
+            ...prev,
+            web_search: {
+              ...prev.web_search,
+              enabled: nextEnabled,
+              provider: nextEnabled ? (prev.web_search.provider ?? "brave") : prev.web_search.provider,
+            },
+          };
+        });
+      } else if (focusIdx === 12 && (dir !== 0 || input === " ")) {
+        const d: -1 | 1 = dir === 0 ? 1 : dir;
+        setDraftDaemon((prev) => ({
+          ...prev,
+          web_search: {
+            ...prev.web_search,
+            provider: cycleItem(WEB_SEARCH_PROVIDERS, prev.web_search.provider ?? "searxng", d),
+          },
+        }));
+      } else if (focusIdx === 13 && (input === " " || input === "e")) {
+        setDaemonTextEdit({ field: "web_base_url", value: draftDaemon.web_search.base_url ?? "", error: "" });
+      } else if (focusIdx === 14 && (input === " " || input === "e")) {
+        setDaemonTextEdit({ field: "web_api_key_env", value: draftDaemon.web_search.api_key_env ?? "", error: "" });
       } else if (focusIdx === DAEMON_KEEP_IDX && (input === " " || key.rightArrow)) {
         if (input === " ") commitAll();
         else setFocusIdx(DAEMON_CANCEL_IDX);
@@ -825,14 +939,35 @@ export function SettingsDialog({
     { label: "Sandbox driver", value: draftDaemon.sandbox.driver ?? "bwrap", color: (draftDaemon.sandbox.driver ?? "bwrap") === "docker" ? th.info : th.success },
     {
       label: "Docker image",
-      value: dockerImageEdit ? `${dockerImageEdit.value}█` : draftDaemon.sandbox.docker_image || "debian:bookworm-slim (default)",
-      color: dockerImageEdit ? th.gold : draftDaemon.sandbox.docker_image ? th.text : th.readOnly,
+      value:
+        daemonTextEdit?.field === "docker_image"
+          ? `${daemonTextEdit.value}█`
+          : draftDaemon.sandbox.docker_image || "debian:bookworm-slim (default)",
+      color: daemonTextEdit?.field === "docker_image" ? th.gold : draftDaemon.sandbox.docker_image ? th.text : th.readOnly,
     },
     { label: "Sandbox network", value: draftDaemon.sandbox.allow_network ? "on" : "off", color: draftDaemon.sandbox.allow_network ? th.warning : th.success },
     { label: "On budget cap", value: draftDaemon.budgets.on_exceed, color: th.info },
     { label: "Session cap ($)", value: `$${draftDaemon.budgets.per_session_usd.toFixed(2)}` },
     { label: "Daily cap ($)", value: `$${draftDaemon.budgets.daily_usd.toFixed(2)}` },
     { label: "Monthly cap ($)", value: `$${draftDaemon.budgets.monthly_usd.toFixed(2)}` },
+    { label: "Web search", value: draftDaemon.web_search.enabled ? "on" : "off", color: draftDaemon.web_search.enabled ? th.warning : th.readOnly },
+    { label: "Search provider", value: draftDaemon.web_search.provider ?? "(none)", color: draftDaemon.web_search.provider ? th.info : th.readOnly },
+    {
+      label: "Search URL",
+      value:
+        daemonTextEdit?.field === "web_base_url"
+          ? `${daemonTextEdit.value}█`
+          : draftDaemon.web_search.base_url || "(default)",
+      color: daemonTextEdit?.field === "web_base_url" ? th.gold : draftDaemon.web_search.base_url ? th.text : th.readOnly,
+    },
+    {
+      label: "Search key env",
+      value:
+        daemonTextEdit?.field === "web_api_key_env"
+          ? `${daemonTextEdit.value}█`
+          : draftDaemon.web_search.api_key_env || "(provider default)",
+      color: daemonTextEdit?.field === "web_api_key_env" ? th.gold : draftDaemon.web_search.api_key_env ? th.text : th.readOnly,
+    },
   ];
 
   const tabItems: Array<{ id: SettingsTab; label: string; dirty: boolean }> = [
@@ -1143,15 +1278,15 @@ export function SettingsDialog({
                   {active ? "▸ " : "  "}
                   {row.label.padEnd(18, " ")}
                   <Text color={row.color ?? th.text}>
-                    {active && idx !== 5 ? "‹ " : "  "}
+                    {active && idx !== 5 && idx !== 13 && idx !== 14 ? "‹ " : "  "}
                     {row.value}
-                    {active && idx !== 5 ? " ›" : ""}
+                    {active && idx !== 5 && idx !== 13 && idx !== 14 ? " ›" : ""}
                   </Text>
                 </Text>
               );
             })}
-            {dockerImageEdit?.error && (
-              <Text color={th.error}>{`  ${dockerImageEdit.error}`}</Text>
+            {daemonTextEdit?.error && (
+              <Text color={th.error}>{`  ${daemonTextEdit.error}`}</Text>
             )}
             <Box marginTop={1} flexDirection="column">
               <Text color={th.readOnly}>
@@ -1164,9 +1299,11 @@ export function SettingsDialog({
                 )}
               </Text>
               <Text color={th.readOnly}>
-                {dockerImageEdit
+                {daemonTextEdit
                   ? "  Enter apply · Ctrl+U clear · Esc cancel"
-                  : "  h/l tweak · Enter edit image · Ctrl+Enter save & reload"}
+                  : focusIdx === 13 || focusIdx === 14
+                    ? "  h/l tweak · Enter edit field · Ctrl+Enter save & reload"
+                    : "  h/l tweak · Enter edit image · Ctrl+Enter save & reload"}
               </Text>
             </Box>
           </Box>
@@ -1175,10 +1312,10 @@ export function SettingsDialog({
 
       <Box marginTop={1} justifyContent="flex-end" gap={2} flexWrap="wrap">
         <AppButton
-          label={addForm ? "Ctrl+Enter Add" : dockerImageEdit ? "Enter Apply" : "Ctrl+Enter Keep"}
+          label={addForm ? "Ctrl+Enter Add" : daemonTextEdit ? "Enter Apply" : "Ctrl+Enter Keep"}
           variant="primary"
           focused={
-            addForm || dockerImageEdit
+            addForm || daemonTextEdit
               ? false
               : tab === "appearance"
                 ? focusIdx === 4
@@ -1193,7 +1330,7 @@ export function SettingsDialog({
           label="Esc Cancel"
           variant="secondary"
           focused={
-            addForm || dockerImageEdit
+            addForm || daemonTextEdit
               ? false
               : tab === "appearance"
                 ? focusIdx === 5

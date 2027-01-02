@@ -120,7 +120,32 @@ func (e *Engine) baseClassifyCall(toolName string, args map[string]any) Decision
 	if toolName == "delegate_subagent" || toolName == "delegate.subagent" {
 		return e.classifyDelegateSubagent(toolName, args)
 	}
+	if toolName == "web_search" || toolName == "web.search" || toolName == "web_fetch" || toolName == "web.fetch" {
+		return e.classifyNetworkWeb(toolName)
+	}
 	return e.baseClassify(toolName)
+}
+
+func (e *Engine) classifyNetworkWeb(toolName string) Decision {
+	for _, r := range e.rules {
+		if !matchPattern(r.ToolPattern, toolName) {
+			continue
+		}
+		action := Action(r.Action)
+		if action != ActionAllow && action != ActionAskUser && action != ActionDeny {
+			return Decision{Tier: TierUnknown, Action: ActionDeny, Reason: "invalid policy action (fail closed)"}
+		}
+		if action == ActionDeny {
+			return Decision{Tier: TierNetwork, Action: ActionDeny, Reason: "matched policy rule " + r.ToolPattern}
+		}
+		// Only empty-tier or explicit tier="network" rules may allow/govern web tools.
+		ruleTier := Tier(strings.TrimSpace(r.Tier))
+		if ruleTier != "" && ruleTier != TierNetwork {
+			continue
+		}
+		return Decision{Tier: TierNetwork, Action: action, Reason: "matched network policy rule " + r.ToolPattern}
+	}
+	return Decision{Tier: TierNetwork, Action: ActionAskUser, Reason: "web access requires network approval"}
 }
 
 func (e *Engine) classifyNetworkShell(toolName string) Decision {
@@ -260,6 +285,8 @@ func defaultTierForTool(toolName string) Tier {
 		return TierWorkspaceWrite
 	case "shell_exec", "shell.exec":
 		return TierExecShell
+	case "web_search", "web.search", "web_fetch", "web.fetch":
+		return TierNetwork
 	default:
 		return TierUnknown
 	}

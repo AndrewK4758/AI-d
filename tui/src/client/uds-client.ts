@@ -56,6 +56,7 @@ export type ConnectJetBrainsRequest = components["schemas"]["ConnectJetBrainsReq
 export type ConnectJetBrainsResponse = components["schemas"]["ConnectJetBrainsResponse"];
 export type GuardrailsSettings = components["schemas"]["GuardrailsSettings"];
 export type SandboxSettings = components["schemas"]["SandboxSettings"];
+export type WebSearchSettings = components["schemas"]["WebSearchSettings"];
 export type BudgetsSettings = components["schemas"]["BudgetsSettings"];
 export type ConfigResponse = components["schemas"]["ConfigResponse"];
 export type UpdateConfigRequest = components["schemas"]["UpdateConfigRequest"];

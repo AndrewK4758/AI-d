@@ -2393,6 +2393,174 @@ describe("ProxyInspector TraceDetailModal", () => {
       inst.unmount();
     }
   });
+
+  it("renders web_search/web_fetch turns and configures web_search in SettingsDialog", async () => {
+    const nowMs = Date.now();
+    const turns = [
+      { id: "u1", role: "user" as const, text: "Look up bazel docs", createdAtMs: nowMs },
+      {
+        id: "tc_ws",
+        role: "tool" as const,
+        text: 'web_search [network] {"query":"bazel bzlmod"}',
+        toolName: "web_search",
+        toolArgs: '{"query":"bazel bzlmod"}',
+        createdAtMs: nowMs + 100,
+      },
+      {
+        id: "tr_ws",
+        role: "tool" as const,
+        text: 'web_search -> ok: {"results":[{"title":"Bazel"}]}',
+        toolName: "web_search",
+        toolStatus: "ok",
+        createdAtMs: nowMs + 200,
+      },
+      {
+        id: "tc_wf",
+        role: "tool" as const,
+        text: 'web_fetch [network] {"url":"https://bazel.build/docs"}',
+        toolName: "web_fetch",
+        toolArgs: '{"url":"https://bazel.build/docs"}',
+        createdAtMs: nowMs + 300,
+      },
+      {
+        id: "tr_wf",
+        role: "tool" as const,
+        text: 'web_fetch -> ok: {"status_code":200}',
+        toolName: "web_fetch",
+        toolStatus: "ok",
+        createdAtMs: nowMs + 400,
+      },
+    ];
+    const baseCfg: ConfigResponse = {
+      config_path: "/tmp/aid/config.yaml",
+      writable: true,
+      proxy_listen: "127.0.0.1:4000",
+      guardrails: {
+        secret_mode: "redact",
+        reversible_memory_map: true,
+        max_repair_buffer_bytes: 262144,
+        tag_lookahead_bytes: 32,
+        retry_on_malformed_tool: true,
+      },
+      sandbox: {
+        mode: "strict",
+        driver: "bwrap",
+        bwrap_path: "/usr/bin/bwrap",
+        allow_network: false,
+      },
+      web_search: {
+        enabled: false,
+        max_results: 8,
+        timeout_ms: 10000,
+        fetch_max_bytes: 131072,
+      },
+      budgets: {
+        per_session_usd: 2,
+        daily_usd: 15,
+        monthly_usd: 120,
+        per_session_max_tokens: 500000,
+        on_exceed: "deny_cloud_allow_local",
+      },
+      mcp_servers: [],
+      lane_count: 1,
+      route_count: 1,
+      policy_rule_count: 0,
+    };
+    const savedDaemon: UpdateConfigRequest[] = [];
+    const inst = render(
+      React.createElement(App, {
+        health: sampleHealth,
+        sessions: sampleSessions,
+        turns,
+        initialTranscriptMode: "expanded",
+        daemonConfig: baseCfg,
+        initialRoute: { page: "agent", sessionId: "ses_run" },
+        socketPath: sampleHealth.control_socket,
+        onSaveDaemonConfig: (patch) => savedDaemon.push(patch),
+      }),
+    );
+    try {
+      const tty = inst.stdout as unknown as { emit: (ev: string) => void };
+      Object.defineProperty(tty, "columns", { value: 124, configurable: true });
+      Object.defineProperty(tty, "rows", { value: 44, configurable: true });
+      tty.emit("resize");
+      const txFrame = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("WebSearch") && f.includes("WebFetch"),
+      );
+      assert.match(txFrame, /WebSearch/);
+      assert.match(txFrame, /bazel bzlmod/);
+      assert.match(txFrame, /WebFetch/);
+      assert.match(txFrame, /https:\/\/bazel\.build\/docs/);
+
+      // Open Settings directly to Daemon Config tab.
+      inst.stdin.write("/config daemon");
+      await sleep(15);
+      inst.stdin.write("\r");
+      await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("4 Daemon Config") && f.includes("Web search"),
+      );
+
+      // Move to row 11 (Web search) and toggle on (defaults provider to brave).
+      for (let i = 0; i < 11; i++) {
+        inst.stdin.write("\x1b[B");
+        await sleep(10);
+      }
+      inst.stdin.write(" ");
+      await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Web search") && f.includes("brave"),
+      );
+
+      // Move to row 12 (Search provider) and cycle brave -> tavily -> searxng.
+      inst.stdin.write("\x1b[B");
+      await sleep(10);
+      inst.stdin.write("l");
+      await sleep(10);
+      inst.stdin.write("l");
+      await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("Search provider") && f.includes("searxng"),
+      );
+
+      // Move to row 13 (Search URL), test invalid URL, then type http://127.0.0.1:8888 (digits MUST NOT switch tabs!).
+      inst.stdin.write("\x1b[B");
+      await sleep(10);
+      inst.stdin.write("\r");
+      await waitForFrame(() => inst.lastFrame() ?? "", (f) => f.includes("Enter apply"));
+      inst.stdin.write("ftp://bad");
+      await sleep(10);
+      inst.stdin.write("\r");
+      const urlErr = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("must start with http:// or https://"),
+      );
+      assert.match(urlErr, /must start with http:\/\/ or https:\/\//);
+
+      inst.stdin.write("\x15");
+      await sleep(10);
+      inst.stdin.write("http://127.0.0.1:8888");
+      const typed = await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("http://127.0.0.1:8888") && f.includes("Enter apply"),
+      );
+      assert.match(typed, /Search URL/);
+      inst.stdin.write("\r");
+      await waitForFrame(
+        () => inst.lastFrame() ?? "",
+        (f) => f.includes("http://127.0.0.1:8888") && f.includes("Enter edit field"),
+      );
+
+      inst.stdin.write("\x1b[13;5u"); // Ctrl+Enter save & reload
+      await waitForFrame(() => inst.lastFrame() ?? "", () => savedDaemon.length >= 1);
+      assert.equal(savedDaemon[0]?.web_search?.enabled, true);
+      assert.equal(savedDaemon[0]?.web_search?.provider, "searxng");
+      assert.equal(savedDaemon[0]?.web_search?.base_url, "http://127.0.0.1:8888");
+    } finally {
+      inst.unmount();
+    }
+  });
 });
 
 describe("EventCoalescer", () => {

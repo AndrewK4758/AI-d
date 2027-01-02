@@ -2346,6 +2346,34 @@ components:
           items:
             $ref: "#/components/schemas/ContextDir"
 
+    WebSearchSettings:
+      type: object
+      additionalProperties: false
+      required:
+        - enabled
+        - max_results
+        - timeout_ms
+        - fetch_max_bytes
+      properties:
+        enabled:
+          type: boolean
+        provider:
+          type: string
+          enum: ["searxng", "brave", "tavily"]
+        base_url:
+          type: string
+        api_key_env:
+          type: string
+        max_results:
+          type: integer
+          format: int64
+        timeout_ms:
+          type: integer
+          format: int64
+        fetch_max_bytes:
+          type: integer
+          format: int64
+
     BudgetsSettings:
       type: object
       additionalProperties: false
@@ -2397,6 +2425,8 @@ components:
           $ref: "#/components/schemas/GuardrailsSettings"
         sandbox:
           $ref: "#/components/schemas/SandboxSettings"
+        web_search:
+          $ref: "#/components/schemas/WebSearchSettings"
         budgets:
           $ref: "#/components/schemas/BudgetsSettings"
         mcp_servers:
@@ -2421,6 +2451,8 @@ components:
           $ref: "#/components/schemas/GuardrailsSettings"
         sandbox:
           $ref: "#/components/schemas/SandboxSettings"
+        web_search:
+          $ref: "#/components/schemas/WebSearchSettings"
         budgets:
           $ref: "#/components/schemas/BudgetsSettings"
         mcp_servers:

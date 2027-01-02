@@ -15,6 +15,15 @@ sandbox:
   allow_network: false
   extra_dirs: []
 
+web_search:
+  enabled: false
+  # provider: "searxng" # searxng | brave | tavily
+  # base_url: "http://127.0.0.1:8888" # required for searxng
+  # api_key_env: "BRAVE_API_KEY" # env var name only (BRAVE_API_KEY or TAVILY_API_KEY default)
+  max_results: 8
+  timeout: "10s"
+  fetch_max_bytes: 131072
+
 policy:
   rules:
     - tool_pattern: "fs_read"
@@ -26,6 +35,12 @@ policy:
     - tool_pattern: "shell_exec"
       tier: "exec_shell"
       action: "ask_user"
+    # - tool_pattern: "web_search"
+    #   tier: "network"
+    #   action: "ask_user"
+    # - tool_pattern: "web_fetch"
+    #   tier: "network"
+    #   action: "ask_user"
 
 mcp_servers: []
 

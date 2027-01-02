@@ -1152,3 +1152,172 @@ func TestManagerDockerDriverFailClosedAndUpdateConfig(t *testing.T) {
 		t.Fatalf("sandbox profile mutated on failed UpdateConfig: got %q, want %q", mgr.SandboxProfile(), prevProfile)
 	}
 }
+
+type webSearchTestModel struct {
+	step          atomic.Int32
+	sawWebSearch  atomic.Bool
+	sawWebFetch   atomic.Bool
+	searchResp    atomic.Value
+}
+
+func (m *webSearchTestModel) Name() string                  { return "web-search-test" }
+func (m *webSearchTestModel) Capabilities() model.Capabilities { return model.Capabilities{AcceptsOutputSchemaAndTools: true} }
+func (m *webSearchTestModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		if req.Config != nil {
+			for _, t := range req.Config.Tools {
+				for _, fd := range t.FunctionDeclarations {
+					if fd.Name == "web_search" {
+						m.sawWebSearch.Store(true)
+					}
+					if fd.Name == "web_fetch" {
+						m.sawWebFetch.Store(true)
+					}
+				}
+			}
+		}
+		for _, c := range req.Contents {
+			for _, p := range c.Parts {
+				if p.FunctionResponse != nil && p.FunctionResponse.Name == "web_search" {
+					b, _ := json.Marshal(p.FunctionResponse.Response)
+					m.searchResp.Store(string(b))
+				}
+			}
+		}
+		if m.step.Add(1) == 1 && m.sawWebSearch.Load() {
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "fc_ws_1",
+							Name: "web_search",
+							Args: map[string]any{"query": "aid bazel"},
+						},
+					}},
+				},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		yield(&model.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done"}}},
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestManagerWebSearchIntegrationAndDisabledGating(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{"title": "Aid Docs", "url": "https://example.com/aid", "content": "Search result snippet"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "ws_rt.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// 1. Disabled by default: web_search and web_fetch are not registered.
+	offCfg := config.DefaultConfig()
+	offCfg.Sandbox.Mode = "policy-only"
+	offMdl := &webSearchTestModel{}
+	offMgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       offCfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return offMdl },
+	})
+	if err != nil {
+		t.Fatalf("NewManager off: %v", err)
+	}
+	offRun, err := offMgr.StartRun(ctx, runtime.StartRunParams{
+		WorkspaceRoot: t.TempDir(),
+		Prompt:        "check",
+	})
+	if err != nil {
+		t.Fatalf("StartRun off: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := offMgr.GetRun(offRun.RunID)
+		if got.Status == runtime.RunStatusCompleted || got.Status == runtime.RunStatusFailed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if offMdl.sawWebSearch.Load() || offMdl.sawWebFetch.Load() {
+		t.Fatalf("web tools must not be exposed when disabled")
+	}
+
+	// 2. Enabled with SearXNG: triggers TierNetwork approval and executes after approve_once.
+	onCfg := config.DefaultConfig()
+	onCfg.Sandbox.Mode = "policy-only"
+	onCfg.WebSearch = config.WebSearchConfig{
+		Enabled:  true,
+		Provider: "searxng",
+		BaseURL:  srv.URL,
+	}
+	onMdl := &webSearchTestModel{}
+	onMgr, err := runtime.NewManager(runtime.ManagerOptions{
+		Config:       onCfg,
+		Store:        db,
+		ArtifactsDir: t.TempDir(),
+		ModelFactory: func(_, _ string) model.LLM { return onMdl },
+	})
+	if err != nil {
+		t.Fatalf("NewManager on: %v", err)
+	}
+	var sawNetworkTier atomic.Bool
+	go func() {
+		dl := time.Now().Add(5 * time.Second)
+		for time.Now().Before(dl) {
+			pending := onMgr.ListPendingApprovals()
+			if len(pending) > 0 {
+				if pending[0].ToolName == "web_search" && pending[0].CapabilityTier == policy.TierNetwork {
+					sawNetworkTier.Store(true)
+				}
+				_, _ = onMgr.DecideApproval(ctx, pending[0].ApprovalID, "approve_once", "ok", "operator")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	onRun, err := onMgr.StartRun(ctx, runtime.StartRunParams{
+		WorkspaceRoot: t.TempDir(),
+		Prompt:        "search",
+	})
+	if err != nil {
+		t.Fatalf("StartRun on: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := onMgr.GetRun(onRun.RunID)
+		if got.Status == runtime.RunStatusCompleted || got.Status == runtime.RunStatusFailed {
+			if got.Status != runtime.RunStatusCompleted {
+				t.Fatalf("run failed: %s", got.Error)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !onMdl.sawWebSearch.Load() || !onMdl.sawWebFetch.Load() {
+		t.Fatalf("expected both web_search and web_fetch registered when enabled")
+	}
+	if !sawNetworkTier.Load() {
+		t.Fatalf("expected web_search approval requested with TierNetwork")
+	}
+	gotResp, _ := onMdl.searchResp.Load().(string)
+	if !strings.Contains(gotResp, "Search result snippet") {
+		t.Fatalf("expected searxng snippet in function response, got %q", gotResp)
+	}
+}

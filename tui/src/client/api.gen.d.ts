@@ -1106,6 +1106,19 @@ export interface components {
             allow_network: boolean;
             extra_dirs?: components["schemas"]["ContextDir"][];
         };
+        WebSearchSettings: {
+            enabled: boolean;
+            /** @enum {string} */
+            provider?: "searxng" | "brave" | "tavily";
+            base_url?: string;
+            api_key_env?: string;
+            /** Format: int64 */
+            max_results: number;
+            /** Format: int64 */
+            timeout_ms: number;
+            /** Format: int64 */
+            fetch_max_bytes: number;
+        };
         BudgetsSettings: {
             /** Format: double */
             per_session_usd: number;
@@ -1124,6 +1137,7 @@ export interface components {
             proxy_listen: string;
             guardrails: components["schemas"]["GuardrailsSettings"];
             sandbox: components["schemas"]["SandboxSettings"];
+            web_search?: components["schemas"]["WebSearchSettings"];
             budgets: components["schemas"]["BudgetsSettings"];
             mcp_servers: components["schemas"]["MCPServerSpec"][];
             /** Format: int64 */
@@ -1136,6 +1150,7 @@ export interface components {
         UpdateConfigRequest: {
             guardrails?: components["schemas"]["GuardrailsSettings"];
             sandbox?: components["schemas"]["SandboxSettings"];
+            web_search?: components["schemas"]["WebSearchSettings"];
             budgets?: components["schemas"]["BudgetsSettings"];
             mcp_servers?: components["schemas"]["MCPServerSpec"][];
         };

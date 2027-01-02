@@ -240,6 +240,12 @@ function prettyToolName(raw: string): string {
     case "shell_exec":
     case "shell.exec":
       return "Shell";
+    case "web_search":
+    case "web.search":
+      return "WebSearch";
+    case "web_fetch":
+    case "web.fetch":
+      return "WebFetch";
     case "artifact_read":
       return "Artifact";
     case "memory_search":
@@ -258,6 +264,7 @@ function summarizeToolArgs(rawArgs: string): string {
     if (typeof obj.command === "string") return truncateText(obj.command, 44);
     if (typeof obj.pattern === "string") return obj.pattern;
     if (typeof obj.query === "string") return truncateText(obj.query, 44);
+    if (typeof obj.url === "string") return truncateText(obj.url, 48);
     if (typeof obj.file_name === "string") return obj.file_name;
     if (Array.isArray(obj.steps)) return `${obj.steps.length} steps`;
   } catch {

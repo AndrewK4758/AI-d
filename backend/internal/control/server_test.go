@@ -1465,3 +1465,97 @@ func TestEventsWebSocketBaseContextCancelSendsClose1001WithoutDeadlock(t *testin
 		_ = hs.Close()
 	}
 }
+
+func TestConfigWebSearchUpdateAndValidation(t *testing.T) {
+	dir := shortTempDir(t)
+	sockPath := filepath.Join(dir, "daemon.sock")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	db, err := sqlite.Open(context.Background(), filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	ln, err := control.ListenUnix(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	baseCfg := config.DefaultConfig()
+	baseCfg.Sandbox.Mode = "policy-only"
+	srv := control.NewServer(control.ServerConfig{
+		ProxyListen:   "127.0.0.1:4000",
+		ControlSocket: sockPath,
+		Config:        baseCfg,
+		ConfigPath:    cfgPath,
+		Store:         db,
+		Broker:        control.NewEventBroker(32),
+	})
+	hs := &http.Server{Handler: srv.Handler()}
+	go func() { _ = hs.Serve(ln) }()
+	defer func() { _ = hs.Shutdown(context.Background()) }()
+
+	client := unixHTTPClient(sockPath)
+
+	// GET defaults.
+	resp, err := client.Get("http://unix/v1/config")
+	if err != nil {
+		t.Fatalf("GET /v1/config: %v", err)
+	}
+	var got controlapi.ConfigResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode config: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got.WebSearch == nil || got.WebSearch.Enabled || got.WebSearch.MaxResults != 8 || got.WebSearch.TimeoutMs != 10000 || got.WebSearch.FetchMaxBytes != 131072 {
+		t.Fatalf("unexpected default web_search response: %+v", got.WebSearch)
+	}
+
+	putConfig := func(body string) (*http.Response, []byte) {
+		req, _ := http.NewRequest(http.MethodPut, "http://unix/v1/config", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		r, perr := client.Do(req)
+		if perr != nil {
+			t.Fatalf("PUT /v1/config: %v", perr)
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		return r, b
+	}
+
+	// Valid searxng update persists to disk.
+	r, b := putConfig(`{"web_search":{"enabled":true,"provider":"searxng","base_url":"http://127.0.0.1:8888","max_results":6,"timeout_ms":12000,"fetch_max_bytes":65536}}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT searxng status = %d body=%s", r.StatusCode, string(b))
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if !loaded.WebSearch.Enabled || loaded.WebSearch.Provider != "searxng" || loaded.WebSearch.BaseURL != "http://127.0.0.1:8888" {
+		t.Fatalf("persisted web_search mismatch: %+v", loaded.WebSearch)
+	}
+
+	// Clearing base_url on brave succeeds.
+	r, b = putConfig(`{"web_search":{"enabled":true,"provider":"brave","base_url":"","api_key_env":"BRAVE_KEY","max_results":5,"timeout_ms":8000,"fetch_max_bytes":65536}}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT brave status = %d body=%s", r.StatusCode, string(b))
+	}
+	var updated controlapi.ConfigResponse
+	_ = json.Unmarshal(b, &updated)
+	if updated.WebSearch == nil || updated.WebSearch.BaseUrl != nil || updated.WebSearch.ApiKeyEnv == nil || *updated.WebSearch.ApiKeyEnv != "BRAVE_KEY" {
+		t.Fatalf("expected cleared base_url and BRAVE_KEY, got %+v", updated.WebSearch)
+	}
+
+	// Invalid: searxng enabled without base_url.
+	if r, _ := putConfig(`{"web_search":{"enabled":true,"provider":"searxng","base_url":"","max_results":8,"timeout_ms":10000,"fetch_max_bytes":131072}}`); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for searxng missing base_url, got %d", r.StatusCode)
+	}
+
+	// Invalid: raw key in api_key_env.
+	if r, _ := putConfig(`{"web_search":{"enabled":true,"provider":"tavily","api_key_env":"tvly-not-an-env","max_results":8,"timeout_ms":10000,"fetch_max_bytes":131072}}`); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid api_key_env, got %d", r.StatusCode)
+	}
+}

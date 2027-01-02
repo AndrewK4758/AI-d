@@ -8,6 +8,7 @@ go_library(
         "netgrant.go",
         "offload.go",
         "tools.go",
+        "web.go",
     ],
     importpath = "github.com/ak/aid/backend/internal/runtime/tools",
     visibility = ["//backend:__subpackages__"],
@@ -23,6 +24,7 @@ go_library(
         "@org_golang_google_adk_v2//tool/functiontool",
         "@org_golang_google_adk_v2//tool/mcptoolset",
         "@org_golang_google_genai//:genai",
+        "@org_golang_x_net//html",
     ],
 )
 
@@ -31,6 +33,7 @@ go_test(
     srcs = [
         "netgrant_test.go",
         "tools_test.go",
+        "web_test.go",
     ],
     deps = [
         ":tools",

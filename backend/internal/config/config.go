@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,11 +20,38 @@ type Config struct {
 	Server     ServerConfig          `yaml:"server"`
 	Guardrails GuardrailsConfig      `yaml:"guardrails"`
 	Sandbox    SandboxConfig         `yaml:"sandbox"`
+	WebSearch  WebSearchConfig       `yaml:"web_search,omitempty"`
 	Policy     PolicyConfig          `yaml:"policy"`
 	MCPServers []MCPServerConfig     `yaml:"mcp_servers"`
 	Lanes      map[string]LaneConfig `yaml:"lanes"`
 	Routes     []RouteConfig         `yaml:"routes"`
 	Budgets    BudgetsConfig         `yaml:"budgets"`
+}
+
+type WebSearchConfig struct {
+	Enabled       bool          `yaml:"enabled"`
+	Provider      string        `yaml:"provider,omitempty"`        // "" | searxng | brave | tavily
+	BaseURL       string        `yaml:"base_url,omitempty"`        // required for searxng; optional override for brave/tavily
+	APIKeyEnv     string        `yaml:"api_key_env,omitempty"`     // env var name only (never raw key)
+	MaxResults    int           `yaml:"max_results,omitempty"`     // default 8, max 20
+	Timeout       time.Duration `yaml:"timeout,omitempty"`         // default 10s, max 60s
+	FetchMaxBytes int           `yaml:"fetch_max_bytes,omitempty"` // default 131072 (128 KiB), max 2097152 (2 MiB)
+}
+
+// ResolveAPIKeyEnv returns the configured environment variable name, falling back
+// to provider defaults for Brave and Tavily.
+func (w WebSearchConfig) ResolveAPIKeyEnv() string {
+	if envName := strings.TrimSpace(w.APIKeyEnv); envName != "" {
+		return envName
+	}
+	switch strings.ToLower(strings.TrimSpace(w.Provider)) {
+	case "brave":
+		return "BRAVE_API_KEY"
+	case "tavily":
+		return "TAVILY_API_KEY"
+	default:
+		return ""
+	}
 }
 
 type ContextDir struct {
@@ -188,6 +216,15 @@ var validMCPPolicies = map[string]bool{
 	"deny":     true,
 }
 
+var validWebSearchProviders = map[string]bool{
+	"":        true,
+	"searxng": true,
+	"brave":   true,
+	"tavily":  true,
+}
+
+var envVarNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 var mcpNameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // NormalizeDirPath trims whitespace, expands a leading "~" or "~/", resolves
@@ -290,6 +327,13 @@ func DefaultConfig() Config {
 			Mode:      "strict",
 			BwrapPath: "/usr/bin/bwrap",
 		},
+		WebSearch: WebSearchConfig{
+			Enabled:       false,
+			Provider:      "",
+			MaxResults:    8,
+			Timeout:       10 * time.Second,
+			FetchMaxBytes: 128 * 1024,
+		},
 		Lanes: map[string]LaneConfig{
 			"local-gpu": {
 				Driver:            "llamacpp",
@@ -359,6 +403,18 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Sandbox.BwrapPath == "" {
 		cfg.Sandbox.BwrapPath = "/usr/bin/bwrap"
+	}
+	cfg.WebSearch.Provider = strings.ToLower(strings.TrimSpace(cfg.WebSearch.Provider))
+	cfg.WebSearch.BaseURL = strings.TrimSpace(cfg.WebSearch.BaseURL)
+	cfg.WebSearch.APIKeyEnv = strings.TrimSpace(cfg.WebSearch.APIKeyEnv)
+	if cfg.WebSearch.MaxResults == 0 {
+		cfg.WebSearch.MaxResults = 8
+	}
+	if cfg.WebSearch.Timeout == 0 {
+		cfg.WebSearch.Timeout = 10 * time.Second
+	}
+	if cfg.WebSearch.FetchMaxBytes == 0 {
+		cfg.WebSearch.FetchMaxBytes = 128 * 1024
 	}
 	for i := range cfg.Sandbox.ExtraDirs {
 		if strings.TrimSpace(cfg.Sandbox.ExtraDirs[i].Mode) == "" {
@@ -450,6 +506,41 @@ func Validate(cfg Config) error {
 			return fmt.Errorf("sandbox.extra_dirs[%d]: duplicate directory %q", i, normPath)
 		}
 		seenExtraDirs[normPath] = true
+	}
+	wsProvider := strings.ToLower(strings.TrimSpace(cfg.WebSearch.Provider))
+	if !validWebSearchProviders[wsProvider] {
+		return fmt.Errorf("invalid web_search.provider %q (expected searxng, brave, or tavily)", cfg.WebSearch.Provider)
+	}
+	if cfg.WebSearch.MaxResults < 0 || cfg.WebSearch.MaxResults > 20 {
+		return fmt.Errorf("invalid web_search.max_results %d (expected 1..20)", cfg.WebSearch.MaxResults)
+	}
+	if cfg.WebSearch.Timeout < 0 || cfg.WebSearch.Timeout > 60*time.Second {
+		return fmt.Errorf("invalid web_search.timeout %s (expected 0s..60s)", cfg.WebSearch.Timeout)
+	}
+	if cfg.WebSearch.FetchMaxBytes < 0 || cfg.WebSearch.FetchMaxBytes > 2*1024*1024 {
+		return fmt.Errorf("invalid web_search.fetch_max_bytes %d (expected 0..2097152)", cfg.WebSearch.FetchMaxBytes)
+	}
+	wsBaseURL := strings.TrimSpace(cfg.WebSearch.BaseURL)
+	if wsBaseURL != "" {
+		if strings.IndexFunc(wsBaseURL, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return fmt.Errorf("invalid web_search.base_url %q (cannot contain whitespace/control chars)", cfg.WebSearch.BaseURL)
+		}
+		u, err := url.Parse(wsBaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return fmt.Errorf("invalid web_search.base_url %q (expected http:// or https:// URL without userinfo)", cfg.WebSearch.BaseURL)
+		}
+	}
+	wsAPIKeyEnv := strings.TrimSpace(cfg.WebSearch.APIKeyEnv)
+	if wsAPIKeyEnv != "" && !envVarNameRE.MatchString(wsAPIKeyEnv) {
+		return fmt.Errorf("invalid web_search.api_key_env %q (expected env var name matching [A-Za-z_][A-Za-z0-9_]*)", cfg.WebSearch.APIKeyEnv)
+	}
+	if cfg.WebSearch.Enabled {
+		if wsProvider == "" {
+			return errors.New("web_search.provider is required when web_search.enabled is true")
+		}
+		if wsProvider == "searxng" && wsBaseURL == "" {
+			return errors.New("web_search.base_url is required when web_search.provider is searxng")
+		}
 	}
 	validActions := map[string]bool{"allow": true, "ask_user": true, "deny": true}
 	validTiers := map[string]bool{
