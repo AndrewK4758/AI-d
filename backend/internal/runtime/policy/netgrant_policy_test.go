@@ -91,6 +91,42 @@ func TestClassifyToolCallNetworkDelegateAndAllowedTiers(t *testing.T) {
 	if dec := planNet.ClassifyToolCall("delegate_subagent", map[string]any{"allowed_tiers": []any{"workspace_write"}}); dec.Action != policy.ActionDeny {
 		t.Fatalf("plan-readonly delegate_subagent workspace_write = %+v, want deny", dec)
 	}
+
+	// Web search & fetch: default (network, ask_user), immune to wildcard read_only allow,
+	// governed by empty-tier or explicit network rules, blocked in plan-readonly and scoped tiers.
+	webWildcard := policy.NewEngine([]config.PolicyRuleConfig{
+		{ToolPattern: "*", Tier: "read_only", Action: "allow"},
+	})
+	for _, wn := range []string{"web_search", "web.search", "web_fetch", "web.fetch"} {
+		if dec := eng.ClassifyToolCall(wn, nil); dec.Tier != policy.TierNetwork || dec.Action != policy.ActionAskUser {
+			t.Fatalf("default %s = %+v, want (network, ask_user)", wn, dec)
+		}
+		if dec := webWildcard.ClassifyToolCall(wn, nil); dec.Tier != policy.TierNetwork || dec.Action != policy.ActionAskUser {
+			t.Fatalf("wildcard read_only must not downgrade %s: got %+v", wn, dec)
+		}
+		if dec := planNet.ClassifyToolCall(wn, nil); dec.Action != policy.ActionDeny {
+			t.Fatalf("plan-readonly %s = %+v, want deny", wn, dec)
+		}
+		if dec := scoped.ClassifyToolCall(wn, nil); dec.Action != policy.ActionDeny {
+			t.Fatalf("scoped without network %s = %+v, want deny", wn, dec)
+		}
+	}
+	webAllow := policy.NewEngine([]config.PolicyRuleConfig{
+		{ToolPattern: "web_search", Tier: "network", Action: "allow"},
+		{ToolPattern: "web_fetch", Action: "allow"},
+	})
+	if dec := webAllow.ClassifyToolCall("web_search", nil); dec.Tier != policy.TierNetwork || dec.Action != policy.ActionAllow {
+		t.Fatalf("explicit network web_search = %+v, want (network, allow)", dec)
+	}
+	if dec := webAllow.ClassifyToolCall("web_fetch", nil); dec.Tier != policy.TierNetwork || dec.Action != policy.ActionAllow {
+		t.Fatalf("empty-tier web_fetch = %+v, want (network, allow)", dec)
+	}
+	webDeny := policy.NewEngine([]config.PolicyRuleConfig{
+		{ToolPattern: "web_*", Tier: "read_only", Action: "deny"},
+	})
+	if dec := webDeny.ClassifyToolCall("web_search", nil); dec.Tier != policy.TierNetwork || dec.Action != policy.ActionDeny {
+		t.Fatalf("deny rule web_search = %+v, want (network, deny)", dec)
+	}
 }
 
 type recordSandbox struct {

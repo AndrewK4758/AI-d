@@ -52,7 +52,7 @@ func (m *Manager) A2AHandler(baseURL, workspaceRoot, modelAlias string) (http.Ha
 	ag, err := llmagent.New(llmagent.Config{
 		Name:        defaultAppName,
 		Description: "aid dual-mode AI daemon workspace engineering agent",
-		Instruction: buildAgentInstruction(workspaceRoot, contextDirs),
+		Instruction: buildAgentInstruction(workspaceRoot, contextDirs, false),
 		Model:       m.modelFactory(modelAlias, "a2a"),
 		Tools:       builtInTools,
 		Toolsets:    allToolsets,

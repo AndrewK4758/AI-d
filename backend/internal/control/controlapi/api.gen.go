@@ -607,6 +607,27 @@ func (e StepItemStatus) Valid() bool {
 	}
 }
 
+// Defines values for WebSearchSettingsProvider.
+const (
+	Brave   WebSearchSettingsProvider = "brave"
+	Searxng WebSearchSettingsProvider = "searxng"
+	Tavily  WebSearchSettingsProvider = "tavily"
+)
+
+// Valid indicates whether the value is a known member of the WebSearchSettingsProvider enum.
+func (e WebSearchSettingsProvider) Valid() bool {
+	switch e {
+	case Brave:
+		return true
+	case Searxng:
+		return true
+	case Tavily:
+		return true
+	default:
+		return false
+	}
+}
+
 // ApprovalAuditEntry defines model for ApprovalAuditEntry.
 type ApprovalAuditEntry struct {
 	ApprovalId     string  `json:"approval_id"`
@@ -749,6 +770,7 @@ type ConfigResponse struct {
 	ProxyListen     string             `json:"proxy_listen"`
 	RouteCount      int64              `json:"route_count"`
 	Sandbox         SandboxSettings    `json:"sandbox"`
+	WebSearch       *WebSearchSettings `json:"web_search,omitempty"`
 	Writable        bool               `json:"writable"`
 }
 
@@ -1292,6 +1314,7 @@ type UpdateConfigRequest struct {
 	Guardrails *GuardrailsSettings `json:"guardrails,omitempty"`
 	McpServers *[]MCPServerSpec    `json:"mcp_servers,omitempty"`
 	Sandbox    *SandboxSettings    `json:"sandbox,omitempty"`
+	WebSearch  *WebSearchSettings  `json:"web_search,omitempty"`
 }
 
 // UpdateSessionRequest defines model for UpdateSessionRequest.
@@ -1301,6 +1324,20 @@ type UpdateSessionRequest struct {
 	Title         *string       `json:"title,omitempty"`
 	WorkspaceRoot *string       `json:"workspace_root,omitempty"`
 }
+
+// WebSearchSettings defines model for WebSearchSettings.
+type WebSearchSettings struct {
+	ApiKeyEnv     *string                    `json:"api_key_env,omitempty"`
+	BaseUrl       *string                    `json:"base_url,omitempty"`
+	Enabled       bool                       `json:"enabled"`
+	FetchMaxBytes int64                      `json:"fetch_max_bytes"`
+	MaxResults    int64                      `json:"max_results"`
+	Provider      *WebSearchSettingsProvider `json:"provider,omitempty"`
+	TimeoutMs     int64                      `json:"timeout_ms"`
+}
+
+// WebSearchSettingsProvider defines model for WebSearchSettings.Provider.
+type WebSearchSettingsProvider string
 
 // ListApprovalAuditParams defines parameters for ListApprovalAudit.
 type ListApprovalAuditParams struct {

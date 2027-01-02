@@ -371,3 +371,132 @@ sandbox:
 		})
 	}
 }
+
+func TestWebSearchConfigValidationAndRoundTrip(t *testing.T) {
+	def := config.DefaultConfig()
+	if def.WebSearch.Enabled {
+		t.Fatalf("expected web_search disabled by default")
+	}
+	if def.WebSearch.MaxResults != 8 || def.WebSearch.Timeout != 10*time.Second || def.WebSearch.FetchMaxBytes != 128*1024 {
+		t.Fatalf("unexpected web_search defaults: %+v", def.WebSearch)
+	}
+
+	validCases := []struct {
+		name      string
+		yaml      string
+		wantProv  string
+		wantEnv   string
+		wantLimit int
+	}{
+		{
+			name: "searxng local",
+			yaml: `
+web_search:
+  enabled: true
+  provider: SEARXNG
+  base_url: http://127.0.0.1:8888
+  max_results: 5
+  timeout: 15s
+  fetch_max_bytes: 65536
+`,
+			wantProv:  "searxng",
+			wantEnv:   "",
+			wantLimit: 5,
+		},
+		{
+			name: "brave default env",
+			yaml: `
+web_search:
+  enabled: true
+  provider: brave
+`,
+			wantProv:  "brave",
+			wantEnv:   "BRAVE_API_KEY",
+			wantLimit: 8,
+		},
+		{
+			name: "tavily custom env",
+			yaml: `
+web_search:
+  enabled: true
+  provider: tavily
+  api_key_env: MY_TAVILY_TOKEN
+`,
+			wantProv:  "tavily",
+			wantEnv:   "MY_TAVILY_TOKEN",
+			wantLimit: 8,
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Parse([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !cfg.WebSearch.Enabled || cfg.WebSearch.Provider != tc.wantProv {
+				t.Fatalf("got enabled=%v provider=%q, want true/%q", cfg.WebSearch.Enabled, cfg.WebSearch.Provider, tc.wantProv)
+			}
+			if gotEnv := cfg.WebSearch.ResolveAPIKeyEnv(); gotEnv != tc.wantEnv {
+				t.Fatalf("ResolveAPIKeyEnv() = %q, want %q", gotEnv, tc.wantEnv)
+			}
+			if cfg.WebSearch.MaxResults != tc.wantLimit {
+				t.Fatalf("MaxResults = %d, want %d", cfg.WebSearch.MaxResults, tc.wantLimit)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		yaml string
+	}{
+		{"enabled without provider", "web_search:\n  enabled: true\n"},
+		{"enabled searxng without base_url", "web_search:\n  enabled: true\n  provider: searxng\n"},
+		{"invalid provider", "web_search:\n  provider: google\n"},
+		{"non-http base_url", "web_search:\n  base_url: file:///etc/passwd\n"},
+		{"userinfo base_url", "web_search:\n  base_url: http://user:pass@127.0.0.1:8888\n"},
+		{"whitespace base_url", "web_search:\n  base_url: \"http://127.0.0.1:8888 bad\"\n"},
+		{"raw key as api_key_env", "web_search:\n  provider: tavily\n  api_key_env: tvly-secret123\n"},
+		{"max_results negative", "web_search:\n  max_results: -1\n"},
+		{"max_results too high", "web_search:\n  max_results: 21\n"},
+		{"timeout negative", "web_search:\n  timeout: -1s\n"},
+		{"timeout too high", "web_search:\n  timeout: 61s\n"},
+		{"fetch_max_bytes negative", "web_search:\n  fetch_max_bytes: -1\n"},
+		{"fetch_max_bytes too high", "web_search:\n  fetch_max_bytes: 3000000\n"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+
+	// Zero-value struct validation stays valid when disabled.
+	zeroCfg := config.DefaultConfig()
+	zeroCfg.WebSearch = config.WebSearchConfig{}
+	if err := config.Validate(zeroCfg); err != nil {
+		t.Fatalf("expected zero-value disabled WebSearchConfig valid, got %v", err)
+	}
+
+	// Save/Load YAML round-trip.
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.DefaultConfig()
+	cfg.WebSearch = config.WebSearchConfig{
+		Enabled:       true,
+		Provider:      "searxng",
+		BaseURL:       "http://127.0.0.1:8888",
+		MaxResults:    6,
+		Timeout:       12 * time.Second,
+		FetchMaxBytes: 98304,
+	}
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.WebSearch != cfg.WebSearch {
+		t.Fatalf("round-trip mismatch: got %+v, want %+v", loaded.WebSearch, cfg.WebSearch)
+	}
+}

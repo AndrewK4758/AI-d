@@ -1910,6 +1910,33 @@ func (s *Server) configResponseLocked() controlapi.ConfigResponse {
 		v := img
 		dockerImage = &v
 	}
+	var wsProvider *controlapi.WebSearchSettingsProvider
+	if p := strings.ToLower(strings.TrimSpace(cfg.WebSearch.Provider)); p != "" {
+		v := controlapi.WebSearchSettingsProvider(p)
+		wsProvider = &v
+	}
+	var wsBaseURL *string
+	if bu := strings.TrimSpace(cfg.WebSearch.BaseURL); bu != "" {
+		v := bu
+		wsBaseURL = &v
+	}
+	var wsAPIKeyEnv *string
+	if ae := strings.TrimSpace(cfg.WebSearch.APIKeyEnv); ae != "" {
+		v := ae
+		wsAPIKeyEnv = &v
+	}
+	wsMaxResults := int64(cfg.WebSearch.MaxResults)
+	if wsMaxResults == 0 {
+		wsMaxResults = 8
+	}
+	wsTimeoutMS := cfg.WebSearch.Timeout.Milliseconds()
+	if wsTimeoutMS == 0 {
+		wsTimeoutMS = 10000
+	}
+	wsFetchMaxBytes := int64(cfg.WebSearch.FetchMaxBytes)
+	if wsFetchMaxBytes == 0 {
+		wsFetchMaxBytes = 128 * 1024
+	}
 	return controlapi.ConfigResponse{
 		ConfigPath:  s.cfg.ConfigPath,
 		Writable:    strings.TrimSpace(s.cfg.ConfigPath) != "",
@@ -1928,6 +1955,15 @@ func (s *Server) configResponseLocked() controlapi.ConfigResponse {
 			DockerImage:  dockerImage,
 			AllowNetwork: cfg.Sandbox.AllowNetwork,
 			ExtraDirs:    configContextDirsToAPI(cfg.Sandbox.ExtraDirs),
+		},
+		WebSearch: &controlapi.WebSearchSettings{
+			Enabled:       cfg.WebSearch.Enabled,
+			Provider:      wsProvider,
+			BaseUrl:       wsBaseURL,
+			ApiKeyEnv:     wsAPIKeyEnv,
+			MaxResults:    wsMaxResults,
+			TimeoutMs:     wsTimeoutMS,
+			FetchMaxBytes: wsFetchMaxBytes,
 		},
 		Budgets: controlapi.BudgetsSettings{
 			PerSessionUsd:       cfg.Budgets.PerSessionUSD,
@@ -1964,9 +2000,10 @@ func (s *Server) persistAndReloadLocked(next config.Config) error {
 	s.liveCfg = next
 	if s.cfg.Broker != nil {
 		s.cfg.Broker.Publish("config.updated", "", "", "", map[string]any{
-			"mcp_server_count": len(next.MCPServers),
-			"secret_mode":      next.Guardrails.SecretMode,
-			"sandbox_mode":     next.Sandbox.Mode,
+			"mcp_server_count":   len(next.MCPServers),
+			"secret_mode":        next.Guardrails.SecretMode,
+			"sandbox_mode":       next.Sandbox.Mode,
+			"web_search_enabled": next.WebSearch.Enabled,
 		})
 	}
 	return nil
@@ -2014,6 +2051,23 @@ func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 			}
 			next.Sandbox.ExtraDirs = extraDirs
 		}
+	}
+	if req.WebSearch != nil {
+		next.WebSearch.Enabled = req.WebSearch.Enabled
+		if req.WebSearch.Provider != nil {
+			next.WebSearch.Provider = strings.ToLower(strings.TrimSpace(string(*req.WebSearch.Provider)))
+		} else {
+			next.WebSearch.Provider = ""
+		}
+		if req.WebSearch.BaseUrl != nil {
+			next.WebSearch.BaseURL = strings.TrimSpace(*req.WebSearch.BaseUrl)
+		}
+		if req.WebSearch.ApiKeyEnv != nil {
+			next.WebSearch.APIKeyEnv = strings.TrimSpace(*req.WebSearch.ApiKeyEnv)
+		}
+		next.WebSearch.MaxResults = int(req.WebSearch.MaxResults)
+		next.WebSearch.Timeout = time.Duration(req.WebSearch.TimeoutMs) * time.Millisecond
+		next.WebSearch.FetchMaxBytes = int(req.WebSearch.FetchMaxBytes)
 	}
 	if req.Budgets != nil {
 		next.Budgets.PerSessionUSD = req.Budgets.PerSessionUsd

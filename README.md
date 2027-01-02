@@ -22,7 +22,7 @@ Built as a Bazel `9.4.0` Bzlmod monorepo:
   - `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` (Gemini REST)
   - `POST /v1/embeddings`
 - **Streaming tool-call repair, route matching & guardrails:** Repairs malformed/DSL tool calls mid-stream (including Gemma 4 DSL output), supports one-shot constrained retry via `retry_on_malformed_tool` when zero user bytes or tool calls have flushed, evaluates `routes[].match` predicates (`requires_tools`, `max_context_tokens`, `endpoint` including `/v1/embeddings`), redacts/blocks/warns on secrets (`redact`, `block`, `warn`) with optional reversible memory mapping, tracks KV prefix hashes and `llama.cpp` slot affinity, applies per-lane circuit breakers/retries, and enforces session/daily/monthly budgets.
-- **Sandboxed local agent runtime & control plane:** SQLite-backed session history, per-session run queueing with cooperative (`inject`) and interrupting (`interrupt`) steering, policy profiles (`default-strict`, `auto-edit`, `plan-readonly`), Linux `bwrap` or hardened Docker (`sandbox.driver: "docker"`, `sandbox.docker_image`) sandboxes with multi-directory mounts (`--workspace`, `--add-dir`) and per-call network grants (`tier: "network"`), default `delegate_subagent` tool with monotonically scoped child workspaces/tiers/budgets and ADK v2 directed graph workflows, optional authenticated `server.control_tcp` with constant-time bearer auth, resumable SSE and zero-dep WebSocket `/v1/events`, scrubbed session export (`GET /v1/sessions/{id}/export`), MCP server management, JetBrains IDE discovery/connection, context compaction, A2A server endpoint, and replay/live cassette evaluations.
+- **Sandboxed local agent runtime & control plane:** SQLite-backed session history, per-session run queueing with cooperative (`inject`) and interrupting (`interrupt`) steering, policy profiles (`default-strict`, `auto-edit`, `plan-readonly`), Linux `bwrap` or hardened Docker (`sandbox.driver: "docker"`, `sandbox.docker_image`) sandboxes with multi-directory mounts (`--workspace`, `--add-dir`) and per-call network grants (`tier: "network"`), optional built-in `web_search` and SSRF-guarded `web_fetch` tools (`searxng`, `brave`, `tavily`), default `delegate_subagent` tool with monotonically scoped child workspaces/tiers/budgets and ADK v2 directed graph workflows, optional authenticated `server.control_tcp` with constant-time bearer auth, resumable SSE and zero-dep WebSocket `/v1/events`, scrubbed session export (`GET /v1/sessions/{id}/export`), MCP server management, JetBrains IDE discovery/connection, context compaction, A2A server endpoint, and replay/live cassette evaluations.
 - **Interactive terminal UI (`aid`):** Centered responsive layout with `Instances`, `Agent`, `Proxy` (with `[Enter]` scrubbed request/response modal), and `Evals` pages; compact vs expanded model thoughts and tool turns (`Ctrl+O` / `/view` / `Ctrl+T`); click-and-drag mouse scrollbars (SGR `1002`/`1006`, preserving Ghostty `Shift+Drag` text selection); clipboard copy/paste; `/export [path]`; session rename/fork/delete; and a 4-tab `/config` dialog including sandbox driver and Docker image controls.
 
 ---
@@ -402,6 +402,26 @@ budgets:
 
 ---
 
+## Web Search & Fetch Tools
+
+`aid` includes optional built-in `web_search` and `web_fetch` tools that work across all local and cloud inference lanes. Both tools are disabled by default, execute in `aidd` (leaving `bwrap`/`docker` shell sandboxes network-isolated when `sandbox.allow_network: false`), classify under `tier: "network"` (`ask_user` by default, blocked in `plan-readonly`), require single-use per-call network grants, and scrub outbound queries/URLs and fetched content fail-closed.
+
+```yaml
+web_search:
+  enabled: true
+  provider: "searxng"                 # searxng | brave | tavily
+  base_url: "http://127.0.0.1:8888"   # required for searxng; optional override for brave/tavily
+  # api_key_env: "BRAVE_API_KEY"      # env var name only (defaults: BRAVE_API_KEY, TAVILY_API_KEY)
+  max_results: 8                      # 1..20
+  timeout: "10s"                      # up to 60s
+  fetch_max_bytes: 131072             # up to 2097152 (2 MiB); >8 KiB spills to artifact_read
+```
+
+- **`web_fetch` SSRF hardening:** Rejects non-`http(s)` schemes, userinfo URLs, non-text binary responses, and private/loopback/CGNAT/link-local/metadata IPs (including after DNS resolution and redirects).
+- **Policy override:** To auto-allow searches without prompting per session, add an explicit rule under `policy.rules` with `tier: "network"` (e.g., `{tool_pattern: "web_search", tier: "network", action: "allow"}`).
+
+---
+
 ## Connecting Client Apps Through AI-d Proxy
 
 When `aidd` is running, point any OpenAI-, Anthropic-, or Gemini-compatible tool at `http://127.0.0.1:4000`:
@@ -622,6 +642,7 @@ Schema contract (enforced by `backend/internal/config/config.go`):
 - `guardrails.secret_mode` MUST be one of: `redact`, `block`, `warn`.
 - `sandbox.mode` MUST be `strict` (requires `/usr/bin/bwrap` or Docker) or `policy-only`.
 - `sandbox.driver` is optional (`bwrap` default, or `docker` with optional `sandbox.docker_image`).
+- `web_search` is optional (disabled by default); when `web_search.enabled: true`, `web_search.provider` MUST be `searxng`, `brave`, or `tavily`, `searxng` requires `web_search.base_url` (`http://` or `https://` without userinfo/whitespace), `web_search.api_key_env` MUST be an env var name matching `[A-Za-z_][A-Za-z0-9_]*`, `max_results <= 20`, `timeout <= 60s`, and `fetch_max_bytes <= 2097152`.
 - `server.control_tcp` is optional; when set, `server.control_tcp_token_env` (or `AID_CONTROL_TCP_TOKEN`) MUST supply a non-empty bearer token with no whitespace.
 - `budgets.on_exceed` MUST be one of: `deny`, `deny_cloud_allow_local`, `warn`.
 - Never write raw secrets into YAML; use `api_key_env` and `control_tcp_token_env` only.
